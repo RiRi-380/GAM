@@ -38,7 +38,7 @@ ON = 適用されるExcluded Assetが一つもない
 - Enabledはメンバーの有効化元、Disabledは中立、Excludedは優先OFFとして計算へ参加します。
 - この固定Assetの名称、メンバー、画像、お気に入り、Version、削除はユーザー操作では変更できません。状態だけを変更できます。
 - Addon単位の状態はAsset内に保存しません。AssetはメンバーID一覧だけを持ちます。
-- toolbarの「すべて無効」はSubscribeとEnabled Custom AssetをDisabledへ変更する別操作です。Subscribeの「すべて除外」は他のAsset状態を保持したまま全件を拒否します。
+- toolbarの「すべて無効」はSubscribeと、有効なCustom Assetおよび有効なGMod Disabled AddonsをDisabledへ変更します。Subscribe以外の除外は残し、1回のUndoで戻せます。Subscribeの「すべて除外」は他のAsset状態を保持したまま全件を拒否します。
 
 ## Asset Groups and manual ordering
 
@@ -94,7 +94,7 @@ ON = 適用されるExcluded Assetが一つもない
 - 通常の固定Custom Assetの履歴は試験設定で、初期値はOFFです。ONの場合も、その時点のメンバーID一覧だけを保存します。Smart AssetとAsset Groupには履歴を作りません。
 - 復元はメンバーだけを変更し、Asset全体状態やSteam購読は変更しません。
 - Versionの削除・履歴クリアは現在のメンバーを変更しません。
-- 「GAMを初期化」はCustom Asset、Asset Group、お気に入り、履歴、共通除外、`GMod Disabled Addons`のメンバーを消し、同Assetを初期値のDisabled（OFF）、SubscribeをONへ戻します。Steam購読とWorkshop本体は削除しません。
+- 「GAMを初期化」はCustom Asset、Asset Group、切り替えセット、お気に入り、履歴、共通除外、`GMod Disabled Addons`のメンバーを消し、同Assetを初期値のDisabled（OFF）、SubscribeをONへ戻します。Steam購読とWorkshop本体は削除しません。
 - GMod実行中に初期化した場合も、初期化前actualを観測済みとしてから適用を保留するため、消した固定Assetのメンバーが終了時に再取込みされることはありません。
 
 ## `.gam` Assetファイル

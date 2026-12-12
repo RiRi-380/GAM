@@ -14,7 +14,8 @@ namespace GmodAddonManager.Core.Services
         public AssetStateChangePreview PreviewAssetStates(IReadOnlyDictionary<string, AddonState> states) =>
             BuildStateChangePreview(GetBatchTargets(states));
 
-        public AssetStateChangePreview PreviewAllOff() => PreviewAssetStates(GetAllOffStates());
+        public AssetStateChangePreview PreviewAllOff() =>
+            BuildStateChangePreview(GetBatchTargets(GetAllOffStates(), allOff: true));
 
         public AssetStateChangePreview PreviewAssetGroupState(string groupId, AddonState state)
         {
@@ -50,13 +51,15 @@ namespace GmodAddonManager.Core.Services
                 after.Where(pair => !pair.Value && before[pair.Key]).Select(pair => pair.Key));
         }
 
-        private Dictionary<Asset, AddonState> GetBatchTargets(IReadOnlyDictionary<string, AddonState> states)
+        private Dictionary<Asset, AddonState> GetBatchTargets(IReadOnlyDictionary<string, AddonState> states, bool allOff = false)
         {
             if (states == null) throw new ArgumentNullException(nameof(states));
             var targets = new Dictionary<Asset, AddonState>();
             foreach (var asset in configuration.Assets)
             {
-                if ((asset.IsSystem && asset.Id != SubscribeSystemAssetId) || !states.TryGetValue(asset.Id, out var target))
+                var protectedSystem = asset.IsSystem && asset.Id != SubscribeSystemAssetId &&
+                    !(allOff && asset.Id == SystemAssetDefinitions.GmodDisabledId);
+                if (protectedSystem || !states.TryGetValue(asset.Id, out var target))
                     continue;
                 if (!Enum.IsDefined(typeof(AddonState), target))
                     throw new ArgumentOutOfRangeException(nameof(states), target, "Unknown asset state.");
@@ -66,7 +69,8 @@ namespace GmodAddonManager.Core.Services
         }
 
         private Dictionary<string, AddonState> GetAllOffStates() => configuration.Assets
-            .Where(asset => asset.Id == SubscribeSystemAssetId || (!asset.IsSystem && asset.State == AddonState.Enabled))
+            .Where(asset => asset.Id == SubscribeSystemAssetId ||
+                (asset.State == AddonState.Enabled && (!asset.IsSystem || asset.Id == SystemAssetDefinitions.GmodDisabledId)))
             .ToDictionary(asset => asset.Id, _ => AddonState.Disabled, StringComparer.Ordinal);
 
         public Task ApplyAssetStatesAsync(IReadOnlyDictionary<string, AddonState> states, bool reconcileUnchanged = false) =>
@@ -87,7 +91,7 @@ namespace GmodAddonManager.Core.Services
             await assetStatesGate.WaitAsync();
             try
             {
-                var targets = GetBatchTargets(getStates());
+                var targets = GetBatchTargets(getStates(), allOff: actionType == UndoActionType.AllOff);
                 if (expected != null && !expected.Matches(BuildStateChangePreview(targets))) return false;
 
                 var changed = targets.Where(pair => pair.Key.State != pair.Value).ToList();
