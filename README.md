@@ -4,10 +4,12 @@
 [![.NET](https://img.shields.io/badge/.NET-10.0-512BD4)](https://dotnet.microsoft.com/download/dotnet/10.0)
 [![Avalonia UI](https://img.shields.io/badge/Avalonia-11.3.14-purple)](https://avaloniaui.net/)
 
-![GAM Screenshot](docs/images/screenshot.png)
-
 GAM は Garry's Mod のアドオンを「アセット（プロファイル）」単位で管理する Windows アプリです。
-ソフト無効化（`addonnomount.txt`）を中心に、アドオンの整理・切り替えを素早く行えます。
+アドオンを用途ごとに整理し、Steam の購読を保ったまま有効・無効を切り替えられます。
+
+![GAM のメイン画面。ツールを開くと「構成の保存と比較」と「原因のアドオンを探す」が並びます](docs/images/screenshot.png)
+
+画面例にはサンプルのアドオンとサムネイルを使用しています。
 
 ## 特徴
 
