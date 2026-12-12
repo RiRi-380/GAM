@@ -22,6 +22,7 @@ public partial class SettingsDialog : Window
     private readonly IDialogService dialogService;
     private readonly AddonManager? addonManager;
     private AppSettings? currentSettings;
+    private readonly Action<AppSettings> saveSettings;
     private bool collectingDiagnostics;
     
     public event EventHandler? ResetManagerRequested;
@@ -29,14 +30,6 @@ public partial class SettingsDialog : Window
     public event EventHandler? PathRecoveryRequested;
 
     public bool WasSaved { get; private set; }
-    public bool TrialsRequested { get; private set; }
-
-    private void OnTrials(object? sender, RoutedEventArgs e)
-    {
-        TrialsRequested = true;
-        Close();
-    }
-
     public bool RetainMissingAssetReferences { get; private set; }
 
     public int MaxNestedGroupDepth { get; private set; } =
@@ -48,12 +41,18 @@ public partial class SettingsDialog : Window
     }
 
     public SettingsDialog(bool retainMissingAssetReferences)
+        : this(retainMissingAssetReferences, AppSettings.Load(), settings => settings.Save())
     {
+    }
+
+    internal SettingsDialog(bool retainMissingAssetReferences, AppSettings settings, Action<AppSettings> saveSettings)
+    {
+        this.saveSettings = saveSettings;
         InitializeComponent();
-        dialogService = new DialogService();
+        dialogService = new DialogService(this);
         RetainMissingAssetReferences = retainMissingAssetReferences;
         
-        LoadCurrentSettings();
+        LoadCurrentSettings(settings);
     }
 
     public SettingsDialog(AddonManager addonManager)
@@ -65,9 +64,9 @@ public partial class SettingsDialog : Window
         LoadManagerSettings();
     }
     
-    private void LoadCurrentSettings()
+    private void LoadCurrentSettings(AppSettings settings)
     {
-        currentSettings = AppSettings.Load();
+        currentSettings = settings;
         // ログの場所を表示
         var logPath = Path.Combine(
             Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData),
@@ -168,37 +167,39 @@ public partial class SettingsDialog : Window
                 return;
             }
             
-            // 設定を更新
-            currentSettings.Language = newLanguage;
-
-            currentSettings.EnableBackgroundTitleUpdates = BackgroundTitleUpdatesCheckBox.IsChecked ?? false;
-            currentSettings.EnableBackgroundAddonPreload = BackgroundAddonPreloadCheckBox.IsChecked ?? false;
-            currentSettings.PreviewBulkChanges = PreviewBulkChangesCheckBox.IsChecked == true;
-            currentSettings.ShowAssetNavigationPromptAfterTransfer =
-                ShowAssetNavigationPromptAfterTransferCheckBox.IsChecked == true;
-            currentSettings.EnableLocalAddonDiscoveryExperimental =
-                enableLocalAddonDiscoveryExperimental;
-            currentSettings.EnableMemberHistoryExperimental =
-                MemberHistoryExperimentalCheckBox.IsChecked ?? false;
-            RetainMissingAssetReferences =
-                RetainMissingAssetReferencesCheckBox.IsChecked ?? false;
-            if (addonManager != null &&
-                addonManager.GetConfiguration().RetainMissingAssetReferences !=
-                RetainMissingAssetReferences)
-            {
-                addonManager.GetConfiguration().RetainMissingAssetReferences =
-                    RetainMissingAssetReferences;
-                await addonManager.SaveConfigurationImmediatelyAsync();
-            }
-            
-            // コンソール表示設定を更新
-            var newShowConsole = ShowConsoleCheckBox.IsChecked ?? false;
+            var edited = currentSettings.CopyForEdit();
+            edited.Language = newLanguage;
+            edited.EnableBackgroundTitleUpdates = BackgroundTitleUpdatesCheckBox.IsChecked == true;
+            edited.EnableBackgroundAddonPreload = BackgroundAddonPreloadCheckBox.IsChecked == true;
+            edited.PreviewBulkChanges = PreviewBulkChangesCheckBox.IsChecked == true;
+            edited.ShowAssetNavigationPromptAfterTransfer = ShowAssetNavigationPromptAfterTransferCheckBox.IsChecked == true;
+            edited.EnableLocalAddonDiscoveryExperimental = enableLocalAddonDiscoveryExperimental;
+            edited.EnableMemberHistoryExperimental = MemberHistoryExperimentalCheckBox.IsChecked == true;
+            edited.ShowConsoleOnStartup = ShowConsoleCheckBox.IsChecked == true;
+            var newShowConsole = edited.ShowConsoleOnStartup;
             var showConsoleChanged = newShowConsole != currentSettings.ShowConsoleOnStartup;
-            currentSettings.ShowConsoleOnStartup = newShowConsole;
-            
-            // 保存
-            currentSettings.Save();
-            
+
+            var retainMissing = RetainMissingAssetReferencesCheckBox.IsChecked == true;
+            if (addonManager != null &&
+                addonManager.GetConfiguration().RetainMissingAssetReferences != retainMissing)
+            {
+                var previous = addonManager.GetConfiguration().RetainMissingAssetReferences;
+                addonManager.GetConfiguration().RetainMissingAssetReferences = retainMissing;
+                try
+                {
+                    await addonManager.SaveConfigurationImmediatelyAsync();
+                }
+                catch
+                {
+                    addonManager.GetConfiguration().RetainMissingAssetReferences = previous;
+                    throw;
+                }
+            }
+
+            RetainMissingAssetReferences = retainMissing;
+            saveSettings(edited);
+            currentSettings = edited;
+
             if (languageChanged || localAddonDiscoveryChanged)
             {
                 var restartNow = await dialogService.ShowConfirmAsync(
@@ -301,6 +302,9 @@ public partial class SettingsDialog : Window
     {
         MaxNestedGroupDepthErrorTextBlock.Text = message;
         MaxNestedGroupDepthErrorTextBlock.IsVisible = true;
+        SectionList.SelectedItem = GeneralTab;
+        MaxNestedGroupDepthNumericUpDown.Focus();
+        Avalonia.Threading.Dispatcher.UIThread.Post(() => MaxNestedGroupDepthErrorTextBlock.BringIntoView());
     }
 
     private void ClearMaxNestedGroupDepthError()
@@ -323,13 +327,29 @@ public partial class SettingsDialog : Window
             : L.Get("Settings.LocalAddonDiscoveryRestartMessage");
     }
 
-    private void OnJumpToSettingsSection(object? sender, RoutedEventArgs e)
+    private void OnSectionChanged(object? sender, SelectionChangedEventArgs e)
     {
-        if (sender is Button { Tag: string sectionName } &&
-            this.FindControl<Border>(sectionName)?.TranslatePoint(default, SettingsSections) is Point sectionTop)
-        {
-            SettingsScrollViewer.Offset = SettingsScrollViewer.Offset.WithY(sectionTop.Y);
-        }
+        if (SettingsScrollViewer != null) SettingsScrollViewer.Offset = default;
+    }
+
+    // Folder tools and reset leave this dialog. Keep pending edits until the
+    // user explicitly agrees to leave without saving.
+    private Task<bool> CanLeaveSettingsAsync()
+    {
+        if (currentSettings is not { } saved) return Task.FromResult(true);
+        var changed = LanguageComboBox.SelectedIndex != (saved.Language == "ja-JP" ? 0 : 1)
+            || ShowConsoleCheckBox.IsChecked != saved.ShowConsoleOnStartup
+            || BackgroundTitleUpdatesCheckBox.IsChecked != saved.EnableBackgroundTitleUpdates
+            || BackgroundAddonPreloadCheckBox.IsChecked != saved.EnableBackgroundAddonPreload
+            || PreviewBulkChangesCheckBox.IsChecked != saved.PreviewBulkChanges
+            || ShowAssetNavigationPromptAfterTransferCheckBox.IsChecked != saved.ShowAssetNavigationPromptAfterTransfer
+            || MemberHistoryExperimentalCheckBox.IsChecked != saved.EnableMemberHistoryExperimental
+            || LocalAddonDiscoveryExperimentalCheckBox.IsChecked != saved.EnableLocalAddonDiscoveryExperimental
+            || RetainMissingAssetReferencesCheckBox.IsChecked != RetainMissingAssetReferences
+            || MaxNestedGroupDepthNumericUpDown.Value != MaxNestedGroupDepth;
+        return changed
+            ? dialogService.ShowConfirmAsync(L.Get("Settings.Unsaved"), L.Get("Settings.DiscardPrompt"))
+            : Task.FromResult(true);
     }
 
     private async void OnDiagnosticReport(object? sender, RoutedEventArgs e)
@@ -383,33 +403,78 @@ public partial class SettingsDialog : Window
         }
     }
     
-    private void OnResetManager(object? sender, RoutedEventArgs e)
+    private async void OnResetManager(object? sender, RoutedEventArgs e)
     {
-        var requested = ResetManagerRequested;
-        Close();
-        requested?.Invoke(this, EventArgs.Empty);
-    }
-    
-    private void OnPathHealth(object? sender, RoutedEventArgs e)
-    {
-        var requested = PathHealthRequested;
-        Close();
-        requested?.Invoke(this, EventArgs.Empty);
+        try
+        {
+            if (!await CanLeaveSettingsAsync()) return;
+            var requested = ResetManagerRequested;
+            Close();
+            requested?.Invoke(this, EventArgs.Empty);
+        }
+        catch (Exception ex)
+        {
+            await ReportActionErrorAsync(nameof(OnResetManager), ex);
+        }
     }
 
-    private void OnPathRecovery(object? sender, RoutedEventArgs e)
+    private async void OnPathHealth(object? sender, RoutedEventArgs e)
     {
-        var requested = PathRecoveryRequested;
-        Close();
-        requested?.Invoke(this, EventArgs.Empty);
+        try
+        {
+            if (!await CanLeaveSettingsAsync()) return;
+            var requested = PathHealthRequested;
+            Close();
+            requested?.Invoke(this, EventArgs.Empty);
+        }
+        catch (Exception ex)
+        {
+            await ReportActionErrorAsync(nameof(OnPathHealth), ex);
+        }
     }
-    
+
+    private async void OnPathRecovery(object? sender, RoutedEventArgs e)
+    {
+        try
+        {
+            if (!await CanLeaveSettingsAsync()) return;
+            var requested = PathRecoveryRequested;
+            Close();
+            requested?.Invoke(this, EventArgs.Empty);
+        }
+        catch (Exception ex)
+        {
+            await ReportActionErrorAsync(nameof(OnPathRecovery), ex);
+        }
+    }
+
+    private Task ReportActionErrorAsync(string action, Exception error)
+    {
+        SafeFileLogger.TryLogException($"SettingsDialog.{action}", error);
+        return dialogService.ShowErrorAsync(L.Get("Error.Title"), L.Format("Error.SettingsDialogFailed", error.Message));
+    }
+
     private async void OnCheckForUpdate(object? sender, RoutedEventArgs e)
     {
         try
         {
+            await CheckForUpdateAsync(service => service.CheckForUpdateAsync(forceCheck: true));
+        }
+        catch (Exception ex)
+        {
+            SafeFileLogger.TryLogException("SettingsDialog.OnCheckForUpdate", ex);
+        }
+    }
+
+    internal async Task CheckForUpdateAsync(Func<UpdateService, Task<UpdateCheckResult>> check)
+    {
+        if (!IsVisible || !UpdateButton.IsEnabled) return;
+        UpdateButton.IsEnabled = false;
+        try
+        {
             var updateService = CreateUpdateServiceFromUi();
-            var result = await updateService.CheckForUpdateAsync(forceCheck: true);
+            var result = await check(updateService);
+            if (!IsVisible) return;
 
             if (result.Status == UpdateCheckStatus.UpdateAvailable && result.UpdateInfo != null)
             {
@@ -433,10 +498,15 @@ public partial class SettingsDialog : Window
         }
         catch (Exception ex)
         {
+            if (!IsVisible) return;
             await dialogService.ShowErrorAsync(
                 L.Get("Error.Title"),
                 L.Format("Settings.UpdateCheckFailed", ex.Message)
             );
+        }
+        finally
+        {
+            UpdateButton.IsEnabled = true;
         }
     }
 

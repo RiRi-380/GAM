@@ -96,6 +96,10 @@ namespace GmodAddonManager.UI.Models
             }
         }
         
+        // Settings contain only strings and value types. Keep the loaded values
+        // intact until the edited copy has been written successfully.
+        internal AppSettings CopyForEdit() => (AppSettings)MemberwiseClone();
+
         public void Save()
         {
             SaveTo(SettingsPath);

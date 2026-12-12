@@ -10,8 +10,15 @@ namespace GmodAddonManager.UI.Services;
 
 public class DialogService : IDialogService
 {
+    private readonly Window? owner;
+
+    public DialogService() { }
+
+    internal DialogService(Window owner) => this.owner = owner;
+
     private Window? GetMainWindow()
     {
+        if (owner != null) return owner.IsVisible ? owner : null;
         if (Application.Current?.ApplicationLifetime is IClassicDesktopStyleApplicationLifetime desktop)
         {
             return desktop.MainWindow;

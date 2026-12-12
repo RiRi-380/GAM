@@ -12,305 +12,256 @@
         MinHeight="480"
         WindowStartupLocation="CenterOwner"
         CanResize="True">
-    
-    <DockPanel Margin="30">
-        <!-- ヘッダー -->
-        <StackPanel DockPanel.Dock="Top" Margin="0,0,0,20">
-            <TextBlock Text="{loc:Localize Settings.Header}" FontSize="24" FontWeight="Bold"/>
-            <TextBlock Text="{loc:Localize Settings.Description}"
-                       Opacity="0.7"
-                       Margin="0,5,0,0"
-                       TextWrapping="Wrap"/>
-            <StackPanel Orientation="Horizontal" Spacing="8" Margin="0,8,0,0">
-                <TextBlock Name="VersionText" FontSize="12" VerticalAlignment="Center"/>
-                <Button Content="{loc:Localize Settings.BuildDetails}" Padding="6,3">
-                    <Button.Flyout>
-                        <Flyout>
-                            <SelectableTextBlock Name="BuildVersionDetails" TextWrapping="Wrap" MaxWidth="380"/>
-                        </Flyout>
-                    </Button.Flyout>
-                </Button>
-            </StackPanel>
-            <WrapPanel Margin="0,8,0,0">
-                <Button Content="{loc:Localize Settings.LanguageHeader}" Click="OnJumpToSettingsSection" Tag="LanguageSection" Margin="0,0,6,4"/>
-                <Button Content="{loc:Localize Settings.AdvancedHeader}" Click="OnJumpToSettingsSection" Tag="AdvancedSection" Margin="0,0,6,4"/>
-                <Button Content="{loc:Localize Settings.Troubleshooting}" Click="OnJumpToSettingsSection" Tag="TroubleshootingSection" Margin="0,0,6,4"/>
-                <Button Content="{loc:Localize Settings.UpdateHeader}" Click="OnJumpToSettingsSection" Tag="UpdateSection" Margin="0,0,6,4"/>
-            </WrapPanel>
-        </StackPanel>
-        
-        <!-- ボタン -->
-        <StackPanel DockPanel.Dock="Bottom" 
-                    Orientation="Horizontal"
-                    HorizontalAlignment="Right"
-                    Spacing="10"
-                    Margin="0,20,0,0">
-            <Button Width="100" Click="OnCancel" Content="{loc:Localize Dialog.Cancel}"/>
-            <Button Width="100" Click="OnSave" Classes="accent" Content="{loc:Localize Dialog.Save}"/>
-        </StackPanel>
-        
-        <!-- 設定コンテンツ -->
-        <ScrollViewer Name="SettingsScrollViewer">
-            <StackPanel Name="SettingsSections" Spacing="30">
-                <!-- 言語設定 -->
-                <Border Name="LanguageSection" Background="#1F1F1F" CornerRadius="8" Padding="25">
-                    <StackPanel Spacing="15">
-                        <StackPanel Spacing="5">
-                            <TextBlock Text="{loc:Localize Settings.LanguageHeader}" FontSize="18" FontWeight="Bold"/>
-                            <TextBlock Text="{loc:Localize Settings.LanguageDescription}"
-                                       Opacity="0.7"
-                                       FontSize="12"
-                                       TextWrapping="Wrap"/>
-                        </StackPanel>
-                        
-                        <StackPanel Spacing="5">
-                            <TextBlock Text="{loc:Localize Settings.DisplayLanguage}" FontWeight="SemiBold"/>
-                            <ComboBox Name="LanguageComboBox" 
-                                      Width="300" 
-                                      HorizontalAlignment="Left"
-                                      SelectedIndex="0">
-                                <ComboBoxItem Content="{loc:Localize Settings.Japanese}"/>
-                                <ComboBoxItem Content="{loc:Localize Settings.English}"/>
-                            </ComboBox>
-                        </StackPanel>
+
+    <Window.Styles>
+        <Style Selector="ListBox#SectionList > ListBoxItem">
+            <Setter Property="Margin" Value="0,2"/>
+            <Setter Property="Padding" Value="12,10"/>
+            <Setter Property="CornerRadius" Value="6"/>
+            <Setter Property="FontSize" Value="13"/>
+        </Style>
+        <Style Selector="ListBox#SectionList > ListBoxItem:selected">
+            <Setter Property="Foreground" Value="#A7D4FF"/>
+            <Setter Property="FontWeight" Value="SemiBold"/>
+        </Style>
+        <Style Selector="TextBlock.section">
+            <Setter Property="FontSize" Value="15"/>
+            <Setter Property="FontWeight" Value="SemiBold"/>
+            <Setter Property="Foreground" Value="#A7D4FF"/>
+            <Setter Property="Margin" Value="0,0,0,8"/>
+        </Style>
+        <Style Selector="TextBlock.hint">
+            <Setter Property="Foreground" Value="#B3B7BD"/>
+            <Setter Property="FontSize" Value="12"/>
+            <Setter Property="TextWrapping" Value="Wrap"/>
+        </Style>
+        <Style Selector="TextBlock.label">
+            <Setter Property="Margin" Value="0,4"/>
+            <Setter Property="VerticalAlignment" Value="Center"/>
+            <Setter Property="TextWrapping" Value="Wrap"/>
+        </Style>
+        <Style Selector="Border.group">
+            <Setter Property="BorderBrush" Value="#34363A"/>
+            <Setter Property="BorderThickness" Value="0,1,0,0"/>
+            <Setter Property="Padding" Value="0,17,0,0"/>
+            <Setter Property="Margin" Value="0,17,0,0"/>
+        </Style>
+        <Style Selector="Button">
+            <Setter Property="HorizontalContentAlignment" Value="Center"/>
+            <Setter Property="VerticalContentAlignment" Value="Center"/>
+            <Setter Property="CornerRadius" Value="5"/>
+        </Style>
+        <Style Selector="Button.action">
+            <Setter Property="MinWidth" Value="80"/>
+            <Setter Property="VerticalAlignment" Value="Center"/>
+        </Style>
+        <Style Selector="ToggleSwitch">
+            <Setter Property="MinWidth" Value="0"/>
+            <Setter Property="OnContent" Value=""/>
+            <Setter Property="OffContent" Value=""/>
+            <Setter Property="VerticalAlignment" Value="Center"/>
+            <Setter Property="Margin" Value="0,0,-8,0"/>
+        </Style>
+    </Window.Styles>
+
+    <Grid ColumnDefinitions="154,*" RowDefinitions="*,Auto">
+        <Border Background="#151619" BorderBrush="#303136" BorderThickness="0,0,1,0" Padding="8,14">
+            <ListBox Name="SectionList" Background="Transparent" SelectedIndex="0"
+                     SelectionMode="AlwaysSelected" SelectionChanged="OnSectionChanged"
+                     ScrollViewer.HorizontalScrollBarVisibility="Disabled"
+                     AutomationProperties.Name="{loc:Localize Settings.Title}">
+                <ListBoxItem Name="GeneralTab" AutomationProperties.Name="{loc:Localize Settings.General}">
+                    <StackPanel Orientation="Horizontal" Spacing="10">
+                        <Path Data="M2,5 H6 M10,5 H22 M2,12 H14 M18,12 H22 M2,19 H8 M12,19 H22 M6,3 H10 V7 H6 Z M14,10 H18 V14 H14 Z M8,17 H12 V21 H8 Z" Stretch="Uniform" Width="16" Height="16"
+                              Stroke="{Binding $parent[ListBoxItem].Foreground}" StrokeThickness="1.6" StrokeJoin="Round"/>
+                        <TextBlock Text="{loc:Localize Settings.General}" VerticalAlignment="Center"/>
                     </StackPanel>
-                </Border>
-                
-                <!-- 詳細設定 -->
-                <Border Name="AdvancedSection" Background="#1F1F1F" CornerRadius="8" Padding="25">
-                    <StackPanel Spacing="15">
-                        <StackPanel Spacing="5">
-                            <TextBlock Text="{loc:Localize Settings.AdvancedHeader}" FontSize="18" FontWeight="Bold"/>
-                            <TextBlock Text="{loc:Localize Settings.AdvancedDescription}"
-                                       Opacity="0.7"
-                                       FontSize="12"
-                                       TextWrapping="Wrap"/>
-                        </StackPanel>
-
-                        <WrapPanel Orientation="Horizontal">
-                            <Button Click="OnPathRecovery"
-                                    Width="220"
-                                    HorizontalAlignment="Left"
-                                    Margin="0,0,10,10">
-                                <StackPanel Orientation="Horizontal" Spacing="5">
-                                    <PathIcon Data="{StaticResource FolderIcon}" Width="16" Height="16"/>
-                                    <TextBlock Text="{loc:Localize Settings.PathRecoveryButton}"/>
-                                </StackPanel>
-                            </Button>
-
-                            <Button Click="OnPathHealth"
-                                    Width="220"
-                                    HorizontalAlignment="Left"
-                                    Margin="0,0,0,10">
-                                <StackPanel Orientation="Horizontal" Spacing="5">
-                                    <PathIcon Data="{StaticResource WarningIcon}" Width="16" Height="16"/>
-                                    <TextBlock Text="{loc:Localize Settings.PathHealthButton}"/>
-                                </StackPanel>
-                            </Button>
-                        </WrapPanel>
-
-                        <CheckBox Name="RetainMissingAssetReferencesCheckBox"
-                                  Content="{loc:Localize Settings.RetainMissingAssetReferences}"
-                                  ToolTip.Tip="{loc:Localize Settings.RetainMissingAssetReferencesDescription}"
-                                  Margin="0,5,0,0"/>
-                        <CheckBox Name="PreviewBulkChangesCheckBox"
-                                  Content="{loc:Localize Settings.PreviewBulkChanges}"/>
-                        <CheckBox Name="ShowAssetNavigationPromptAfterTransferCheckBox"
-                                  Content="{loc:Localize Settings.ShowAssetNavigationPromptAfterTransfer}"/>
-
-                        <StackPanel Spacing="6" Margin="0,8,0,0">
-                            <TextBlock Text="{loc:Localize Settings.MaxNestedGroupDepth}"
-                                       FontWeight="SemiBold"/>
-                            <TextBlock Text="{loc:Localize Settings.MaxNestedGroupDepthDescription}"
-                                       Opacity="0.75"
-                                       FontSize="12"
-                                       TextWrapping="Wrap"/>
-                            <NumericUpDown x:Name="MaxNestedGroupDepthNumericUpDown"
-                                           Minimum="1"
-                                           Maximum="10"
-                                           Increment="1"
-                                           Value="1"
-                                           Width="120"
-                                           HorizontalAlignment="Left"/>
-                            <TextBlock x:Name="MaxNestedGroupDepthErrorTextBlock"
-                                       IsVisible="False"
-                                       Foreground="#F08A8A"
-                                       FontSize="12"
-                                       TextWrapping="Wrap"/>
-                        </StackPanel>
+                </ListBoxItem>
+                <ListBoxItem Name="ExperimentalTab" AutomationProperties.Name="{loc:Localize Settings.ExperimentalHeader}">
+                    <StackPanel Orientation="Horizontal" Spacing="10">
+                        <Path Data="M8,2 H16 M10,2 V9 L3,20 Q2,22 5,22 H19 Q22,22 21,20 L14,9 V2 M7,14 H17" Stretch="Uniform" Width="16" Height="16"
+                              Stroke="{Binding $parent[ListBoxItem].Foreground}" StrokeThickness="1.6" StrokeJoin="Round"/>
+                        <TextBlock Text="{loc:Localize Settings.ExperimentalHeader}" VerticalAlignment="Center"/>
                     </StackPanel>
-                </Border>
-
-                <!-- パフォーマンス設定 -->
-                <Border Background="#1F1F1F" CornerRadius="8" Padding="25">
-                    <StackPanel Spacing="15">
-                        <StackPanel Spacing="5">
-                            <TextBlock Text="{loc:Localize Settings.PerformanceHeader}" FontSize="18" FontWeight="Bold"/>
-                            <TextBlock Text="{loc:Localize Settings.PerformanceDescription}"
-                                       Opacity="0.7"
-                                       FontSize="12"
-                                       TextWrapping="Wrap"/>
-                        </StackPanel>
-                        
-                        <StackPanel Spacing="10">
-                            <CheckBox Name="BackgroundTitleUpdatesCheckBox"
-                                      Content="{loc:Localize Settings.EnableBackgroundTitleUpdates}"/>
-                            <CheckBox Name="BackgroundAddonPreloadCheckBox"
-                                      Content="{loc:Localize Settings.EnableBackgroundAddonPreload}"/>
-                        </StackPanel>
+                </ListBoxItem>
+                <ListBoxItem Name="ManageTab" AutomationProperties.Name="{loc:Localize Settings.Management}">
+                    <StackPanel Orientation="Horizontal" Spacing="10">
+                        <Path Data="M2,4 H10 L13,7 H22 V20 H2 Z M2,10 H22" Stretch="Uniform" Width="16" Height="16"
+                              Stroke="{Binding $parent[ListBoxItem].Foreground}" StrokeThickness="1.6" StrokeJoin="Round"/>
+                        <TextBlock Text="{loc:Localize Settings.Management}" VerticalAlignment="Center"/>
                     </StackPanel>
-                </Border>
-
-                <!-- 試験的設定 -->
-                <Border Background="#1F1F1F" CornerRadius="8" Padding="25">
-                    <StackPanel Spacing="15">
-                        <StackPanel Spacing="5">
-                            <TextBlock Text="{loc:Localize Settings.ExperimentalHeader}"
-                                       FontSize="18"
-                                       FontWeight="Bold"/>
-                            <TextBlock Text="{loc:Localize Settings.ExperimentalDescription}"
-                                       Opacity="0.7"
-                                       FontSize="12"
-                                       TextWrapping="Wrap"/>
-                        </StackPanel>
-
-                        <StackPanel Spacing="6">
-                            <CheckBox Name="MemberHistoryExperimentalCheckBox"
-                                      Content="{loc:Localize Settings.MemberHistoryExperimental}"/>
-                            <TextBlock Text="{loc:Localize Settings.MemberHistoryExperimentalDescription}"
-                                       Margin="26,0,0,6"
-                                       Opacity="0.75"
-                                       FontSize="12"
-                                       TextWrapping="Wrap"/>
-                            <CheckBox Name="LocalAddonDiscoveryExperimentalCheckBox"
-                                      Content="{loc:Localize Settings.LocalAddonDiscoveryExperimental}"/>
-                            <TextBlock Text="{loc:Localize Settings.LocalAddonDiscoveryExperimentalDescription}"
-                                       Margin="26,0,0,0"
-                                       Opacity="0.75"
-                                       FontSize="12"
-                                       TextWrapping="Wrap"/>
-                        </StackPanel>
+                </ListBoxItem>
+                <ListBoxItem Name="UpdateTab" AutomationProperties.Name="{loc:Localize Settings.UpdateHeader}">
+                    <StackPanel Orientation="Horizontal" Spacing="10">
+                        <Path Data="M21,9 A9,9 0 0 0 5,6 L3,9 M3,3 V9 H9 M3,15 A9,9 0 0 0 19,18 L21,15 M21,21 V15 H15" Stretch="Uniform" Width="16" Height="16"
+                              Stroke="{Binding $parent[ListBoxItem].Foreground}" StrokeThickness="1.6" StrokeJoin="Round"/>
+                        <TextBlock Text="{loc:Localize Settings.UpdateHeader}" VerticalAlignment="Center"/>
                     </StackPanel>
-                </Border>
-                
-                <!-- ログ設定 -->
-                <Border Name="TroubleshootingSection" Background="#1F1F1F" CornerRadius="8" Padding="25">
-                    <StackPanel Spacing="15">
-                        <StackPanel Spacing="5">
-                            <TextBlock Text="{loc:Localize Settings.Troubleshooting}" FontSize="18" FontWeight="Bold"/>
-                            <TextBlock Text="{loc:Localize Settings.LogDescription}"
-                                       Opacity="0.7"
-                                       FontSize="12"
-                                       TextWrapping="Wrap"/>
-                        </StackPanel>
-                        
-                        <StackPanel Spacing="5">
-                            <TextBlock Text="{loc:Localize Settings.LogLocation}" FontWeight="SemiBold"/>
-                            <TextBlock Name="LogLocationText" 
-                                      Opacity="0.8" 
-                                      FontSize="12"
-                                      TextWrapping="Wrap"
-                                      FontFamily="Consolas, monospace"/>
-                        </StackPanel>
-                        
-                        <CheckBox Name="ShowConsoleCheckBox" 
-                                  Content="{loc:Localize Settings.ShowConsoleOnStartup}"
-                                  Margin="0,10,0,10"/>
-                        
-                        <Button Click="OnOpenLogFolder" Width="200" HorizontalAlignment="Left">
-                            <StackPanel Orientation="Horizontal" Spacing="5">
-                                <PathIcon Data="{StaticResource FolderIcon}" Width="16" Height="16"/>
-                                <TextBlock Text="{loc:Localize Settings.OpenLogFolder}"/>
-                            </StackPanel>
-                        </Button>
-                        <Button Name="DiagnosticReportButton" Click="OnDiagnosticReport" HorizontalAlignment="Left"
-                                Content="{loc:Localize Diagnostics.Open}"/>
-                        <TextBlock Text="{loc:Localize Diagnostics.Description}" FontSize="12"
-                                   Opacity="0.7" TextWrapping="Wrap"/>
-                        <Button Name="TrialsButton" Click="OnTrials" HorizontalAlignment="Left"
-                                Content="{loc:Localize Trials.Open}"/>
-                        <TextBlock Text="{loc:Localize Trials.Hint}" FontSize="12"
-                                   Opacity="0.7" TextWrapping="Wrap"/>
-                    </StackPanel>
-                </Border>
-                
-                <!-- Leave enough content after the last jump target to align it at the top. -->
-                <StackPanel Spacing="30" MinHeight="{Binding #SettingsScrollViewer.Viewport.Height}">
-                    <!-- アップデート設定 -->
-                    <Border Name="UpdateSection" Background="#1F1F1F" CornerRadius="8" Padding="25">
-                        <StackPanel Spacing="15">
-                            <StackPanel Spacing="5">
-                                <TextBlock Text="{loc:Localize Settings.UpdateHeader}" FontSize="18" FontWeight="Bold"/>
-                                <TextBlock Text="{loc:Localize Settings.UpdateDescription}"
-                                           Opacity="0.7"
-                                           FontSize="12"
-                                           TextWrapping="Wrap"/>
-                            </StackPanel>
+                </ListBoxItem>
+            </ListBox>
+        </Border>
 
-                            <Button Click="OnCheckForUpdate" Width="200" HorizontalAlignment="Left">
-                                <StackPanel Orientation="Horizontal" Spacing="5">
-                                    <PathIcon Data="{StaticResource RefreshIcon}" Width="16" Height="16"/>
-                                    <TextBlock Text="{loc:Localize Settings.CheckForUpdate}"/>
-                                </StackPanel>
-                            </Button>
+        <ScrollViewer Name="SettingsScrollViewer" Grid.Column="1" HorizontalScrollBarVisibility="Disabled">
+            <StackPanel Margin="22,19,22,22">
+                <StackPanel Name="GeneralPage" IsVisible="{Binding #GeneralTab.IsSelected}">
+                    <TextBlock Classes="section" Text="{loc:Localize Settings.Display}"/>
+                    <Grid ColumnDefinitions="*,Auto" ColumnSpacing="10">
+                        <TextBlock Classes="label" Text="{loc:Localize Settings.DisplayLanguage}"/>
+                        <ComboBox Name="LanguageComboBox" Grid.Column="1" Width="132" SelectedIndex="0"
+                                  AutomationProperties.Name="{loc:Localize Settings.DisplayLanguage}">
+                            <ComboBoxItem Content="{loc:Localize Settings.Japanese}"/>
+                            <ComboBoxItem Content="{loc:Localize Settings.English}"/>
+                        </ComboBox>
+                    </Grid>
+                    <Border Classes="group">
+                        <StackPanel>
+                            <TextBlock Classes="section" Text="{loc:Localize Settings.AssetActions}"/>
+                            <Grid ColumnDefinitions="*,Auto" ColumnSpacing="12" MinHeight="41">
+                                <TextBlock Classes="label" Text="{loc:Localize Settings.PreviewBulkChanges}"/>
+                                <ToggleSwitch Name="PreviewBulkChangesCheckBox" Grid.Column="1"
+                                              AutomationProperties.Name="{loc:Localize Settings.PreviewBulkChanges}"/>
+                            </Grid>
+                            <Grid ColumnDefinitions="*,Auto" ColumnSpacing="12" MinHeight="41">
+                                <TextBlock Classes="label" Text="{loc:Localize Settings.ShowAssetNavigationPromptAfterTransfer}"/>
+                                <ToggleSwitch Name="ShowAssetNavigationPromptAfterTransferCheckBox" Grid.Column="1"
+                                              AutomationProperties.Name="{loc:Localize Settings.ShowAssetNavigationPromptAfterTransfer}"/>
+                            </Grid>
+                            <Grid ColumnDefinitions="*,Auto" ColumnSpacing="12" MinHeight="41">
+                                <TextBlock Classes="label" Text="{loc:Localize Settings.RetainMissingAssetReferences}"/>
+                                <ToggleSwitch Name="RetainMissingAssetReferencesCheckBox" Grid.Column="1"
+                                              AutomationProperties.Name="{loc:Localize Settings.RetainMissingAssetReferences}"/>
+                            </Grid>
+                            <TextBlock Classes="hint" Text="{loc:Localize Settings.RetainMissingAssetReferencesDescription}"/>
+                            <Grid ColumnDefinitions="*,Auto" ColumnSpacing="12" Margin="0,13,0,3">
+                                <TextBlock Classes="label" Text="{loc:Localize Settings.MaxNestedGroupDepth}"/>
+                                <NumericUpDown x:Name="MaxNestedGroupDepthNumericUpDown" Grid.Column="1" Width="96"
+                                               AutomationProperties.Name="{loc:Localize Settings.MaxNestedGroupDepth}"
+                                               Minimum="1" Maximum="10" Increment="1" Value="1"/>
+                            </Grid>
+                            <TextBlock Classes="hint" Text="{loc:Localize Settings.MaxNestedGroupDepthDescription}"/>
+                            <TextBlock x:Name="MaxNestedGroupDepthErrorTextBlock" Classes="hint" IsVisible="False"
+                                       Foreground="#FF9999" Margin="0,4,0,0"/>
                         </StackPanel>
                     </Border>
-
-                    <!-- 危険な操作 -->
-                    <Border Background="#2A1515" BorderBrush="#CC0000" BorderThickness="1" CornerRadius="8" Padding="25">
-                        <StackPanel Spacing="15">
-                            <StackPanel Spacing="5">
-                                <TextBlock Text="{loc:Localize Settings.DangerZoneHeader}" FontSize="18" FontWeight="Bold" Foreground="#FF4444"/>
-                                <TextBlock Text="{loc:Localize Settings.DangerZoneDescription}"
-                                           Opacity="0.7"
-                                           FontSize="12"
-                                           TextWrapping="Wrap"/>
-                            </StackPanel>
-
-                            <Border Background="#1F0A0A" CornerRadius="4" Padding="15">
-                                <StackPanel Spacing="10">
-                                    <StackPanel Orientation="Horizontal" Spacing="10">
-                                        <PathIcon Data="{StaticResource WarningIcon}" Width="20" Height="20" Foreground="#FF4444"/>
-                                        <TextBlock Name="ResetManagerTitleText"
-                                                   Text="{loc:Localize Settings.ResetManagerTitle}"
-                                                   FontWeight="Bold"
-                                                   FontSize="14"
-                                                   Foreground="#FF4444"/>
-                                    </StackPanel>
-                                    <TextBlock x:Name="ResetManagerDescriptionText"
-                                               Text="{loc:Localize Settings.ResetManagerDescriptionSoft}"
-                                               TextWrapping="Wrap"
-                                               Opacity="0.8"
-                                               FontSize="12"/>
-                                    <TextBlock Text="{loc:Localize Settings.ResetManagerWarning}"
-                                               TextWrapping="Wrap"
-                                               Foreground="#FF9999"
-                                               FontSize="11"
-                                               FontStyle="Italic"/>
-                                    <Button Name="ResetManagerButton"
-                                            Click="OnResetManager"
-                                            Background="#CC0000"
-                                            Foreground="White"
-                                            Width="200"
-                                            HorizontalAlignment="Left"
-                                            Margin="0,10,0,0">
-                                        <Button.Styles>
-                                            <Style Selector="Button:pointerover">
-                                                <Setter Property="Background" Value="#EE0000"/>
-                                            </Style>
-                                        </Button.Styles>
-                                        <StackPanel Orientation="Horizontal" Spacing="5">
-                                            <PathIcon Data="{StaticResource DeleteIcon}" Width="16" Height="16"/>
-                                            <TextBlock Name="ResetManagerButtonText"
-                                                       Text="{loc:Localize Settings.ResetManagerButton}"/>
-                                        </StackPanel>
-                                    </Button>
-                                </StackPanel>
-                            </Border>
+                    <Border Classes="group">
+                        <StackPanel>
+                            <TextBlock Classes="section" Text="{loc:Localize Settings.Background}"/>
+                            <Grid ColumnDefinitions="*,Auto" ColumnSpacing="12" MinHeight="41">
+                                <TextBlock Classes="label" Text="{loc:Localize Settings.EnableBackgroundTitleUpdates}"/>
+                                <ToggleSwitch Name="BackgroundTitleUpdatesCheckBox" Grid.Column="1"
+                                              AutomationProperties.Name="{loc:Localize Settings.EnableBackgroundTitleUpdates}"/>
+                            </Grid>
+                            <Grid ColumnDefinitions="*,Auto" ColumnSpacing="12" MinHeight="41">
+                                <TextBlock Classes="label" Text="{loc:Localize Settings.EnableBackgroundAddonPreload}"/>
+                                <ToggleSwitch Name="BackgroundAddonPreloadCheckBox" Grid.Column="1"
+                                              AutomationProperties.Name="{loc:Localize Settings.EnableBackgroundAddonPreload}"/>
+                            </Grid>
                         </StackPanel>
+                    </Border>
+                </StackPanel>
+
+                <StackPanel Name="ExperimentalPage" IsVisible="{Binding #ExperimentalTab.IsSelected}">
+                    <TextBlock Classes="section" Text="{loc:Localize Settings.ExperimentalHistory}"/>
+                    <Grid ColumnDefinitions="*,Auto" ColumnSpacing="12" MinHeight="41">
+                        <TextBlock Classes="label" Text="{loc:Localize Settings.MemberHistoryExperimental}"/>
+                        <ToggleSwitch Name="MemberHistoryExperimentalCheckBox" Grid.Column="1"
+                                      AutomationProperties.Name="{loc:Localize Settings.MemberHistoryExperimental}"/>
+                    </Grid>
+                    <TextBlock Classes="hint" Text="{loc:Localize Settings.MemberHistoryExperimentalDescription}"/>
+                    <Border Classes="group">
+                        <StackPanel>
+                            <TextBlock Classes="section" Text="{loc:Localize Settings.ExperimentalLocal}"/>
+                            <Grid ColumnDefinitions="*,Auto" ColumnSpacing="12" MinHeight="41">
+                                <TextBlock Classes="label" Text="{loc:Localize Settings.LocalAddonDiscoveryExperimental}"/>
+                                <ToggleSwitch Name="LocalAddonDiscoveryExperimentalCheckBox" Grid.Column="1"
+                                              AutomationProperties.Name="{loc:Localize Settings.LocalAddonDiscoveryExperimental}"/>
+                            </Grid>
+                            <TextBlock Classes="hint" Text="{loc:Localize Settings.LocalAddonDiscoveryExperimentalDescription}"/>
+                        </StackPanel>
+                    </Border>
+                </StackPanel>
+
+                <StackPanel Name="ManagePage" IsVisible="{Binding #ManageTab.IsSelected}">
+                    <TextBlock Classes="section" Text="{loc:Localize Settings.GameFolders}"/>
+                    <Grid ColumnDefinitions="*,Auto" ColumnSpacing="10" MinHeight="46">
+                        <TextBlock Classes="label" Text="{loc:Localize Settings.GameLocation}"/>
+                        <Button Name="PathRecoveryButton" Grid.Column="1" Classes="action" Click="OnPathRecovery"
+                                Content="{loc:Localize Settings.ChangeLocation}"/>
+                    </Grid>
+                    <Grid ColumnDefinitions="*,Auto" ColumnSpacing="10" MinHeight="46">
+                        <TextBlock Classes="label" Text="{loc:Localize Settings.PathHealthButton}"/>
+                        <Button Name="PathHealthButton" Grid.Column="1" Classes="action" Click="OnPathHealth"
+                                Content="{loc:Localize Settings.FolderCheck}"/>
+                    </Grid>
+                    <Border Classes="group">
+                        <StackPanel>
+                            <TextBlock Classes="section" Text="{loc:Localize Settings.HelpAndLogs}"/>
+                            <Grid ColumnDefinitions="*,Auto" ColumnSpacing="10" MinHeight="46">
+                                <TextBlock Classes="label" Text="{loc:Localize Settings.Report}"/>
+                                <Button Name="DiagnosticReportButton" Grid.Column="1" Classes="action" Click="OnDiagnosticReport"
+                                        Content="{loc:Localize Settings.CreateReport}" ToolTip.Tip="{loc:Localize Diagnostics.Description}"/>
+                            </Grid>
+                            <Grid ColumnDefinitions="*,Auto" ColumnSpacing="10" Margin="0,7">
+                                <StackPanel Spacing="3" VerticalAlignment="Center">
+                                    <TextBlock Classes="label" Text="{loc:Localize Settings.LogLocation}"/>
+                                    <TextBlock Name="LogLocationText" FontSize="12" Foreground="#B3B7BD"
+                                               TextTrimming="CharacterEllipsis" ToolTip.Tip="{Binding #LogLocationText.Text}"/>
+                                </StackPanel>
+                                <Button Grid.Column="1" Classes="action" Click="OnOpenLogFolder" Content="{loc:Localize Settings.Open}"/>
+                            </Grid>
+                            <Grid ColumnDefinitions="*,Auto" ColumnSpacing="12" MinHeight="41">
+                                <TextBlock Classes="label" Text="{loc:Localize Settings.ShowConsoleOnStartup}"/>
+                                <ToggleSwitch Name="ShowConsoleCheckBox" Grid.Column="1"
+                                              AutomationProperties.Name="{loc:Localize Settings.ShowConsoleOnStartup}"/>
+                            </Grid>
+                        </StackPanel>
+                    </Border>
+                    <Border Classes="group">
+                        <Expander HorizontalAlignment="Stretch" HorizontalContentAlignment="Stretch"
+                                  Background="#201B1B" BorderBrush="#5F3535" Name="ResetSection">
+                            <Expander.Header>
+                                <TextBlock Name="ResetManagerTitleText" Foreground="#FFABA5"
+                                           Text="{loc:Localize Settings.ResetManagerTitle}"/>
+                            </Expander.Header>
+                            <StackPanel Spacing="10">
+                                <TextBlock x:Name="ResetManagerDescriptionText" Classes="hint"
+                                           Text="{loc:Localize Settings.ResetManagerDescriptionSoft}"/>
+                                <TextBlock Classes="hint" Text="{loc:Localize Settings.ResetManagerWarning}" Foreground="#FFABA5"/>
+                                <Button Name="ResetManagerButton" Click="OnResetManager" BorderBrush="#A54945"
+                                        Foreground="#FFABA5" HorizontalAlignment="Left">
+                                    <TextBlock Name="ResetManagerButtonText" Text="{loc:Localize Settings.ResetManagerButton}"/>
+                                </Button>
+                            </StackPanel>
+                        </Expander>
+                    </Border>
+                </StackPanel>
+
+                <StackPanel Name="UpdatePage" IsVisible="{Binding #UpdateTab.IsSelected}">
+                    <Grid ColumnDefinitions="Auto,*" ColumnSpacing="14" Margin="0,2,0,20">
+                        <Image Source="/Assets/logo.png" Width="48" Height="48"/>
+                        <StackPanel Grid.Column="1" VerticalAlignment="Center" Spacing="4">
+                            <TextBlock Text="{loc:Localize MainWindow.Title}" FontSize="17" FontWeight="SemiBold" TextWrapping="Wrap"/>
+                            <TextBlock Name="VersionText" Classes="hint"/>
+                        </StackPanel>
+                    </Grid>
+                    <WrapPanel Orientation="Horizontal">
+                        <Button Name="UpdateButton" Click="OnCheckForUpdate" Content="{loc:Localize Settings.CheckForUpdate}"/>
+                    </WrapPanel>
+                    <Border Classes="group">
+                        <Expander HorizontalAlignment="Stretch" Header="{loc:Localize Settings.BuildDetails}">
+                            <SelectableTextBlock Name="BuildVersionDetails" TextWrapping="Wrap"/>
+                        </Expander>
                     </Border>
                 </StackPanel>
             </StackPanel>
         </ScrollViewer>
-    </DockPanel>
+
+        <Border Grid.Row="1" Grid.ColumnSpan="2" Background="#191A1C" BorderBrush="#34363A"
+                BorderThickness="0,1,0,0" Padding="16,12">
+            <StackPanel Orientation="Horizontal" HorizontalAlignment="Right" Spacing="8">
+                <Button Name="CancelButton" MinWidth="96" Click="OnCancel" Content="{loc:Localize Dialog.Cancel}"/>
+                <Button Name="SaveButton" MinWidth="96" Click="OnSave" Classes="accent" Content="{loc:Localize Dialog.Save}"/>
+            </StackPanel>
+        </Border>
+    </Grid>
 </Window>

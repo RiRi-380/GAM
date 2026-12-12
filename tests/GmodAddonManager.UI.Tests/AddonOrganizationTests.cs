@@ -21,6 +21,36 @@ public sealed class AddonOrganizationTests : IDisposable
 {
     private readonly string root = Path.Combine(Path.GetTempPath(), $"gam-organization-{Guid.NewGuid():N}");
 
+    [AvaloniaTheory]
+    [InlineData("ja-JP", 640)]
+    [InlineData("en-US", 640)]
+    [InlineData("en-US", 1280)]
+    public Task ToolsMenuExposesSavedSetupsAndTroubleshootingWithoutOverlappingSearch(string language, int width) =>
+        WithWindowAsync(async (window, main, _) =>
+        {
+            window.Width = width;
+            window.UpdateLayout();
+            var button = window.FindControl<Button>("ToolsMenuButton")!;
+            var search = window.FindControl<TextBox>("SearchTextBox")!;
+            var allOff = window.GetVisualDescendants().OfType<Button>().Single(b => b.Command == main.AllOffCommand);
+            Assert.Equal(L.Get("MainWindow.AllOff"), allOff.Content);
+            var searchX = search.TranslatePoint(default, window)!.Value.X;
+            Assert.True(allOff.TranslatePoint(default, window)!.Value.X + allOff.Bounds.Width < searchX);
+            Assert.True(searchX + search.Bounds.Width <= window.ClientSize.Width);
+            Assert.True(search.Bounds.Width >= 120);
+            await ClickAsync(window, button);
+            var menu = Assert.IsType<MenuFlyout>(button.Flyout);
+            await WaitForAsync(() => menu.IsOpen);
+            var items = menu.Items.OfType<MenuItem>().ToArray();
+            Assert.Equal(2, items.Length);
+            Assert.Same(main.OpenEnvironmentCommand, items[0].Command);
+            Assert.Same(main.OpenTrialsCommand, items[1].Command);
+            Assert.All(items, item => Assert.True(item.IsEffectivelyEnabled));
+            Assert.Equal(L.Get("Environment.Title"), Avalonia.Automation.AutomationProperties.GetName(items[0]));
+            Assert.Equal(L.Get("Trials.Title"), Avalonia.Automation.AutomationProperties.GetName(items[1]));
+            menu.Hide();
+        }, language: language);
+
     [AvaloniaFact]
     public Task ClearResetsTheActualSearchBoxAndDoesNotReplayPendingInput() =>
         WithWindowAsync(async (window, main, _) =>

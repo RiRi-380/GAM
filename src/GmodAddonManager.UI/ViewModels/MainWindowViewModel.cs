@@ -80,7 +80,7 @@ public sealed class MainWindowViewModel : ViewModelBase, IDisposable
         UndoCommand = ReactiveCommand.CreateFromTask(UndoLastActionAsync);
         AllOffCommand = ReactiveCommand.CreateFromTask(AllOffAsync);
         OpenSettingsCommand = ReactiveCommand.CreateFromTask(OpenSettingsAsync);
-        RecoverTrialCommand = ReactiveCommand.CreateFromTask(RecoverTrialAsync);
+        OpenTrialsCommand = ReactiveCommand.CreateFromTask(OpenTrialsAsync);
         RepairTrialPathCommand = ReactiveCommand.CreateFromTask(() =>
             RunSettingsActionSafeAsync(RunManualPathRecoveryAsync, "PathRecoveryRequested"));
         OpenEnvironmentCommand = ReactiveCommand.CreateFromTask(OpenEnvironmentAsync);
@@ -295,12 +295,16 @@ public sealed class MainWindowViewModel : ViewModelBase, IDisposable
     public ReactiveCommand<Unit, Unit> UndoCommand { get; }
     public ReactiveCommand<Unit, Unit> AllOffCommand { get; }
     public ReactiveCommand<Unit, Unit> OpenSettingsCommand { get; }
-    public ReactiveCommand<Unit, Unit> RecoverTrialCommand { get; }
+    public ReactiveCommand<Unit, Unit> OpenTrialsCommand { get; }
     public ReactiveCommand<Unit, Unit> RepairTrialPathCommand { get; }
     public bool TrialRecoveryRequired => addonManager.HasActiveTrial;
 
-    private async Task RecoverTrialAsync()
+    private async Task OpenTrialsAsync()
     {
+        // Recovery must remain accessible while the normal editing commands are locked.
+        if (!TrialRecoveryRequired && (!isInitialized || IsBusy || !AssetListViewModel.IsAssetMutationEnabled))
+            return;
+
         if (Avalonia.Application.Current?.ApplicationLifetime is
             Avalonia.Controls.ApplicationLifetimes.IClassicDesktopStyleApplicationLifetime { MainWindow: { } owner })
             await ShowTrialsAsync(owner);
@@ -1053,10 +1057,6 @@ public sealed class MainWindowViewModel : ViewModelBase, IDisposable
             }
             AddonGridViewModel.ReloadSettings(updatedSettings);
 
-            if (dialog.TrialsRequested)
-            {
-                await ShowTrialsAsync(mainWindow);
-            }
             if (dialog.WasSaved)
             {
                 await RefreshAddonsAsync(showProgress: false);

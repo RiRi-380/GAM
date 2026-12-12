@@ -6,6 +6,11 @@
         x:Class="GmodAddonManager.UI.Views.EnvironmentDialog"
         Title="{loc:Localize Environment.Title}" WindowStartupLocation="CenterOwner"
         Width="820" Height="630" MinWidth="570" MinHeight="540" ShowInTaskbar="False">
+    <Window.Styles>
+        <Style Selector="Button#SaveRecord:disabled /template/ ContentPresenter">
+            <Setter Property="Foreground" Value="#A9B4BF"/>
+        </Style>
+    </Window.Styles>
     <Grid Margin="18" RowDefinitions="Auto,Auto,Auto,Auto,*,Auto" RowSpacing="9" Name="LayoutRoot">
         <Grid ColumnDefinitions="*,Auto" ColumnSpacing="10">
             <StackPanel Spacing="4">
