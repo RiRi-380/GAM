@@ -972,26 +972,14 @@ namespace GmodAddonManager.Core.Services
 
             if (needsSave)
             {
-                await SaveConfigurationAsync();
+                await SaveConfigurationImmediatelyAsync();
             }
 
-            ISet<string>? smartAppliedNewSubscriptionIds = null;
-            if (smartReconciliation?.MembershipChanged == true)
-            {
-                var applied = await UpdateAddonStatesAsync();
-                if (applied)
-                {
-                    smartAppliedNewSubscriptionIds = new HashSet<string>(
-                        observation.NewlySubscribedIds,
-                        StringComparer.Ordinal);
-                }
-            }
-
-            await ApplyPendingNewSubscriptionStatesAsync(
+            await ApplyMembershipChangesAsync(
                 snapshot,
-                observation,
                 "EnsureAllAddonsInSubscribeAsset",
-                smartAppliedNewSubscriptionIds);
+                smartReconciliation,
+                observation);
         }
 
         public async Task<bool> RefreshGmodDisabledAddonsFromRuntimeAsync()
@@ -1177,16 +1165,14 @@ namespace GmodAddonManager.Core.Services
             }
         }
 
-        private async Task ApplyPendingNewSubscriptionStatesAsync(
+        private async Task ApplyMembershipChangesAsync(
             SteamWorkshopSnapshot snapshot,
-            SubscriptionObservationResult observation,
             string operationName,
-            ISet<string>? alreadyAppliedAddonIds = null)
+            SmartAssetReconciliationResult? smartChanges = null,
+            SubscriptionObservationResult? observation = null,
+            IReadOnlyList<Asset>? removedAssets = null)
         {
-            if (snapshot == null ||
-                observation == null ||
-                !snapshot.IsAuthoritative ||
-                !observation.IsAuthoritative)
+            if (!snapshot.IsAuthoritative || observation?.IsAuthoritative == false)
             {
                 return;
             }
@@ -1194,15 +1180,10 @@ namespace GmodAddonManager.Core.Services
             var subscribedIds = new HashSet<string>(
                 snapshot.SubscribedIds.Where(IsWorkshopNumericId),
                 StringComparer.Ordinal);
-            var newlyObservedIds = new HashSet<string>(
-                observation.NewlySubscribedIds
-                    .Where(IsWorkshopNumericId)
-                    .Where(subscribedIds.Contains),
-                StringComparer.Ordinal);
-            if (GetPendingNewSubscriptionIds(
-                    subscribedIds,
-                    newlyObservedIds,
-                    alreadyAppliedAddonIds).Count == 0)
+            if (smartChanges?.MembershipChanged != true &&
+                removedAssets == null &&
+                (observation == null || GetPendingNewSubscriptionIds(
+                    subscribedIds, observation.NewlySubscribedIds).Count == 0))
             {
                 return;
             }
@@ -1210,73 +1191,73 @@ namespace GmodAddonManager.Core.Services
             await _runtimeReconcileGate.WaitAsync();
             try
             {
-                var pendingIds = GetPendingNewSubscriptionIds(
-                    subscribedIds,
-                    newlyObservedIds,
-                    alreadyAppliedAddonIds);
-                if (pendingIds.Count == 0)
-                {
-                    return;
-                }
-
-                // GMod remains authoritative for external transitions. Import
-                // those transitions before calculating the new IDs' desired state,
-                // then write only the newly subscribed scope below.
+                // Compare both configurations against the same GMod-side
+                // observation. An interrupted write cannot be superseded here.
                 var reconciliation =
                     await TryReconcileGmodDisabledAddonsFromRuntimeAsync(
                         operationName + ".ReconcileGmodState",
                         subscribedIds);
-                if (reconciliation == null ||
-                    reconciliation.PendingRecovery ==
-                        PendingGamRuntimeWriteRecovery.NotApplied ||
-                    reconciliation.PendingRecovery ==
-                        PendingGamRuntimeWriteRecovery.Conflicted)
+                if (configuration.PendingGamRuntimeWrite != null ||
+                    reconciliation?.PendingRecovery is PendingGamRuntimeWriteRecovery.NotApplied
+                        or PendingGamRuntimeWriteRecovery.Conflicted)
                 {
                     return;
                 }
 
-                pendingIds = GetPendingNewSubscriptionIds(
-                    subscribedIds,
-                    newlyObservedIds,
-                    alreadyAppliedAddonIds);
+                var pendingIds = GetChangedMembershipTargetIds(
+                    subscribedIds, smartChanges, removedAssets);
+                var hasDesiredChanges = pendingIds.Count > 0;
+                if (reconciliation == null)
+                {
+                    // Never write without a valid observation. A running game
+                    // still needs its normal exit-time reconcile for a confirmed
+                    // desired change, provided no unresolved journal exists.
+                    if (hasDesiredChanges && IsGmodCurrentlyRunning())
+                    {
+                        QueueRuntimeApplyOrRemember(operationName);
+                    }
+                    return;
+                }
+
+                if (observation != null)
+                {
+                    // A new subscription needs an initial application even when
+                    // its Smart membership is neutral. Apply overlapping IDs once.
+                    pendingIds.UnionWith(GetPendingNewSubscriptionIds(
+                        subscribedIds, observation.NewlySubscribedIds));
+                }
                 if (pendingIds.Count == 0)
                 {
                     return;
                 }
 
-                var targetStates = pendingIds.ToDictionary(
-                    addonId => addonId,
-                    addonId => assetStateResolver.Resolve(
-                        addonId,
-                        configuration.Assets,
-                        subscribedIds).DesiredEnabled,
-                    StringComparer.Ordinal);
-
                 if (IsGmodCurrentlyRunning())
                 {
-                    QueueNewSubscriptionRuntimeApply(operationName);
+                    QueueRuntimeApplyOrRemember(operationName);
                     return;
                 }
 
-                if (ApplyAddonStateStoreBulk(
-                        targetStates,
-                        allowConflictSupersede: false,
-                        out _))
+                if (hasDesiredChanges)
                 {
-                    foreach (var targetState in targetStates)
+                    var result = await UpdateAddonStatesCoreAsync(
+                        logEvents: true,
+                        parentOperationId: null,
+                        progress: null,
+                        observeExternalChanges: false,
+                        allowConflictSupersede: false,
+                        runtimeScope: pendingIds);
+                    if (!result.Succeeded && result.FailureCode != "subscription_state_unavailable")
                     {
-                        if (configuration.AddonMetadata.TryGetValue(
-                                targetState.Key,
-                                out var metadata))
-                        {
-                            metadata.IsEnabled = targetState.Value;
-                        }
+                        // The journal may represent a completed write whose
+                        // attribution failed. Let the next observation decide.
+                        QueueRuntimeApplyOrRemember(operationName);
                     }
+                    return;
+                }
 
-                    // ApplyAddonStateStoreBulk durably saves the runtime
-                    // attribution before returning. Persist the metadata cache
-                    // changed above as a separate step so a restart does not
-                    // reload stale enabled values for the new subscription.
+                if (ApplyNewSubscriptionStates(pendingIds))
+                {
+                    // Persist the metadata cache after the durable runtime journal.
                     await SaveConfigurationImmediatelyAsync();
                     return;
                 }
@@ -1287,7 +1268,7 @@ namespace GmodAddonManager.Core.Services
                 }
                 else
                 {
-                    QueueNewSubscriptionRuntimeApply(operationName);
+                    QueueRuntimeApplyOrRemember(operationName);
                 }
             }
             finally
@@ -1296,10 +1277,27 @@ namespace GmodAddonManager.Core.Services
             }
         }
 
-        private List<string> GetPendingNewSubscriptionIds(
+        private bool ApplyNewSubscriptionStates(ISet<string> pendingIds)
+        {
+            var targetStates = BuildExpectedStatesForAssets(configuration.Assets, pendingIds);
+            if (!ApplyAddonStateStoreBulk(targetStates, allowConflictSupersede: false, out _))
+            {
+                return false;
+            }
+
+            foreach (var target in targetStates)
+            {
+                if (configuration.AddonMetadata.TryGetValue(target.Key, out var metadata))
+                {
+                    metadata.IsEnabled = target.Value;
+                }
+            }
+            return true;
+        }
+
+        private HashSet<string> GetPendingNewSubscriptionIds(
             ISet<string> subscribedIds,
-            IEnumerable<string> newlyObservedIds,
-            ISet<string>? alreadyAppliedAddonIds = null)
+            IEnumerable<string> newlyObservedIds)
         {
             var pendingIds = new HashSet<string>(
                 newlyObservedIds ?? Enumerable.Empty<string>(),
@@ -1318,19 +1316,7 @@ namespace GmodAddonManager.Core.Services
             }
 
             pendingIds.IntersectWith(subscribedIds);
-            if (alreadyAppliedAddonIds != null)
-            {
-                pendingIds.ExceptWith(alreadyAppliedAddonIds);
-            }
-            return pendingIds
-                .Where(IsWorkshopNumericId)
-                .OrderBy(id => id, StringComparer.Ordinal)
-                .ToList();
-        }
-
-        private void QueueNewSubscriptionRuntimeApply(string operationName)
-        {
-            _ = QueueRuntimeApplyOrRemember(operationName);
+            return pendingIds;
         }
 
         internal async Task<bool> FinalizeRuntimeAttributionConflictAsync(
@@ -2019,26 +2005,11 @@ namespace GmodAddonManager.Core.Services
                 await SaveConfigurationImmediatelyAsync();
             }
 
-            ISet<string>? smartAppliedNewSubscriptionIds = null;
-            if (smartReconciliation?.MembershipChanged == true)
-            {
-                // Membership is already materialized before the resolver runs.
-                // This applies both additions and confirmed removals; while GMod
-                // is running, the existing state pipeline safely queues the write.
-                var applied = await UpdateAddonStatesAsync();
-                if (applied)
-                {
-                    smartAppliedNewSubscriptionIds = new HashSet<string>(
-                        observation.NewlySubscribedIds,
-                        StringComparer.Ordinal);
-                }
-            }
-
-            await ApplyPendingNewSubscriptionStatesAsync(
+            await ApplyMembershipChangesAsync(
                 snapshot,
-                observation,
                 "FinalizeWorkshopInventory",
-                smartAppliedNewSubscriptionIds);
+                smartReconciliation,
+                observation);
 
             return visibleAddons;
         }
@@ -3832,26 +3803,14 @@ namespace GmodAddonManager.Core.Services
                 metadataChanged ||
                 smartReconciliation?.ConfigurationChanged == true)
             {
-                await SaveConfigurationAsync();
+                await SaveConfigurationImmediatelyAsync();
             }
 
-            ISet<string>? smartAppliedNewSubscriptionIds = null;
-            if (smartReconciliation?.MembershipChanged == true)
-            {
-                var applied = await UpdateAddonStatesAsync();
-                if (applied)
-                {
-                    smartAppliedNewSubscriptionIds = new HashSet<string>(
-                        observation.NewlySubscribedIds,
-                        StringComparer.Ordinal);
-                }
-            }
-
-            await ApplyPendingNewSubscriptionStatesAsync(
+            await ApplyMembershipChangesAsync(
                 workshopSnapshot,
-                observation,
                 "ScanForNewAddons",
-                smartAppliedNewSubscriptionIds);
+                smartReconciliation,
+                observation);
 
             return newAddons;
         }
@@ -7950,9 +7909,10 @@ namespace GmodAddonManager.Core.Services
             undoManager.RecordAction(undoAction);
 
             SmartAssetReconciliationResult? reconciliation = null;
+            SteamWorkshopSnapshot snapshot;
             try
             {
-                var snapshot = GetWorkshopSnapshotFromCache();
+                snapshot = GetWorkshopSnapshotFromCache();
                 if (snapshot.IsAuthoritative)
                 {
                     RefreshClassificationMetadataForIds(snapshot.SubscribedIds);
@@ -7970,22 +7930,7 @@ namespace GmodAddonManager.Core.Services
                 throw;
             }
 
-            if (reconciliation?.MembershipChanged == true)
-            {
-                try
-                {
-                    await UpdateAddonStatesAsync();
-                }
-                catch (Exception ex)
-                {
-                    QueueRuntimeApplyOrRemember("CreateSmartAssetAsync");
-                    errorHandler.HandleError(
-                        ex,
-                        "Smart Asset creation was saved; runtime reconciliation was queued",
-                        ErrorSeverity.Warning);
-                }
-            }
-
+            await ApplySavedSmartChangesAsync(snapshot, reconciliation, nameof(CreateSmartAssetAsync));
             return asset;
         }
 
@@ -8007,22 +7952,7 @@ namespace GmodAddonManager.Core.Services
                 await SaveConfigurationImmediatelyAsync();
             }
 
-            if (result.MembershipChanged)
-            {
-                try
-                {
-                    await UpdateAddonStatesAsync();
-                }
-                catch (Exception ex)
-                {
-                    QueueRuntimeApplyOrRemember("ReconcileSmartAssetsAsync");
-                    errorHandler.HandleError(
-                        ex,
-                        "Smart Asset reconciliation was saved; runtime reconciliation was queued",
-                        ErrorSeverity.Warning);
-                }
-            }
-
+            await ApplySavedSmartChangesAsync(snapshot, result, nameof(ReconcileSmartAssetsAsync));
             return result;
         }
 
@@ -8105,24 +8035,25 @@ namespace GmodAddonManager.Core.Services
                 configuration,
                 asset,
                 groupId);
-            var requiresRuntimeReconcile = false;
-            if (asset.IsSmart)
+            var snapshot = asset.IsSmart ? GetWorkshopSnapshotFromCache() : null;
+            SmartAssetReconciliationResult? reconciliation = null;
+            if (snapshot?.IsAuthoritative == true)
             {
-                var snapshot = GetWorkshopSnapshotFromCache();
-                if (snapshot.IsAuthoritative)
-                {
-                    RefreshClassificationMetadataForIds(snapshot.SubscribedIds);
-                    requiresRuntimeReconcile = smartAssetReconciliationService.Reconcile(
-                        configuration,
-                        snapshot.SubscribedIds).MembershipChanged;
-                }
+                RefreshClassificationMetadataForIds(snapshot.SubscribedIds);
+                reconciliation = smartAssetReconciliationService.Reconcile(
+                    configuration,
+                    snapshot.SubscribedIds);
             }
 
             await CommitAssetGroupMutationAsync(
                 undoAction,
                 rollback,
-                requiresRuntimeReconcile,
+                requiresRuntimeReconcile: false,
                 "Asset creation inside an Asset Group");
+            if (snapshot != null)
+            {
+                await ApplySavedSmartChangesAsync(snapshot, reconciliation, nameof(CreateAssetInGroupAsync));
+            }
             return asset;
         }
 
@@ -8835,6 +8766,7 @@ namespace GmodAddonManager.Core.Services
                     AssetId = asset.Id,
                     AssetName = asset.Name
                 };
+                RecordImportUndoScope(undoAction, new[] { asset }, snapshot, impact);
                 undoManager.RecordAction(undoAction);
                 await SaveConfigurationImmediatelyAsync();
             }
@@ -8850,6 +8782,10 @@ namespace GmodAddonManager.Core.Services
             }
 
             var runtimeApplySkipped = !await ApplyGamImportRuntimeImpactAsync(impact);
+            if (runtimeApplySkipped)
+            {
+                undoAction.AffectedAddonIds!.Clear();
+            }
             return (asset, runtimeApplySkipped);
         }
 
@@ -9029,6 +8965,7 @@ namespace GmodAddonManager.Core.Services
                             ? previousMaxNestedDepth
                             : null
                 };
+                RecordImportUndoScope(undoAction, importedAssets, snapshot, impact);
                 undoManager.RecordAction(undoAction);
                 await SaveConfigurationImmediatelyAsync();
             }
@@ -9047,6 +8984,10 @@ namespace GmodAddonManager.Core.Services
             }
 
             var runtimeApplySkipped = !await ApplyGamImportRuntimeImpactAsync(impact);
+            if (runtimeApplySkipped)
+            {
+                undoAction.AffectedAddonIds!.Clear();
+            }
 
             return new GamAssetImportResult(
                 importedAssets,
@@ -11439,7 +11380,8 @@ namespace GmodAddonManager.Core.Services
             IProgress<(int current, int total)>? progress,
             bool observeExternalChanges,
             bool allowConflictSupersede = true,
-            GamImportRuntimeImpact? approvedImportImpact = null)
+            GamImportRuntimeImpact? approvedImportImpact = null,
+            ISet<string>? runtimeScope = null)
         {
             if (!TryGetSubscribedAddonIdSet(
                     "UpdateAddonStates",
@@ -11506,6 +11448,10 @@ namespace GmodAddonManager.Core.Services
                 }
             }
 
+            if (runtimeScope != null)
+            {
+                subscribedAddonIds.IntersectWith(runtimeScope);
+            }
             var expectedStates = BuildExpectedStatesForAssets(
                 configuration.Assets,
                 subscribedAddonIds);
@@ -12189,6 +12135,7 @@ namespace GmodAddonManager.Core.Services
             var actionHandled = false;
             var configurationPersisted = false;
             var requiresRuntimeReconcile = false;
+            IReadOnlyList<Asset>? removedByUndo = null;
             var imagePathsToDeleteAfterPersist = new List<string>();
             var previousLastUpdated = configuration.LastUpdated;
             Action? rollbackMutation = null;
@@ -12234,7 +12181,7 @@ namespace GmodAddonManager.Core.Services
                                 };
                                 configuration.Assets.RemoveAt(assetIndex);
                                 actionHandled = true;
-                                requiresRuntimeReconcile = true;
+                                removedByUndo = new[] { removedAsset };
                             }
                         }
                         break;
@@ -12553,7 +12500,7 @@ namespace GmodAddonManager.Core.Services
                                 configuration.MaxNestedGroupDepth = previousDepth;
                             }
                             actionHandled = true;
-                            requiresRuntimeReconcile = true;
+                            removedByUndo = removedAssets;
                         }
                         break;
 
@@ -12780,7 +12727,18 @@ namespace GmodAddonManager.Core.Services
                     TryDeleteImportedAssetImage(imagePath);
                 }
 
-                if (requiresRuntimeReconcile)
+                if (removedByUndo != null)
+                {
+                    var affected = GetUndoRuntimeAssets(removedByUndo, action);
+                    if (affected.Any(asset => asset.State != AddonState.Disabled && asset.Addons.Count > 0))
+                    {
+                        await ApplyMembershipChangesAsync(
+                            GetWorkshopSnapshotFromCache(),
+                            "UndoAsync.RemovedAssets",
+                            removedAssets: affected);
+                    }
+                }
+                else if (requiresRuntimeReconcile)
                 {
                     try
                     {
@@ -12805,10 +12763,13 @@ namespace GmodAddonManager.Core.Services
             {
                 if (configurationPersisted)
                 {
-                    QueueRuntimeApplyOrRemember("UndoAsync.PersistedFailure");
+                    if (requiresRuntimeReconcile)
+                    {
+                        QueueRuntimeApplyOrRemember("UndoAsync.PersistedFailure");
+                    }
                     errorHandler.HandleError(
                         ex,
-                        "Undo was saved; runtime reconciliation was queued",
+                        "Undo was saved, but a subsequent step failed.",
                         ErrorSeverity.Warning);
                     success = true;
                     return true;
