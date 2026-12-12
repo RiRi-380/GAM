@@ -56,7 +56,7 @@ GAMは実行ファイルと同じフォルダーにある `.gam-portable.json` �
 Setup版:
 
 - `.exe`で、ファイル名に `setup` または `installer` を含む
-- 公式名: `GAM-Setup-X.Y.Z.exe`
+- 手動ダウンロードの案内は `GAM-Setup-X.Y.Z.exe`。同じ内容の固定名 `GAM-Setup.exe` も公開し、両方がある場合は v2 の更新処理が短い固定名を優先する
 - 更新時はSHA-256検証後にSetupを起動し、GAMを終了する
 - 登録済みv1からは、旧版と同じAppId・権限範囲・インストール先を引き継いで上書き更新する
 - v1.0.6～v1.0.26の旧Updaterはv2用の再起動引数を渡さないため、Setupが検証済みv1更新を認識し、正常完了後にv2を起動する

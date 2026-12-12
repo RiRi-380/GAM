@@ -350,7 +350,7 @@ public sealed partial class ReleaseHardeningContractTests
         var informationalVersion = props.Descendants("InformationalVersion").Single().Value;
         var localBuild = ReadRepositoryFile("build-release.ps1");
 
-        const string expected = "2.4.0";
+        const string expected = "2.4.1";
         Assert.Equal(expected, version);
         Assert.Equal($"{expected}.0", fileVersion);
         Assert.Equal($"{expected}.0", assemblyVersion);
