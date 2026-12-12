@@ -22,6 +22,7 @@ public partial class EnvironmentDialog : Window
     private EnvironmentRecord? external;
     private IReadOnlyList<EnvironmentRow> rows = [];
     private bool busy;
+    public bool AssetCreated { get; private set; }
 
     public EnvironmentDialog()
     {
@@ -106,6 +107,7 @@ public partial class EnvironmentDialog : Window
         SaveRecord.IsEnabled = current != null && !string.IsNullOrWhiteSpace(RecordName.Text) && deleting == null;
         DeleteRecord.IsEnabled = deleting == null && References.SelectedItem is EnvironmentRecord record &&
             record != external;
+        Extract.IsEnabled = DeleteRecord.IsEnabled;
         OpenComparison.IsEnabled = ExportComparison.IsEnabled = deleting == null;
     }
 
@@ -120,6 +122,17 @@ public partial class EnvironmentDialog : Window
             RecordName.Clear();
             await ReloadHistoryAsync(saved.Id);
             Status.Text = L.Get("Environment.Saved");
+        });
+    }
+
+    private void OnExtract(object? sender, RoutedEventArgs args)
+    {
+        if (References.SelectedItem is not EnvironmentRecord record || record == external) return;
+        Run(async () =>
+        {
+            var asset = await manager!.CreateAssetFromEnvironmentAsync(record.Name, record.Enabled.Keys);
+            AssetCreated = true;
+            Status.Text = L.Format("Environment.Extracted", asset.Name, asset.Addons.Count);
         });
     }
 

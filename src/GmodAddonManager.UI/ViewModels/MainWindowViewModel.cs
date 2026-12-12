@@ -905,7 +905,13 @@ public sealed class MainWindowViewModel : ViewModelBase, IDisposable
             Avalonia.Application.Current?.ApplicationLifetime is not
                 Avalonia.Controls.ApplicationLifetimes.IClassicDesktopStyleApplicationLifetime { MainWindow: { } owner })
             return;
-        await new EnvironmentDialog(addonManager).ShowDialog(owner);
+        var dialog = new EnvironmentDialog(addonManager);
+        await dialog.ShowDialog(owner);
+        if (dialog.AssetCreated)
+        {
+            await RefreshAddonsAsync(rescanWorkshop: false);
+            UpdateUndoState();
+        }
     }
 
     private async Task OpenSwitchSetsAsync()

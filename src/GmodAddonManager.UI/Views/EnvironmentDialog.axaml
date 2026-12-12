@@ -29,12 +29,14 @@
                 <Button Name="ExportComparison" Margin="0,0,0,4" Click="OnExport" Content="{loc:Localize Environment.Export}"
                         ToolTip.Tip="{loc:Localize Environment.ExportHint}"/>
             </WrapPanel>
-            <Grid ColumnDefinitions="Auto,*,Auto" ColumnSpacing="8">
+            <Grid ColumnDefinitions="Auto,*,Auto,Auto" ColumnSpacing="8">
                 <TextBlock VerticalAlignment="Center" Text="{loc:Localize Environment.Reference}"/>
                 <ComboBox Grid.Column="1" Name="References" HorizontalAlignment="Stretch"
                           AutomationProperties.Name="{loc:Localize Environment.Reference}"
                           PlaceholderText="{loc:Localize Environment.Empty}" SelectionChanged="OnReferenceChanged"/>
-                <Button Grid.Column="2" Name="DeleteRecord" Content="{loc:Localize Dialog.Delete}" Click="OnRequestDelete"/>
+                <Button Grid.Column="2" Name="Extract" Content="{loc:Localize Environment.Extract}"
+                        ToolTip.Tip="{loc:Localize Environment.ExtractHint}" Click="OnExtract"/>
+                <Button Grid.Column="3" Name="DeleteRecord" Content="{loc:Localize Dialog.Delete}" Click="OnRequestDelete"/>
             </Grid>
             <StackPanel Name="DeletePrompt" IsVisible="False" Spacing="5">
                 <TextBlock Name="DeleteQuestion" TextWrapping="Wrap"/>

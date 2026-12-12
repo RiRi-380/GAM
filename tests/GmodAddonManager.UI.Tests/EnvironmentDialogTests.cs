@@ -73,6 +73,15 @@ public sealed class EnvironmentDialogTests : IDisposable
             var result = dialog.FindControl<ListBox>("Results")!.Items.Cast<EnvironmentRow>().ToArray();
             Assert.Contains(result, row => row.Id == "100" && row.Kind == EnvironmentDifference.Disabled);
             Assert.Contains(result, row => row.Id == "200" && row.Kind == EnvironmentDifference.Extra);
+            Click(dialog, "Extract");
+            await Ready(dialog);
+            var copy = Assert.Single(manager.GetConfiguration().Assets, asset => !asset.IsSystem);
+            Assert.Equal("Hallway", copy.Name);
+            Assert.Equal(AddonState.Disabled, copy.State);
+            Assert.Equal(["100"], copy.Addons);
+            Assert.Equal(bytes, File.ReadAllBytes(store.NoMountFilePath));
+            Assert.True(await manager.UndoLastActionAsync());
+            Assert.Equal(bytes, File.ReadAllBytes(store.NoMountFilePath));
             Click(dialog, "DeleteRecord");
             await Ready(dialog);
             Click(dialog, "ConfirmDelete");
@@ -126,6 +135,7 @@ public sealed class EnvironmentDialogTests : IDisposable
             Assert.Contains(rows, row => row.Id == "100" && row.Kind == EnvironmentDifference.Disabled);
             Assert.Contains(rows, row => row.Id == "200" && row.Kind == EnvironmentDifference.Extra);
             Assert.False(dialog.FindControl<Button>("DeleteRecord")!.IsEnabled);
+            Assert.False(dialog.FindControl<Button>("Extract")!.IsEnabled);
             Assert.Empty(new EnvironmentHistory(folder).List(out _));
             Assert.Equal(original, File.ReadAllBytes(store.NoMountFilePath));
         }

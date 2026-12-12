@@ -1,4 +1,7 @@
 {
+  "Environment.Extracted": "Created “{0}” with {1} entries. This asset is disabled.",
+  "Environment.ExtractHint": "Create a disabled fixed asset from the saved IDs. GMod settings stay unchanged.",
+  "Environment.Extract": "Create asset",
   "Environment.Exported": "Comparison file saved.",
   "Environment.ExportHint": "Save only enabled Workshop IDs and update dates",
   "Environment.Export": "Export current setup…",

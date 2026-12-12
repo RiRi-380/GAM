@@ -2,12 +2,22 @@ using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
+using System.Threading.Tasks;
 using GmodAddonManager.Core.Models;
 
 namespace GmodAddonManager.Core.Services;
 
 public partial class AddonManager
 {
+    /// <summary>Take a local copy without enabling anything or replacing existing assets.</summary>
+    public Task<Asset> CreateAssetFromEnvironmentAsync(string name, IEnumerable<string> workshopIds)
+    {
+        var document = new GamAssetDocument(name, GamAssetDocumentState.Disabled,
+            GamAssetDocumentMembership.Fixed(workshopIds));
+        var preview = BuildGamAssetImportPreview(document);
+        return ImportGamAssetAsync(preview, preview.SuggestedAssetName);
+    }
+
     /// <summary>Observes the on-disk GMod settings. Never reconciles or changes subscription history.</summary>
     public AddonEnvironment ReadAddonEnvironment()
     {
