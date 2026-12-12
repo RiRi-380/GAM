@@ -341,7 +341,7 @@ public sealed partial class ReleaseHardeningContractTests
     }
 
     [Fact]
-    public void ReleaseVersionTwoPointTwoPointOneHasConsistentMetadataAndNotes()
+    public void CurrentReleaseHasConsistentMetadataAndNotes()
     {
         var props = XDocument.Parse(ReadRepositoryFile("Directory.Build.props"));
         var version = props.Descendants("Version").Single().Value;
@@ -350,13 +350,15 @@ public sealed partial class ReleaseHardeningContractTests
         var informationalVersion = props.Descendants("InformationalVersion").Single().Value;
         var localBuild = ReadRepositoryFile("build-release.ps1");
 
-        Assert.Equal("2.3.1", version);
-        Assert.Equal("2.3.1.0", fileVersion);
-        Assert.Equal("2.3.1.0", assemblyVersion);
-        Assert.Equal("v2.3.1", informationalVersion);
-        Assert.Contains("[string]$Version = \"v2.3.1\"", localBuild, StringComparison.Ordinal);
+        const string expected = "2.4.0";
+        Assert.Equal(expected, version);
+        Assert.Equal($"{expected}.0", fileVersion);
+        Assert.Equal($"{expected}.0", assemblyVersion);
+        Assert.Equal($"v{expected}", informationalVersion);
+        Assert.Contains($"[string]$Version = \"v{expected}\"", localBuild, StringComparison.Ordinal);
         Assert.True(File.Exists(Path.Combine(RepositoryRoot, "SECURITY.md")));
-        Assert.True(File.Exists(Path.Combine(RepositoryRoot, "docs", "releases", "v2.3.1.md")));
+        var notes = ReadRepositoryFile("docs", "releases", $"v{expected}.md");
+        Assert.StartsWith($"# GAM v{expected}\n", NormalizeNewlines(notes), StringComparison.Ordinal);
     }
 
     private static string NormalizeNewlines(string value) =>
