@@ -23,6 +23,31 @@ public sealed class AddonOrganizationTests : IDisposable
 
     [AvaloniaTheory]
     [InlineData("ja-JP", 640)]
+    [InlineData("ja-JP", 1468)]
+    [InlineData("en-US", 640)]
+    [InlineData("en-US", 1468)]
+    public Task AddonGridLabelsFitAfterLayout(string language, int width) =>
+        WithWindowAsync(async (window, main, _) =>
+        {
+            window.Width = width;
+            foreach (var selected in new[] { false, true })
+            {
+                main.AddonGridViewModel.IsSelectionMode = selected;
+                await Avalonia.Threading.Dispatcher.UIThread.InvokeAsync(window.UpdateLayout,
+                    Avalonia.Threading.DispatcherPriority.Render);
+                var grid = window.GetVisualDescendants().OfType<AddonGridView>().Single();
+                foreach (var key in new[] { "AddonGrid.Header", "AddonGrid.SelectionMode" })
+                {
+                    var label = Assert.Single(grid.GetVisualDescendants().OfType<TextBlock>(),
+                        text => text.IsEffectivelyVisible && text.Text == L.Get(key));
+                    Assert.True(label.Bounds.Width >= label.TextLayout.Width,
+                        $"{key} requires {label.TextLayout.Width} but was arranged at {label.Bounds.Width}.");
+                }
+            }
+        }, language: language);
+
+    [AvaloniaTheory]
+    [InlineData("ja-JP", 640)]
     [InlineData("en-US", 640)]
     [InlineData("en-US", 1280)]
     public Task ToolsMenuExposesSavedSetupsAndTroubleshootingWithoutOverlappingSearch(string language, int width) =>

@@ -12,6 +12,8 @@
              x:DataType="vm:AddonGridViewModel">
     
     <UserControl.Resources>
+        <!-- Keep Japanese fallback consistent between measuring and drawing auto-sized labels. -->
+        <FontFamily x:Key="GridLabelFont">Yu Gothic UI, Meiryo UI, Segoe UI</FontFamily>
         <!-- アイテムテンプレート -->
         <DataTemplate x:Key="AddonItemTemplate" x:DataType="vm:AddonItemViewModel">
             <Border Width="200" 
@@ -213,6 +215,7 @@
                       ColumnDefinitions="Auto,*,Auto">
                     <TextBlock Grid.Column="0"
                                Text="{loc:Localize AddonGrid.Header}"
+                               FontFamily="{StaticResource GridLabelFont}"
                                FontSize="16"
                                FontWeight="Bold"
                                VerticalAlignment="Center"/>
@@ -291,6 +294,7 @@
                                       VerticalAlignment="Center"
                                       IsVisible="{Binding IsSelectionMode}"/>
                             <TextBlock Text="{loc:Localize AddonGrid.SelectionMode}"
+                                       FontFamily="{StaticResource GridLabelFont}"
                                        FontSize="12"
                                        VerticalAlignment="Center"/>
                         </StackPanel>
