@@ -9,7 +9,7 @@ using GmodAddonManager.Core.Models;
 namespace GmodAddonManager.UI.Services;
 
 internal sealed record EnvironmentRecord(Guid Id, string Name, DateTime CapturedUtc,
-    IReadOnlyDictionary<string, DateTime?> Enabled)
+    IReadOnlyDictionary<string, DateTime?> Enabled, IReadOnlySet<string>? Disabled = null)
 {
     public override string ToString() => Id == Guid.Empty ? $"↔  {Name}  ({Enabled.Count})" :
         $"{CapturedUtc.ToLocalTime():yyyy-MM-dd HH:mm}   {Name}   ({Enabled.Count})";
@@ -26,16 +26,19 @@ internal sealed class EnvironmentHistory(string profile)
     {
         name = name.Trim();
         if (!ValidName(name)) throw new ArgumentException("Invalid record name.", nameof(name));
-        var record = new EnvironmentRecord(Guid.NewGuid(), name, environment.ObservedUtc, environment.Enabled);
+        var disabled = environment.Items.Values.Where(item => !item.Enabled).Select(item => item.Id)
+            .ToHashSet(StringComparer.Ordinal);
+        var record = new EnvironmentRecord(Guid.NewGuid(), name, environment.ObservedUtc, environment.Enabled, disabled);
         byte[] bytes = JsonSerializer.SerializeToUtf8Bytes(new
         {
-            version = 1,
+            version = 2,
             name = record.Name,
             capturedUtc = record.CapturedUtc,
-            enabled = record.Enabled
+            enabled = record.Enabled,
+            disabled
         });
-        if (bytes.Length > MaxBytes || record.Enabled.Count > MaxEntries ||
-            record.Enabled.Keys.Any(key => !ValidId(key)))
+        if (bytes.Length > MaxBytes || environment.Items.Count > MaxEntries ||
+            environment.Items.Keys.Any(key => !ValidId(key)))
             throw new InvalidDataException("Unexpected environment ID list.");
         Directory.CreateDirectory(directory);
         var destination = PathFor(record.Id);
@@ -72,7 +75,22 @@ internal sealed class EnvironmentHistory(string profile)
                 var captured = root.GetProperty("capturedUtc").GetDateTime();
                 if (!ValidName(name) || captured.Kind != DateTimeKind.Utc)
                     throw new InvalidDataException("Invalid history metadata.");
-                items.Add(new EnvironmentRecord(id, name!, captured, ReadEntries(root)));
+                var version = root.GetProperty("version").GetInt32();
+                if (version is not (1 or 2)) throw new InvalidDataException("Unsupported history version.");
+                var enabled = ReadEntries(root, version);
+                HashSet<string>? disabled = null;
+                if (version == 2)
+                {
+                    disabled = new(StringComparer.Ordinal);
+                    foreach (var value in root.GetProperty("disabled").EnumerateArray())
+                    {
+                        var key = value.GetString();
+                        if (key == null || !ValidId(key) || enabled.ContainsKey(key) ||
+                            enabled.Count + disabled.Count >= MaxEntries || !disabled.Add(key))
+                            throw new InvalidDataException("Invalid disabled ID.");
+                    }
+                }
+                items.Add(new EnvironmentRecord(id, name!, captured, enabled, disabled));
             }
             catch (Exception ex) when (ex is IOException or InvalidDataException or JsonException or
                 InvalidOperationException or FormatException or KeyNotFoundException or UnauthorizedAccessException)
@@ -104,9 +122,9 @@ internal sealed class EnvironmentHistory(string profile)
         return JsonDocument.Parse(bytes, new JsonDocumentOptions { MaxDepth = 4, AllowDuplicateProperties = false });
     }
 
-    internal static Dictionary<string, DateTime?> ReadEntries(JsonElement root)
+    internal static Dictionary<string, DateTime?> ReadEntries(JsonElement root, int version = 1)
     {
-        if (root.GetProperty("version").GetInt32() != 1)
+        if (root.GetProperty("version").GetInt32() != version)
             throw new InvalidDataException("Unsupported record version.");
         var entries = new Dictionary<string, DateTime?>(StringComparer.Ordinal);
         foreach (var item in root.GetProperty("enabled").EnumerateObject())

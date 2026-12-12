@@ -19,6 +19,8 @@ public partial class EnvironmentDialog : Window
     private readonly EnvironmentHistory? history;
     private AddonEnvironment? current;
     private EnvironmentRecord? deleting;
+    private EnvironmentRestore? restore;
+    public bool RuntimeChanged { get; private set; }
     private EnvironmentRecord? external;
     private IReadOnlyList<EnvironmentRow> rows = [];
     private bool busy;
@@ -109,6 +111,8 @@ public partial class EnvironmentDialog : Window
         DeleteRecord.IsEnabled = deleting == null && References.SelectedItem is EnvironmentRecord record &&
             record != external;
         Extract.IsEnabled = DeleteRecord.IsEnabled;
+        RequestRestore.IsVisible = current != null && restore == null && deleting == null &&
+            References.SelectedItem is EnvironmentRecord { Disabled: not null };
         OpenComparison.IsEnabled = ExportComparison.IsEnabled = deleting == null;
     }
 
@@ -134,6 +138,67 @@ public partial class EnvironmentDialog : Window
             var asset = await manager!.CreateAssetFromEnvironmentAsync(record.Name, record.Enabled.Keys);
             AssetCreated = true;
             Status.Text = L.Format("Environment.Extracted", asset.Name, asset.Addons.Count);
+        });
+    }
+
+    private void OnRequestRestore(object? sender, RoutedEventArgs args)
+    {
+        if (References.SelectedItem is not EnvironmentRecord { Disabled: not null } record) return;
+        Run(async () =>
+        {
+            await RefreshCurrentAsync();
+            var plan = new EnvironmentRestore(current!, record.Enabled.Keys, record.Disabled);
+            if (plan.Changes.Count == 0)
+            {
+                Status.Text = L.Get("Environment.NoChange");
+                return;
+            }
+            restore = plan;
+            RestoreHeading.Text = L.Format("Environment.RestoreHeading", record.Name);
+            RestoreTotals.Text = L.Format("Environment.Totals", plan.Changes.Values.Count(v => v),
+                plan.Changes.Values.Count(v => !v), plan.Added.Count, plan.Missing.Count);
+            RecordPanel.IsVisible = ReferencePanel.IsVisible = RefreshButton.IsVisible = false;
+            RestorePrompt.IsVisible = true;
+            Render();
+        });
+    }
+
+    private void ResetRestore()
+    {
+        restore = null;
+        RecordPanel.IsVisible = ReferencePanel.IsVisible = RefreshButton.IsVisible = true;
+        RestorePrompt.IsVisible = false;
+    }
+
+    private void OnCancelRestore(object? sender, RoutedEventArgs args)
+    {
+        ResetRestore();
+        Render();
+    }
+
+    private void OnConfirmRestore(object? sender, RoutedEventArgs args)
+    {
+        if (restore == null || References.SelectedItem is not EnvironmentRecord record) return;
+        var plan = restore;
+        Run(async () =>
+        {
+            var backupName = L.Get("Environment.Backup");
+            bool applied;
+            try
+            {
+                applied = await Task.Run(() => manager!.TryRestoreEnvironmentAsync(plan,
+                    snapshot => history!.Save(backupName, snapshot)));
+                RuntimeChanged |= applied;
+            }
+            finally
+            {
+                ResetRestore();
+                current = null;
+                Render();
+                await ReloadHistoryAsync(record.Id);
+                await RefreshCurrentAsync();
+            }
+            Status.Text = L.Get(applied ? "Environment.Restored" : "Environment.RestoreBlocked");
         });
     }
 
@@ -197,6 +262,15 @@ public partial class EnvironmentDialog : Window
             CurrentSummary.Text = L.Get("Environment.Unavailable");
             rows = [];
         }
+        else if (restore != null)
+        {
+            rows = restore.Changes.OrderByDescending(p => p.Value)
+                .Select(p => MakeRow(p.Key, p.Value ? EnvironmentDifference.RestoreOn :
+                    EnvironmentDifference.RestoreOff, reference!.Enabled.GetValueOrDefault(p.Key)))
+                .Concat(restore.Added.Select(id => MakeRow(id, EnvironmentDifference.AddedLater, null)))
+                .Concat(restore.Missing.Select(id => MakeRow(id, EnvironmentDifference.NotSubscribed, null)))
+                .ToArray();
+        }
         else if (reference == null)
         {
             rows = current.Enabled.Select(pair => MakeRow(pair.Key, null, null)).ToArray();
@@ -219,6 +293,7 @@ public partial class EnvironmentDialog : Window
         CopyMissing.Content = L.Get("GamAssetFile.CopyMissingIds");
         CopyMissing.SetIds(rows.Where(r => r.Kind == EnvironmentDifference.NotSubscribed).Select(r => r.Id).ToArray());
         Status.Text = current == null ? L.Get("Environment.CannotCompare") :
+            restore != null ? L.Get("Environment.WillBackup") :
             reference == null ? L.Get("Environment.CurrentOnly") :
             L.Format("Environment.Compared", rows.Count(r => r.Kind is not (EnvironmentDifference.Same or
                 EnvironmentDifference.DateUnknown)), rows.Count(r => r.Kind == EnvironmentDifference.DateUnknown));

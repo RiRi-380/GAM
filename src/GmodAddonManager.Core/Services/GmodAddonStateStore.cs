@@ -309,8 +309,19 @@ namespace GmodAddonManager.Core.Services
             }
         }
 
+        internal bool TryRestoreConfirmedStates(IReadOnlyDictionary<string, bool> changes,
+            string expectedHash, Func<bool> canCommit)
+        {
+            lock (fileLock)
+            {
+                return ExecuteWithPathMutexNoLock(() =>
+                    TryMergeEnabledStatesNoLock(changes, out _, expectedHash, canCommit));
+            }
+        }
+
         private bool TryMergeEnabledStatesNoLock(
-            IReadOnlyDictionary<string, bool> statesToApply, out int changedCount)
+            IReadOnlyDictionary<string, bool> statesToApply, out int changedCount,
+            string? expectedHash = null, Func<bool>? canCommit = null)
         {
             changedCount = 0;
             var requestedStates = statesToApply
@@ -333,6 +344,9 @@ namespace GmodAddonManager.Core.Services
                     return false;
                 }
 
+                if (expectedHash != null && ComputeSemanticHash(disabledIds) != expectedHash)
+                    return false;
+
                 var changed = 0;
                 foreach (var entry in requestedStates)
                 {
@@ -343,6 +357,7 @@ namespace GmodAddonManager.Core.Services
                 }
 
                 BeforeMergeCommitForTesting?.Invoke();
+                if (canCommit != null && !canCommit()) return false;
 
                 StableFileRead currentRead;
                 try

@@ -890,7 +890,7 @@ public sealed class MainWindowViewModel : ViewModelBase, IDisposable
             return;
         var dialog = new EnvironmentDialog(addonManager);
         await dialog.ShowDialog(owner);
-        if (dialog.AssetCreated)
+        if (dialog.AssetCreated || dialog.RuntimeChanged)
         {
             await RefreshAddonsAsync(rescanWorkshop: false);
             UpdateUndoState();

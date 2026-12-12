@@ -10621,7 +10621,7 @@ namespace GmodAddonManager.Core.Services
                     progress: progress,
                     observeExternalChanges: true,
                     allowConflictSupersede: allowConflictSupersede,
-                    approvedImportImpact: approvedImportImpact);
+                    approvedImportImpact: approvedImportImpact, allowDeferral: allowDeferral);
                 if (!result.Succeeded)
                 {
                     // A conflict is an intentional fail-closed stop. Re-queueing
@@ -11292,7 +11292,8 @@ namespace GmodAddonManager.Core.Services
         private bool ApplyAddonStateStoreBulk(
             Dictionary<string, bool> expectedStates,
             bool allowConflictSupersede,
-            out string? failureCode)
+            out string? failureCode,
+            bool allowDeferral = true)
         {
             failureCode = null;
             if (expectedStates == null || expectedStates.Count == 0)
@@ -11308,7 +11309,7 @@ namespace GmodAddonManager.Core.Services
                 return false;
             }
 
-            if (DeferRuntimeApplyIfGmodRunning(allowConflictSupersede))
+            if (allowDeferral ? DeferRuntimeApplyIfGmodRunning(allowConflictSupersede) : IsGmodCurrentlyRunning())
             {
                 return false;
             }
@@ -11358,7 +11359,8 @@ namespace GmodAddonManager.Core.Services
             IReadOnlyDictionary<string, bool> targetStates,
             Func<bool> writeRuntimeState,
             string operationName,
-            out string? failureCode)
+            out string? failureCode,
+            string? restoreSourceHash = null)
         {
             failureCode = null;
             if (gmodAddonStateStore == null)
@@ -11388,6 +11390,12 @@ namespace GmodAddonManager.Core.Services
                 return false;
             }
 
+            if (restoreSourceHash != null && beforeSnapshot.SemanticHash != restoreSourceHash)
+            {
+                failureCode = "environment_changed";
+                return false;
+            }
+
             var disabledBefore = new HashSet<string>(
                 beforeSnapshot.DisabledIds,
                 StringComparer.Ordinal);
@@ -11401,6 +11409,7 @@ namespace GmodAddonManager.Core.Services
                 previousStates,
                 DateTime.UtcNow,
                 gmodAddonStateStore.NoMountFilePath);
+            pendingIntent.IsEnvironmentRestore = restoreSourceHash != null;
             configuration.PendingGamRuntimeWrite = pendingIntent;
 
             try
@@ -11502,7 +11511,8 @@ namespace GmodAddonManager.Core.Services
             bool observeExternalChanges,
             bool allowConflictSupersede = true,
             GamImportRuntimeImpact? approvedImportImpact = null,
-            ISet<string>? runtimeScope = null)
+            ISet<string>? runtimeScope = null,
+            bool allowDeferral = true)
         {
             if (!TryGetSubscribedAddonIdSet(
                     "UpdateAddonStates",
@@ -11718,7 +11728,7 @@ namespace GmodAddonManager.Core.Services
                     runtimeWriteSucceeded = ApplyAddonStateStoreBulk(
                         statesToApply,
                         allowConflictSupersede,
-                        out runtimeWriteFailureCode);
+                        out runtimeWriteFailureCode, allowDeferral);
                     bulkStateUpdateDepth.Value--;
                     InvalidateWorkshopScanCache();
                 }

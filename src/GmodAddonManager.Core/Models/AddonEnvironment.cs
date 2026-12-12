@@ -7,7 +7,7 @@ namespace GmodAddonManager.Core.Models;
 
 public enum EnvironmentDifference
 {
-    NotSubscribed, Disabled, DownloadPending, Extra, Updated, DateUnknown, Same
+    NotSubscribed, Disabled, DownloadPending, Extra, Updated, DateUnknown, Same, RestoreOn, RestoreOff, AddedLater
 }
 
 public sealed class EnvironmentAddon
@@ -37,8 +37,14 @@ public sealed class AddonEnvironment
     public IReadOnlyDictionary<string, DateTime?> Enabled { get; }
     public int MismatchCount { get; }
 
-    internal AddonEnvironment(DateTime observedUtc, Dictionary<string, EnvironmentAddon> items)
+    internal string StateStorePath { get; }
+    internal string MountHash { get; }
+
+    internal AddonEnvironment(DateTime observedUtc, Dictionary<string, EnvironmentAddon> items,
+        string stateStorePath, string mountHash)
     {
+        StateStorePath = stateStorePath;
+        MountHash = mountHash;
         ObservedUtc = observedUtc;
         Items = new ReadOnlyDictionary<string, EnvironmentAddon>(items);
         Enabled = new ReadOnlyDictionary<string, DateTime?>(items.Values.Where(item => item.Enabled)

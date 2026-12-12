@@ -207,6 +207,10 @@ namespace GmodAddonManager.Core.Models
         [JsonProperty("stateStorePath")]
         public string StateStorePath { get; set; } = string.Empty;
 
+        // Snapshot restores do not represent a change to the desired asset configuration.
+        [JsonProperty("isEnvironmentRestore", DefaultValueHandling = DefaultValueHandling.Ignore)]
+        public bool IsEnvironmentRestore { get; set; }
+
         /// <summary>
         /// Durable fail-closed latch. Once an unresolved GAM write and the
         /// observed runtime state diverge, automatic apply remains blocked until

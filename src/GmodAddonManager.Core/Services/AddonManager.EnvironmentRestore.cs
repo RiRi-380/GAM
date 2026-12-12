@@ -1,0 +1,70 @@
+using System;
+using System.Collections.Generic;
+using System.IO;
+using System.Linq;
+using System.Threading.Tasks;
+using GmodAddonManager.Core.Models;
+
+namespace GmodAddonManager.Core.Services;
+
+public partial class AddonManager
+{
+    private bool CanRestoreEnvironment() =>
+        !IsGmodCurrentlyRunning() && !HasActiveTrial && configuration.PendingGamRuntimeWrite == null &&
+        !configuration.PendingRuntimeApplyRequired && PendingApplyInProgressProvider?.Invoke() != true &&
+        GetPendingChangeCount().GetValueOrDefault() == 0;
+
+    /// <summary>Recheck the preview, persist the pre-restore record, then apply only its confirmed changes.</summary>
+    public async Task<bool> TryRestoreEnvironmentAsync(EnvironmentRestore plan, Action<AddonEnvironment> saveBefore)
+    {
+        if (plan == null) throw new ArgumentNullException(nameof(plan));
+        if (saveBefore == null) throw new ArgumentNullException(nameof(saveBefore));
+        if (plan.Changes.Count == 0) return true;
+
+        await _runtimeReconcileGate.WaitAsync();
+        try
+        {
+            if (!CanRestoreEnvironment() || gmodAddonStateStore == null) return false;
+            var observed = await TryReconcileGmodDisabledAddonsFromRuntimeAsync("RestoreEnvironment");
+            if (observed == null || !CanRestoreEnvironment()) return false;
+            var current = ReadAddonEnvironment();
+            if (!StringComparer.OrdinalIgnoreCase.Equals(plan.Source.StateStorePath, current.StateStorePath) ||
+                current.MountHash != plan.Source.MountHash ||
+                current.Items.Count != plan.Source.Items.Count ||
+                current.Items.Any(p => !plan.Source.Items.TryGetValue(p.Key, out var old) ||
+                    old.Enabled != p.Value.Enabled || old.Installed != p.Value.Installed))
+                return false;
+
+            saveBefore(current);
+            bool StillCurrent()
+            {
+                if (IsGmodCurrentlyRunning() || HasActiveTrial || configuration.PendingRuntimeApplyRequired ||
+                    GetPendingChangeCount().GetValueOrDefault() > 0)
+                    return false;
+                var snapshot = GetWorkshopSnapshotFromCache();
+                return snapshot.IsAuthoritative &&
+                    new HashSet<string>(snapshot.SubscribedIds.Where(IsWorkshopNumericId), StringComparer.Ordinal)
+                        .SetEquals(current.Items.Keys);
+            }
+
+            if (!CanRestoreEnvironment() || !StillCurrent()) return false;
+            if (!ExecuteJournaledRuntimeWrite(plan.Changes,
+                    () => gmodAddonStateStore.TryRestoreConfirmedStates(plan.Changes, current.MountHash, StillCurrent),
+                    "RestoreEnvironment", out _, restoreSourceHash: current.MountHash))
+            {
+                await TryReconcileGmodDisabledAddonsFromRuntimeAsync("RestoreEnvironment");
+                throw new IOException("Unable to verify the restored GMod settings.");
+            }
+
+            var verified = gmodAddonStateStore.ReadSnapshot();
+            var disabled = new HashSet<string>(verified.DisabledIds, StringComparer.Ordinal);
+            if (!verified.IsValidFormat || plan.Changes.Any(p => p.Value == disabled.Contains(p.Key)))
+                throw new IOException("GMod settings changed during verification.");
+            return true;
+        }
+        finally
+        {
+            _runtimeReconcileGate.Release();
+        }
+    }
+}

@@ -47,6 +47,6 @@ public partial class AddonManager
                 !disabled.Contains(id), desired[id], installed.Contains(id),
                 updated > DateTime.UnixEpoch ? NormalizeWorkshopTimestampUtc(updated.Value) : (DateTime?)null));
         }
-        return new AddonEnvironment(mount.ObservedAtUtc, items);
+        return new AddonEnvironment(mount.ObservedAtUtc, items, mount.Path, mount.SemanticHash);
     }
 }

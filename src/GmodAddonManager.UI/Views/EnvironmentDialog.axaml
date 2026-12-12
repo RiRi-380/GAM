@@ -14,7 +14,7 @@
             </StackPanel>
             <Button x:Name="RefreshButton" Grid.Column="1" Content="{loc:Localize Environment.Refresh}" Click="OnRefresh"/>
         </Grid>
-        <Border Grid.Row="1" Padding="12" CornerRadius="8" Background="#192D40">
+        <Border Name="RecordPanel" Grid.Row="1" Padding="12" CornerRadius="8" Background="#192D40">
             <Grid ColumnDefinitions="*,Auto" RowDefinitions="Auto,Auto" RowSpacing="7" ColumnSpacing="8">
                 <TextBlock Grid.ColumnSpan="2" Text="{loc:Localize Environment.Description}" TextWrapping="Wrap"/>
                 <TextBox Name="RecordName" Grid.Row="1" MaxLength="100" Watermark="{loc:Localize Environment.Name}"
@@ -23,7 +23,7 @@
                         Content="{loc:Localize Environment.Save}" Click="OnSave"/>
             </Grid>
         </Border>
-        <StackPanel Grid.Row="2" Spacing="6">
+        <StackPanel Name="ReferencePanel" Grid.Row="2" Spacing="6">
             <WrapPanel>
                 <Button Name="OpenComparison" Margin="0,0,8,4" Click="OnCompareFile" Content="{loc:Localize Environment.OpenFile}"/>
                 <Button Name="ExportComparison" Margin="0,0,0,4" Click="OnExport" Content="{loc:Localize Environment.Export}"
@@ -46,6 +46,19 @@
                 </StackPanel>
             </StackPanel>
         </StackPanel>
+        <Border Name="RestorePrompt" Grid.Row="1" Grid.RowSpan="2" IsVisible="False"
+                Background="#192D40" Padding="12" CornerRadius="8">
+            <StackPanel Spacing="5">
+                <TextBlock Name="RestoreHeading" FontSize="16" FontWeight="SemiBold" TextTrimming="CharacterEllipsis"/>
+                <TextBlock Name="RestoreTotals" TextWrapping="Wrap"/>
+                <TextBlock Text="{loc:Localize Environment.RestoreHint}" TextWrapping="Wrap"/>
+                <StackPanel Orientation="Horizontal" Spacing="8" HorizontalAlignment="Right">
+                    <Button Name="CancelRestore" Content="{loc:Localize Dialog.Cancel}" Click="OnCancelRestore"/>
+                    <Button Name="ConfirmRestore" Classes="accent" Content="{loc:Localize Environment.ConfirmRestore}"
+                            Click="OnConfirmRestore"/>
+                </StackPanel>
+            </StackPanel>
+        </Border>
         <Grid Grid.Row="3" ColumnDefinitions="*,Auto" ColumnSpacing="8">
             <ComboBox Name="Filter" SelectionChanged="OnFilterChanged" HorizontalAlignment="Stretch"
                       AutomationProperties.Name="{loc:Localize Environment.Filter}"/>
@@ -65,12 +78,14 @@
                 </DataTemplate>
             </ListBox.ItemTemplate>
         </ListBox>
-        <Grid Grid.Row="5" ColumnDefinitions="*,Auto" ColumnSpacing="10">
+        <Grid Grid.Row="5" ColumnDefinitions="*,Auto,Auto" ColumnSpacing="10">
             <StackPanel Spacing="3">
                 <TextBlock Name="Status" TextWrapping="Wrap"/>
                 <TextBlock Name="Notice" TextWrapping="Wrap" Foreground="#FFCB7C"/>
             </StackPanel>
-            <Button Grid.Column="1" Content="{loc:Localize Dialog.Close}" Click="OnClose" IsCancel="True"/>
+            <Button Name="RequestRestore" Grid.Column="1" Click="OnRequestRestore" IsVisible="False"
+                    Content="{loc:Localize Environment.Restore}"/>
+            <Button Grid.Column="2" Content="{loc:Localize Dialog.Close}" Click="OnClose" IsCancel="True"/>
         </Grid>
     </Grid>
 </Window>
