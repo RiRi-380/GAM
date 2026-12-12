@@ -139,7 +139,8 @@ namespace GmodAddonManager.Core.Services
                     (currentConfiguration != null &&
                      currentConfiguration.PendingRuntimeApplyRequired);
                 if (value != null &&
-                    (queueRecoveredWrite || queueDeferredRuntimeApply))
+                    (queueRecoveredWrite || queueDeferredRuntimeApply) &&
+                    AllowsAutomaticRuntimeApplyProvider?.Invoke() != false)
                 {
                     var deferredPath = currentConfiguration?.PendingRuntimeApplyStateStorePath;
                     PendingGamRuntimeWrite? clearedPendingIntent = null;
@@ -209,6 +210,7 @@ namespace GmodAddonManager.Core.Services
         }
         internal string? RuntimeStateStorePath => gmodAddonStateStore?.NoMountFilePath;
         internal Func<string?, Guid>? QueueRuntimeApplyTrackedProvider { get; set; }
+        internal Func<bool>? AllowsAutomaticRuntimeApplyProvider { get; set; }
         internal Func<Guid?>? CaptureRuntimeApplyGenerationProvider { get; set; }
         internal Func<Guid, bool>? ClearRuntimeApplyIfGenerationProvider { get; set; }
         internal Action<IReadOnlyDictionary<string, bool>>? RuntimeWriteObserver { get; set; }
@@ -1017,7 +1019,8 @@ namespace GmodAddonManager.Core.Services
             }
         }
 
-        internal async Task<RuntimeApplyAttemptResult?> ApplyPendingRuntimeStatesAsync(Guid generation)
+        internal async Task<RuntimeApplyAttemptResult?> ApplyPendingRuntimeStatesAsync(
+            Guid generation, long? deferredGeneration)
         {
             await _runtimeReconcileGate.WaitAsync();
             try
@@ -1036,6 +1039,9 @@ namespace GmodAddonManager.Core.Services
                 var result = await UpdateAddonStatesCoreAsync(
                     logEvents: true, parentOperationId: null, progress: null,
                     observeExternalChanges: true, allowConflictSupersede: false);
+                // A failed enqueue can leave both an older marker and a durable
+                // fallback. Retire only the generations captured before this retry.
+                CompletePendingRuntimeApply((generation, deferredGeneration), result);
                 return new RuntimeApplyAttemptResult(result.Succeeded, result.FailureCode,
                     result.AttributionConflictOperationId);
             }
@@ -1048,7 +1054,15 @@ namespace GmodAddonManager.Core.Services
         private async Task<GmodDisabledAddonReconciliationResult?> TryReconcileGmodDisabledAddonsFromRuntimeAsync(
             string operationName,
             ISet<string>? authoritativeSubscribedIds = null,
-            bool runtimeApplyAlreadyQueued = false)
+            bool runtimeApplyAlreadyQueued = false) =>
+            (await ReconcileRuntimeWithResultAsync(
+                operationName, authoritativeSubscribedIds, runtimeApplyAlreadyQueued)).Observation;
+
+        private async Task<(GmodDisabledAddonReconciliationResult? Observation, string? FailureCode)>
+            ReconcileRuntimeWithResultAsync(
+                string operationName,
+                ISet<string>? authoritativeSubscribedIds,
+                bool runtimeApplyAlreadyQueued)
         {
             // Keep the last real observation until the temporary overlay is gone.
             if (HasActiveTrial)
@@ -1071,7 +1085,7 @@ namespace GmodAddonManager.Core.Services
                 errorHandler.HandleWarning(
                     "Steam Workshop subscription state is not authoritative; GMod-side addon changes were not synchronized.",
                     operationName);
-                return null;
+                return (null, "subscription_state_unavailable");
             }
 
             if (gmodAddonStateStore == null)
@@ -1079,7 +1093,7 @@ namespace GmodAddonManager.Core.Services
                 errorHandler.HandleWarning(
                     "Garry's Mod settings path is unavailable; GMod-side addon changes were not synchronized.",
                     operationName);
-                return null;
+                return (null, "runtime_write_failed");
             }
 
             AddonMountSnapshot runtimeSnapshot;
@@ -1092,7 +1106,7 @@ namespace GmodAddonManager.Core.Services
                 errorHandler.HandleWarning(
                     $"Failed to read addonnomount.txt for GMod-side synchronization: {ex.Message}",
                     operationName);
-                return null;
+                return (null, "runtime_write_failed");
             }
 
             if (!runtimeSnapshot.IsValidFormat)
@@ -1100,7 +1114,7 @@ namespace GmodAddonManager.Core.Services
                 errorHandler.HandleWarning(
                     "addonnomount.txt is malformed; GMod-side addon changes and attribution baselines were left unchanged.",
                     operationName);
-                return null;
+                return (null, "runtime_state_invalid");
             }
 
             var rollbackConfiguration = CloneConfiguration(configuration);
@@ -1124,7 +1138,7 @@ namespace GmodAddonManager.Core.Services
 
             if (!result.Changed)
             {
-                return result;
+                return (result, null);
             }
 
             try
@@ -1159,11 +1173,14 @@ namespace GmodAddonManager.Core.Services
                     operationName);
             }
 
-            return result;
+            return (result, null);
         }
 
         private async Task<Guid?> TryQueueRecoveredRuntimeApplyAsync(string operationName)
         {
+            if (!AllowsAutomaticRuntimeApply())
+                return null;
+
             var queue = QueueRuntimeApplyProvider;
             var trackedQueue = QueueRuntimeApplyTrackedProvider;
             if (queue == null && trackedQueue == null)
@@ -1226,7 +1243,8 @@ namespace GmodAddonManager.Core.Services
             await _runtimeReconcileGate.WaitAsync();
             try
             {
-                if (HasActiveTrial)
+                // Neither a scoped write nor a new queue entry may adopt another install.
+                if (HasActiveTrial || !AllowsAutomaticRuntimeApply())
                     return;
 
                 // Compare both configurations against the same GMod-side
@@ -6367,16 +6385,28 @@ namespace GmodAddonManager.Core.Services
             return PendingChangeCountProvider?.Invoke();
         }
 
-        private (Guid? Marker, long? Deferred) CapturePendingRuntimeApply()
+        private bool AllowsAutomaticRuntimeApply()
         {
-            var marker = CaptureRuntimeApplyGenerationProvider?.Invoke();
+            if (configuration.PendingRuntimeApplyRequired &&
+                !PendingChangeManager.TargetsInstall(
+                    configuration.PendingRuntimeApplyStateStorePath, RuntimeStateStorePath))
+                return false;
+
+            return AllowsAutomaticRuntimeApplyProvider?.Invoke() ??
+                PendingChangeManager.AllowsAutomaticApply(pendingPath, RuntimeStateStorePath, errorHandler);
+        }
+
+        private (Guid? Marker, long? Deferred) CapturePendingRuntimeApply() =>
+            (CaptureRuntimeApplyGenerationProvider?.Invoke(), CaptureDeferredRuntimeApplyGeneration());
+
+        internal long? CaptureDeferredRuntimeApplyGeneration()
+        {
             lock (_saveLock)
             {
-                var hasDeferred = configuration.PendingRuntimeApplyRequired &&
-                    RuntimeStateStorePath != null &&
-                    string.Equals(configuration.PendingRuntimeApplyStateStorePath,
-                        RuntimeStateStorePath, StringComparison.OrdinalIgnoreCase);
-                return (marker, hasDeferred ? deferredApplyGeneration : null);
+                var hasDeferred = configuration?.PendingRuntimeApplyRequired == true &&
+                    PendingChangeManager.TargetsInstall(
+                        configuration.PendingRuntimeApplyStateStorePath, RuntimeStateStorePath);
+                return hasDeferred ? deferredApplyGeneration : null;
             }
         }
 
@@ -6389,6 +6419,11 @@ namespace GmodAddonManager.Core.Services
             var marker = result.RecoveredMarkerGeneration ?? pending.Marker;
             if ((marker == null && pending.Deferred == null) || IsGmodCurrentlyRunning())
                 return;
+
+            // Removing the marker raises ChangeApplied. A listener may reload
+            // the queue immediately, so persist fallback cleanup first.
+            if (pending.Deferred.HasValue)
+                ClearDeferredRuntimeApply(pending.Deferred.Value, "UpdateAddonStates");
 
             if (marker.HasValue)
             {
@@ -6405,9 +6440,6 @@ namespace GmodAddonManager.Core.Services
                         "UpdateAddonStates");
                 }
             }
-
-            if (pending.Deferred.HasValue)
-                ClearDeferredRuntimeApply(pending.Deferred.Value, "UpdateAddonStates");
         }
 
         private void ClearDeferredRuntimeApply(long generation, string operationName)
@@ -6415,7 +6447,10 @@ namespace GmodAddonManager.Core.Services
             string? path;
             lock (_saveLock)
             {
-                if (generation != deferredApplyGeneration)
+                if (generation != deferredApplyGeneration ||
+                    (configuration.PendingRuntimeApplyRequired &&
+                     !PendingChangeManager.TargetsInstall(
+                         configuration.PendingRuntimeApplyStateStorePath, RuntimeStateStorePath)))
                     return;
 
                 runtimeApplyRequiredWhileQueueUnavailable = false;
@@ -11563,10 +11598,23 @@ namespace GmodAddonManager.Core.Services
             string? supersededConflictOperationId = null;
             if (observeExternalChanges)
             {
-                var observation = await TryReconcileGmodDisabledAddonsFromRuntimeAsync(
+                var (observation, observationFailure) = await ReconcileRuntimeWithResultAsync(
                     "UpdateAddonStates",
                     subscribedAddonIds,
                     runtimeApplyAlreadyQueued: CaptureRuntimeApplyGenerationProvider?.Invoke() != null);
+                if (observation == null && !allowConflictSupersede)
+                {
+                    // A later valid pre-write snapshot cannot classify the old
+                    // journal. Only a new reconciliation may authorize a retry.
+                    return new StateMatchResult(
+                        BuildSnapshot(new Dictionary<string, bool>(), "actual:runtime-unavailable"),
+                        BuildSnapshot(new Dictionary<string, bool>(), "expected:runtime-unavailable"),
+                        matched: false, durationMs: 0, metrics: null)
+                    {
+                        RuntimeWriteSucceeded = false,
+                        FailureCode = observationFailure
+                    };
+                }
                 recoveredMarkerGeneration =
                     observation?.QueuedRuntimeApplyGeneration;
                 if (observation?.PendingRecovery ==

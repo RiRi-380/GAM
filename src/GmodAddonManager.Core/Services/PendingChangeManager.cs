@@ -72,6 +72,7 @@ namespace GmodAddonManager.Core.Services
             addonManager.PendingChangeCountProvider = () => GetPendingChangeCount();
             addonManager.PendingApplyInProgressProvider = () => IsApplyingChanges;
             addonManager.QueueRuntimeApplyTrackedProvider = QueueApplyStatesTracked;
+            addonManager.AllowsAutomaticRuntimeApplyProvider = AllowsAutomaticApply;
             addonManager.CaptureRuntimeApplyGenerationProvider = CaptureGenerationForCurrentInstall;
             addonManager.ClearRuntimeApplyIfGenerationProvider = CompleteFullApply;
             addonManager.QueueRuntimeApplyProvider = QueueApplyStates;
@@ -144,9 +145,30 @@ namespace GmodAddonManager.Core.Services
         }
 
         private bool TargetsCurrentInstallNoLock() =>
-            !string.IsNullOrWhiteSpace(pendingChanges.StateStorePath) &&
-            string.Equals(pendingChanges.StateStorePath, addonManager.RuntimeStateStorePath,
-                StringComparison.OrdinalIgnoreCase);
+            TargetsInstall(pendingChanges.StateStorePath, addonManager.RuntimeStateStorePath);
+
+        internal static bool TargetsInstall(string? pendingTarget, string? currentTarget) =>
+            !string.IsNullOrWhiteSpace(pendingTarget) &&
+            string.Equals(pendingTarget, currentTarget, StringComparison.OrdinalIgnoreCase);
+
+        private bool AllowsAutomaticApply()
+        {
+            lock (lockObject)
+            {
+                return pendingStateReadWasAuthoritative && !markerCleanupFailed &&
+                    (pendingChanges.Changes.Count == 0 || TargetsCurrentInstallNoLock());
+            }
+        }
+
+        // Startup can reconcile membership before the UI attaches this queue.
+        // Inspect both copies without normalizing or persisting a marker.
+        internal static bool AllowsAutomaticApply(
+            string pendingPath, string? currentTarget, IErrorHandler errorHandler)
+        {
+            var marker = ReadPendingMarker(pendingPath, errorHandler);
+            return marker.Authoritative &&
+                (marker.Timestamp == null || TargetsInstall(marker.StateStorePath, currentTarget));
+        }
 
         private Guid? CaptureGenerationForCurrentInstall()
         {
@@ -238,6 +260,7 @@ namespace GmodAddonManager.Core.Services
 
         private async Task ApplyPendingChangesCoreAsync(bool confirmCurrentTarget)
         {
+            var deferredGeneration = addonManager.CaptureDeferredRuntimeApplyGeneration();
             AddonChange? marker;
             Guid generation;
             bool targetMatches;
@@ -281,7 +304,7 @@ namespace GmodAddonManager.Core.Services
                 if (BeforeRuntimeApplyAsync != null)
                     await BeforeRuntimeApplyAsync();
 
-                var result = await addonManager.ApplyPendingRuntimeStatesAsync(generation);
+                var result = await addonManager.ApplyPendingRuntimeStatesAsync(generation, deferredGeneration);
                 if (result == null)
                     return;
 
@@ -310,13 +333,6 @@ namespace GmodAddonManager.Core.Services
                             "runtime_write_failed" => PendingApplyFailureKind.RuntimeWriteFailed,
                             _ => PendingApplyFailureKind.Other
                         });
-                    return;
-                }
-
-                if (!addonManager.IsGmodCurrentlyRunning())
-                {
-                    TryClearApplyMarkerIfGeneration(generation);
-                    ReportApplied(marker);
                 }
             }
             catch (Exception ex)
@@ -392,52 +408,43 @@ namespace GmodAddonManager.Core.Services
         {
             lock (lockObject)
             {
-                var loadedChanges = new List<AddonChange>();
-                var loadedAny = false;
-                var primaryExists = File.Exists(pendingPath);
-                var primaryReadable =
-                    TryReadPendingChanges(pendingPath, out var primary);
-                if (primaryReadable)
-                {
-                    loadedAny = true;
-                    loadedChanges.AddRange(primary.Changes);
-                }
-
-                var backupExists = File.Exists(pendingBackupPath);
-                var backupReadable =
-                    TryReadPendingChanges(pendingBackupPath, out var backup);
-                if (backupReadable)
-                {
-                    loadedAny = true;
-                    loadedChanges.AddRange(backup.Changes);
-                }
-
-                pendingStateReadWasAuthoritative =
-                    (!primaryExists || primaryReadable) &&
-                    (!backupExists || backupReadable);
-
-                pendingChanges = new PendingChanges();
-                if (!loadedAny || loadedChanges.Count == 0)
+                var marker = ReadPendingMarker(pendingPath, errorHandler);
+                pendingStateReadWasAuthoritative = marker.Authoritative;
+                if (marker.Timestamp == null)
                 {
                     if (!pendingStateReadWasAuthoritative)
                         LastFailureKind = PendingApplyFailureKind.PendingStorageFailed;
                     return;
                 }
 
-                // Neither a legacy marker without a target nor disagreeing
-                // copies prove authority to write to the current installation.
-                var path = primaryReadable ? primary.StateStorePath : backup.StateStorePath;
-                if (!pendingStateReadWasAuthoritative || (primaryReadable && backupReadable &&
-                    (primary.Changes.Count == 0 || backup.Changes.Count == 0 ||
-                     !string.Equals(primary.StateStorePath, backup.StateStorePath,
-                         StringComparison.OrdinalIgnoreCase))))
-                {
-                    path = null;
-                }
-
-                ReplaceWithApplyMarkerNoLock(loadedChanges.Max(change => change.Timestamp), path);
+                ReplaceWithApplyMarkerNoLock(marker.Timestamp.Value, marker.StateStorePath);
                 TrySavePendingChangesNoLock();
             }
+        }
+
+        private static (DateTime? Timestamp, string? StateStorePath, bool Authoritative)
+            ReadPendingMarker(string pendingPath, IErrorHandler? errorHandler)
+        {
+            var backupPath = pendingPath + ".bak";
+            var primaryExists = File.Exists(pendingPath);
+            var backupExists = File.Exists(backupPath);
+            var primaryReadable = TryReadPendingChanges(pendingPath, errorHandler, out var primary);
+            var backupReadable = TryReadPendingChanges(backupPath, errorHandler, out var backup);
+            var authoritative = (!primaryExists || primaryReadable) && (!backupExists || backupReadable);
+            var timestamp = primary.Changes.Concat(backup.Changes).Max(change => (DateTime?)change.Timestamp);
+
+            // Neither a legacy marker without a target nor disagreeing
+            // copies prove authority to write to the current installation.
+            var path = primaryReadable ? primary.StateStorePath : backup.StateStorePath;
+            if (!authoritative || (primaryReadable && backupReadable &&
+                (primary.Changes.Count == 0 || backup.Changes.Count == 0 ||
+                 !string.Equals(primary.StateStorePath, backup.StateStorePath,
+                     StringComparison.OrdinalIgnoreCase))))
+            {
+                path = null;
+            }
+
+            return (timestamp, path, authoritative);
         }
 
         private bool HasDurablyConfirmedNoPendingMarker()
@@ -461,7 +468,8 @@ namespace GmodAddonManager.Core.Services
             markerGeneration = Guid.NewGuid();
         }
 
-        private bool TryReadPendingChanges(string path, out PendingChanges loaded)
+        private static bool TryReadPendingChanges(
+            string path, IErrorHandler? errorHandler, out PendingChanges loaded)
         {
             loaded = new PendingChanges();
             if (!File.Exists(path))
