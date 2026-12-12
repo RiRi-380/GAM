@@ -21,6 +21,16 @@
     <RuntimeIdentifiers>win-x64</RuntimeIdentifiers>
   </PropertyGroup>
 
+  <!-- Map distribution source paths and omit checkout-specific Source Link data.
+       Avalonia writes absolute XAML document paths even with PathMap, so only
+       the distributed UI omits symbols. Debug and test builds keep theirs. -->
+  <PropertyGroup Condition="'$(Configuration)' == 'Release' and '$(RuntimeIdentifier)' == 'win-x64' and
+                            ('$(MSBuildProjectName)' == 'GmodAddonManager.Core' or '$(MSBuildProjectName)' == 'GmodAddonManager.UI')">
+    <EnableSourceLink>false</EnableSourceLink>
+    <PathMap>$(MSBuildThisFileDirectory)=/_/</PathMap>
+    <DebugType Condition="'$(MSBuildProjectName)' == 'GmodAddonManager.UI'">none</DebugType>
+  </PropertyGroup>
+
   <PropertyGroup Condition="'$(GAM_PREVIEW)' == 'true'">
     <!-- Isolate preview builds to a temp location to avoid locked repo outputs. -->
     <PreviewProjectName>$([System.IO.Path]::GetFileNameWithoutExtension('$(MSBuildProjectFile)'))</PreviewProjectName>
