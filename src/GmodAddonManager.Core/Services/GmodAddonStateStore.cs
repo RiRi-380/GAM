@@ -74,7 +74,10 @@ namespace GmodAddonManager.Core.Services
         public bool SetEnabledBulk(Dictionary<string, bool> statesToApply)
             => SetEnabledBulk(statesToApply, out _);
 
-        internal bool SetEnabledBulk(Dictionary<string, bool> statesToApply, out int changedCount)
+        internal bool SetEnabledBulk(
+            Dictionary<string, bool> statesToApply,
+            out int changedCount,
+            Func<string, bool>? allowCommit = null)
         {
             changedCount = 0;
             if (statesToApply == null || statesToApply.Count == 0) return true;
@@ -83,7 +86,7 @@ namespace GmodAddonManager.Core.Services
             {
                 int changed = 0;
                 var saved = ExecuteWithPathMutexNoLock(
-                    () => TryMergeEnabledStatesNoLock(statesToApply, out changed));
+                    () => TryMergeEnabledStatesNoLock(statesToApply, out changed, allowCommit));
                 changedCount = saved ? changed : 0;
                 return saved;
             }
@@ -309,19 +312,10 @@ namespace GmodAddonManager.Core.Services
             }
         }
 
-        internal bool TryRestoreConfirmedStates(IReadOnlyDictionary<string, bool> changes,
-            string expectedHash, Func<bool> canCommit)
-        {
-            lock (fileLock)
-            {
-                return ExecuteWithPathMutexNoLock(() =>
-                    TryMergeEnabledStatesNoLock(changes, out _, expectedHash, canCommit));
-            }
-        }
-
         private bool TryMergeEnabledStatesNoLock(
-            IReadOnlyDictionary<string, bool> statesToApply, out int changedCount,
-            string? expectedHash = null, Func<bool>? canCommit = null)
+            IReadOnlyDictionary<string, bool> statesToApply,
+            out int changedCount,
+            Func<string, bool>? allowCommit = null)
         {
             changedCount = 0;
             var requestedStates = statesToApply
@@ -344,9 +338,6 @@ namespace GmodAddonManager.Core.Services
                     return false;
                 }
 
-                if (expectedHash != null && ComputeSemanticHash(disabledIds) != expectedHash)
-                    return false;
-
                 var changed = 0;
                 foreach (var entry in requestedStates)
                 {
@@ -357,7 +348,6 @@ namespace GmodAddonManager.Core.Services
                 }
 
                 BeforeMergeCommitForTesting?.Invoke();
-                if (canCommit != null && !canCommit()) return false;
 
                 StableFileRead currentRead;
                 try
@@ -374,6 +364,13 @@ namespace GmodAddonManager.Core.Services
                 if (!sourceFingerprint.Equals(currentRead.Fingerprint))
                 {
                     continue;
+                }
+
+                // A temporary change is conditional on the exact observation
+                // journaled by its caller, even when a merge has been retried.
+                if (allowCommit != null && !allowCommit(currentRead.Fingerprint.PhysicalHash))
+                {
+                    return false;
                 }
 
                 if (!SaveDisabledIdsNoLock(disabledIds) ||
@@ -788,7 +785,7 @@ namespace GmodAddonManager.Core.Services
             public FileFingerprint(
                 DateTime? lastWriteUtc,
                 long? fileSize,
-                string? physicalHash)
+                string physicalHash)
             {
                 LastWriteUtc = lastWriteUtc;
                 FileSize = fileSize;
@@ -797,7 +794,7 @@ namespace GmodAddonManager.Core.Services
 
             private DateTime? LastWriteUtc { get; }
             private long? FileSize { get; }
-            private string? PhysicalHash { get; }
+            public string PhysicalHash { get; }
 
             public bool Equals(FileFingerprint other)
             {

@@ -48,8 +48,16 @@ public partial class AddonManager
             }
 
             if (!CanRestoreEnvironment() || !StillCurrent()) return false;
-            if (!ExecuteJournaledRuntimeWrite(plan.Changes,
-                    () => gmodAddonStateStore.TryRestoreConfirmedStates(plan.Changes, current.MountHash, StillCurrent),
+            var changes = plan.Changes.ToDictionary(p => p.Key, p => p.Value, StringComparer.Ordinal);
+            bool AllowCommit(string sourceHash)
+            {
+                if (!StillCurrent()) return false;
+                var latest = gmodAddonStateStore.ReadSnapshot();
+                return latest.IsValidFormat && latest.SemanticHash == current.MountHash &&
+                    latest.PhysicalHash == sourceHash;
+            }
+            if (!ExecuteJournaledRuntimeWrite(changes,
+                    () => gmodAddonStateStore.SetEnabledBulk(changes, out _, AllowCommit),
                     "RestoreEnvironment", out _, restoreSourceHash: current.MountHash))
             {
                 await TryReconcileGmodDisabledAddonsFromRuntimeAsync("RestoreEnvironment");

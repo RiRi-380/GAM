@@ -731,6 +731,9 @@ namespace GmodAddonManager.Core.Services
                     await SaveConfigurationAsync();
                 }
 
+                // Recover a previous session before any observation or automatic
+                // membership write can consume its temporary disabled IDs.
+                await RecoverTrialAtStartupAsync();
                 RecordCurrentPathState();
                 await SaveConfigurationAsync();
                 
@@ -1001,6 +1004,9 @@ namespace GmodAddonManager.Core.Services
             await _runtimeReconcileGate.WaitAsync();
             try
             {
+                if (recoverTrialOnRefresh)
+                    await TryRecoverInterruptedTrialAsync();
+
                 var result = await TryReconcileGmodDisabledAddonsFromRuntimeAsync(
                     "RefreshGmodDisabledAddonsFromRuntime");
                 return result?.MembershipChanged ?? false;
@@ -1044,6 +1050,10 @@ namespace GmodAddonManager.Core.Services
             ISet<string>? authoritativeSubscribedIds = null,
             bool runtimeApplyAlreadyQueued = false)
         {
+            // Keep the last real observation until the temporary overlay is gone.
+            if (HasActiveTrial)
+                return null;
+
             var workshopSnapshot = GetWorkshopSnapshotFromCache();
             PendingDownloadCount = workshopSnapshot.SubscribedIds
                 .Except(workshopSnapshot.InstalledIds, StringComparer.Ordinal)
@@ -1216,6 +1226,9 @@ namespace GmodAddonManager.Core.Services
             await _runtimeReconcileGate.WaitAsync();
             try
             {
+                if (HasActiveTrial)
+                    return;
+
                 // Compare both configurations against the same GMod-side
                 // observation. An interrupted write cannot be superseded here.
                 var reconciliation =
@@ -10596,6 +10609,9 @@ namespace GmodAddonManager.Core.Services
             await _runtimeReconcileGate.WaitAsync();
             try
             {
+                if (HasActiveTrial)
+                    return new RuntimeApplyAttemptResult(false, "addon_trial_active");
+
                 await SaveConfigurationImmediatelyAsync();
 
                 if (approvedImportImpact != null &&
@@ -11332,6 +11348,9 @@ namespace GmodAddonManager.Core.Services
 
         private bool TryPersistSingleAddonRuntimeState(string addonId, bool enabled, string operationName)
         {
+            if (HasActiveTrial)
+                return false;
+
             if (DeferRuntimeApplyIfGmodRunning(
                     allowConflictSupersede: true))
             {
@@ -11514,6 +11533,9 @@ namespace GmodAddonManager.Core.Services
             ISet<string>? runtimeScope = null,
             bool allowDeferral = true)
         {
+            if (HasActiveTrial)
+                throw new InvalidOperationException("Restore the addon trial before applying addon states.");
+
             if (!TryGetSubscribedAddonIdSet(
                     "UpdateAddonStates",
                     out var subscribedAddonIds))
