@@ -3,6 +3,7 @@ using Avalonia.Controls;
 using Avalonia.Input;
 using Avalonia.Interactivity;
 using Avalonia.Media.Transformation;
+using Avalonia.Threading;
 using GmodAddonManager.UI.Services;
 using ReactiveUI;
 using System;
@@ -14,6 +15,7 @@ namespace GmodAddonManager.UI.Controls
         private Action? _disposeSelectedAddonSubscription;
         private double _panelWidth = 400;
         private bool _isPanelOpen;
+        private Control? _returnFocus;
 
         public AddonDetailsFloatingPanel()
         {
@@ -68,6 +70,17 @@ namespace GmodAddonManager.UI.Controls
 
         private void ShowPanel()
         {
+            if (!_isPanelOpen)
+            {
+                _returnFocus = TopLevel.GetTopLevel(this)?.FocusManager?.GetFocusedElement() as Control;
+                Dispatcher.UIThread.Post(() =>
+                {
+                    if (_isPanelOpen && !FloatingPanel.IsKeyboardFocusWithin)
+                    {
+                        CloseDetailsButton.Focus();
+                    }
+                }, DispatcherPriority.Input);
+            }
             _isPanelOpen = true;
             if (FloatingPanel != null)
             {
@@ -84,6 +97,11 @@ namespace GmodAddonManager.UI.Controls
         private void HidePanel()
         {
             _isPanelOpen = false;
+            if (_returnFocus?.IsEffectivelyVisible == true)
+            {
+                _returnFocus.Focus();
+            }
+            _returnFocus = null;
             if (FloatingPanel != null)
             {
                 FloatingPanel.RenderTransform = CreateHorizontalTranslation(_panelWidth);

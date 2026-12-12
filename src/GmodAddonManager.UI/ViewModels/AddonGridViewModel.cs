@@ -47,6 +47,9 @@ public sealed class AddonGridViewModel : ViewModelBase, IDisposable
     private (string AssetId, HashSet<string> Members)? pendingMembership;
     
     private bool showOnlyAssetAddons;
+    private bool showUnorganizedOnly;
+    private readonly HashSet<string> manualAssetMemberIds = new(StringComparer.Ordinal);
+    private int unorganizedCount;
     private bool isMultiSelectEnabled;
     private readonly HashSet<string> selectedAddonIds;
     private AddonItemViewModel? selectedAddon;
@@ -113,6 +116,7 @@ public sealed class AddonGridViewModel : ViewModelBase, IDisposable
         RemoveSelectedAddonsCommand = ReactiveCommand.CreateFromTask(RemoveSelectedAddonsAsync);
         ToggleSortDirectionCommand = ReactiveCommand.Create(ToggleSortDirection);
         ClearFiltersCommand = ReactiveCommand.Create(ClearFilters);
+        OpenMembershipCommand = ReactiveCommand.Create<string>(OpenMembership);
 
         // Text entry is the only filter source that benefits from debounce.
         // Asset navigation and explicit filter controls must update atomically
@@ -927,8 +931,21 @@ public sealed class AddonGridViewModel : ViewModelBase, IDisposable
     public bool HasActiveFilters => ActiveFilterCount > 0;
     private int ActiveFilterCount =>
         (string.IsNullOrWhiteSpace(FilterText) ? 0 : 1) + (AddonFilterIndex == 0 ? 0 : 1) +
+        (ShowUnorganizedOnly ? 1 : 0) +
         CountActiveFilterOptions(addonTypeFilters) + CountActiveFilterOptions(addonTagFilters);
     public string ActiveFilterText => L.Format("AddonGrid.ActiveFilterCount", ActiveFilterCount);
+    public string UnorganizedFilterText => L.Format("AddonGrid.UnorganizedOnly", unorganizedCount);
+
+    public bool ShowUnorganizedOnly
+    {
+        get => showUnorganizedOnly;
+        set
+        {
+            if (showUnorganizedOnly == value) return;
+            SetAndRaise(ref showUnorganizedOnly, value);
+            if (!clearingFilters) ApplyPresentationFilter();
+        }
+    }
 
     private static int CountActiveFilterOptions(ObservableCollection<FilterOptionViewModel> options)
     {
@@ -943,6 +960,7 @@ public sealed class AddonGridViewModel : ViewModelBase, IDisposable
         {
             FilterText = string.Empty;
             AddonFilterIndex = 0;
+            ShowUnorganizedOnly = false;
             foreach (var option in addonTypeFilters.Concat(addonTagFilters))
             {
                 option.IsSelected = false;
@@ -1112,7 +1130,7 @@ public sealed class AddonGridViewModel : ViewModelBase, IDisposable
                     CurrentAsset.AddonCount);
             }
 
-            if (CurrentAsset == null)
+            if (CurrentAsset == null || !ShowOnlyAssetAddons)
             {
                 return $"({FilteredAddonsCount})";
             }
@@ -1123,7 +1141,7 @@ public sealed class AddonGridViewModel : ViewModelBase, IDisposable
                 return $"({FilteredAddonsCount}/{totalCount})";
             }
 
-            if (addonFilterIndex != 0)
+            if (addonFilterIndex != 0 || ShowUnorganizedOnly)
             {
                 return $"({FilteredAddonsCount}/{CurrentAsset.AddonCount})";
             }
@@ -1206,6 +1224,7 @@ public sealed class AddonGridViewModel : ViewModelBase, IDisposable
     public ReactiveCommand<Unit, Unit> RemoveSelectedAddonsCommand { get; }
     public ReactiveCommand<Unit, Unit> ToggleSortDirectionCommand { get; }
     public ReactiveCommand<Unit, Unit> ClearFiltersCommand { get; }
+    public ReactiveCommand<string, Unit> OpenMembershipCommand { get; }
 
     public async Task LoadAddonsAsync(CancellationToken cancellationToken = default)
     {
@@ -1394,6 +1413,23 @@ public sealed class AddonGridViewModel : ViewModelBase, IDisposable
     private IReadOnlyCollection<string> GetPresentedMembers(AssetItemViewModel asset) =>
         pendingMembership is { } pending && pending.AssetId == asset.Id ? pending.Members : asset.GetAddonIds();
 
+    private void RefreshManualMemberships()
+    {
+        // A disabled or excluded manual asset still organizes its members. Smart
+        // and system assets never count, even when they are the only source.
+        manualAssetMemberIds.Clear();
+        foreach (var asset in addonManager.GetConfiguration().Assets)
+        {
+            if (asset.IsSystem || asset.IsSmart) continue;
+            manualAssetMemberIds.UnionWith(pendingMembership is { } pending && pending.AssetId == asset.Id
+                ? pending.Members
+                : asset.Addons);
+        }
+    }
+
+    private bool IsUnorganized(AddonItemViewModel addon) =>
+        !addon.IsLocal && addon.ResolvedState?.IsSubscribed == true && !manualAssetMemberIds.Contains(addon.AddonId);
+
     internal void BeginMembershipChange(string assetId)
     {
         var asset = addonManager.GetConfiguration().Assets.FirstOrDefault(asset => asset.Id == assetId);
@@ -1456,6 +1492,7 @@ public sealed class AddonGridViewModel : ViewModelBase, IDisposable
             if (refreshRuntime)
             {
                 RefreshRuntimeStates(runtimeSnapshot ?? CaptureRuntimeStatePresentation());
+                RefreshManualMemberships();
                 foreach (var addon in AllAddons)
                 {
                     if (changedMembershipIds == null || changedMembershipIds.Contains(addon.AddonId))
@@ -1519,6 +1556,14 @@ public sealed class AddonGridViewModel : ViewModelBase, IDisposable
             {
                 results = baseResults.Where(a => a.MatchesFilter(FilterText)).ToList();
             }
+
+            // The checkbox previews the number matching the other active filters.
+            if (ShowUnorganizedOnly)
+            {
+                results = results.Where(IsUnorganized).ToList();
+            }
+            unorganizedCount = ShowUnorganizedOnly ? results.Count : results.Count(IsUnorganized);
+            this.RaisePropertyChanged(nameof(UnorganizedFilterText));
 
             var viewModelsById = results.ToDictionary(
                 addon => addon.AddonId,
@@ -2401,6 +2446,21 @@ public sealed class AddonGridViewModel : ViewModelBase, IDisposable
         }
     }
 
+    private void OpenMembership(string assetId)
+    {
+        if (SelectedAddon == null || !SelectedAddon.AssetMemberships.Any(row => row.AssetId == assetId))
+        {
+            return;
+        }
+
+        SelectAssetInUi(assetId);
+        if (ViewModelLocator.AssetListViewModel?.SelectedAsset?.Id == assetId)
+        {
+            ShowOnlyAssetAddons = true;
+            SelectedAddon = null;
+        }
+    }
+
     private void SelectAssetInUi(string assetId)
     {
         var assetListVm = ViewModelLocator.AssetListViewModel;
@@ -2431,6 +2491,11 @@ public sealed class AddonGridViewModel : ViewModelBase, IDisposable
                 assetListVm.NavigateToGroup(targetModel.ParentGroupId);
             }
 
+            if (assetId == SystemAssetDefinitions.GmodDisabledId)
+            {
+                assetListVm.RevealGmodDisabledAsset();
+            }
+
             var assetVm = FindAsset();
             if (assetVm == null)
             {
@@ -2441,6 +2506,11 @@ public sealed class AddonGridViewModel : ViewModelBase, IDisposable
 
             if (assetVm != null)
             {
+                if (!assetVm.IsSystem && !assetVm.IsSmart)
+                {
+                    // A newly organized addon would otherwise disappear on explicit transfer navigation.
+                    ShowUnorganizedOnly = false;
+                }
                 assetListVm.SelectedAsset = assetVm;
             }
         }

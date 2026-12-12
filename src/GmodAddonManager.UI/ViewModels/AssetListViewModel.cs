@@ -917,6 +917,14 @@ public sealed class AssetListViewModel : ViewModelBase, IDisposable
         return summary + "\n\n" + string.Join("\n", lines);
     }
 
+    internal void RevealGmodDisabledAsset()
+    {
+        // Following a detail link should not overwrite the user's saved collapse preference.
+        if (!IsAtRoot || !IsGmodDisabledCollapsed) return;
+        IsGmodDisabledCollapsed = false;
+        LoadAssets();
+    }
+
     private void ToggleGmodDisabledCollapse()
     {
         if (!IsAtRoot)

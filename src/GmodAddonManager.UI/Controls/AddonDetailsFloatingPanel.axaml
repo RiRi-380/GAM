@@ -40,7 +40,7 @@
                 </Transitions>
             </Border.Transitions>
             
-            <Grid RowDefinitions="Auto,*">
+            <Grid RowDefinitions="Auto,*" KeyboardNavigation.TabNavigation="Cycle">
                 <!-- ヘッダー -->
                 <Border Grid.Row="0" 
                         Height="48"
@@ -51,7 +51,9 @@
                                    FontSize="16"
                                    FontWeight="SemiBold"/>
                         
-                        <Button HorizontalAlignment="Right"
+                        <Button Name="CloseDetailsButton"
+                                AutomationProperties.Name="{loc:Localize Dialog.Close}"
+                                HorizontalAlignment="Right"
                                 VerticalAlignment="Center"
                                 Width="32" Height="32"
                                 Background="Transparent"

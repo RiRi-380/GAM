@@ -759,7 +759,7 @@ public sealed class AssetGroupUiContractTests : IDisposable
     }
 
     [Fact]
-    public void AddonCardUsesColorAndAccessibleTooltipWithoutRedundantActualStateBadge()
+    public void AddonCardNamesGmodOnceAlongsideTheAccessibleStateTooltip()
     {
         var document = LoadXaml("AddonGridView.axaml");
         var xaml = ReadRepositoryFile(
@@ -774,7 +774,9 @@ public sealed class AssetGroupUiContractTests : IDisposable
         Assert.Equal(
             "{Binding RuntimeStateTooltip}",
             (string?)card.Attribute("AutomationProperties.HelpText"));
-        Assert.DoesNotContain("ActualStateBadgeText", xaml, StringComparison.Ordinal);
+        Assert.Single(card.Descendants(AvaloniaNamespace + "TextBlock"),
+            element => (string?)element.Attribute("Text") == "{Binding ActualStateBadgeText}");
+        Assert.DoesNotContain("{Binding ActualStateText}", xaml, StringComparison.Ordinal);
         Assert.DoesNotContain("ActualStateBadgeBackground", xaml, StringComparison.Ordinal);
         Assert.Contains("HasAssetContextNotice", xaml, StringComparison.Ordinal);
         Assert.Contains("AssetContextNoticeText", xaml, StringComparison.Ordinal);

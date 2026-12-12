@@ -140,7 +140,7 @@
                 <!-- 検索ボックス -->
                 <TextBox Grid.Column="4" 
                          Name="SearchTextBox"
-                         Text="{Binding SearchText}"
+                         Text="{Binding AddonGridViewModel.FilterText, Mode=TwoWay}"
                          IsEnabled="{Binding AssetListViewModel.IsAddonGridVisible}"
                          Watermark="{loc:Localize MainWindow.SearchPlaceholder}"
                          MinWidth="120"

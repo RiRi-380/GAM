@@ -26,7 +26,6 @@ public sealed class MainWindowViewModel : ViewModelBase, IDisposable
     private readonly PendingChangeManager pendingChangeManager;
     private readonly IDialogService undoDialogs;
 
-    private string searchText = "";
     private AssetListViewModel assetListViewModel;
     private AddonGridViewModel addonGridViewModel;
     private StatusBarViewModel statusBarViewModel;
@@ -83,16 +82,6 @@ public sealed class MainWindowViewModel : ViewModelBase, IDisposable
         OpenEnvironmentCommand = ReactiveCommand.CreateFromTask(OpenEnvironmentAsync);
         OpenSwitchSetsCommand = ReactiveCommand.CreateFromTask(OpenSwitchSetsAsync);
         ResetManagerCommand = ReactiveCommand.CreateFromTask(ResetManagerAsync);
-
-        // 讀懃ｴ｢讖溯・縺ｮ螳溯｣・
-        this.WhenAnyValue(x => x.SearchText)
-            .DistinctUntilChanged()
-            .ObserveOn(RxApp.MainThreadScheduler)
-            .Subscribe(text => 
-            {
-                AddonGridViewModel.FilterText = text;
-            })
-            .DisposeWith(subscriptions);
 
         // 繧｢繧ｻ繝・ヨ驕ｸ謚槭・逶｣隕・
         AssetListViewModel.WhenAnyValue(x => x.SelectedAsset)
@@ -207,12 +196,6 @@ public sealed class MainWindowViewModel : ViewModelBase, IDisposable
             .InformationalVersion
             ?? Assembly.GetExecutingAssembly().GetName().Version?.ToString()
             ?? "1.0.0";
-    }
-
-    public string SearchText
-    {
-        get => searchText;
-        set => SetAndRaise(ref searchText, value);
     }
 
     public AssetListViewModel AssetListViewModel

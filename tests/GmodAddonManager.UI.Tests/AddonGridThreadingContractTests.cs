@@ -19,32 +19,17 @@ public sealed class AddonGridThreadingContractTests
     }
 
     [Fact]
-    public void SearchForwardingUsesOneDebounceAndReturnsToTheUiScheduler()
+    public void SearchBoxBindsDirectlyToTheSingleDebouncedUiFilter()
     {
-        var source = ReadRepositoryFile(
-            "src",
-            "GmodAddonManager.UI",
-            "ViewModels",
-            "MainWindowViewModel.cs");
-
-        var searchStartIndex = source.IndexOf(
-            "this.WhenAnyValue(x => x.SearchText)",
-            StringComparison.Ordinal);
-        var observeOnIndex = source.IndexOf(
-            ".ObserveOn(RxApp.MainThreadScheduler)",
-            searchStartIndex,
-            StringComparison.Ordinal);
-        var filterWriteIndex = source.IndexOf(
-            "AddonGridViewModel.FilterText = text;",
-            searchStartIndex,
-            StringComparison.Ordinal);
-
-        Assert.True(searchStartIndex >= 0);
-        Assert.True(observeOnIndex > searchStartIndex);
-        Assert.True(filterWriteIndex > observeOnIndex);
-
-        var searchChain = source[searchStartIndex..filterWriteIndex];
-        Assert.DoesNotContain(".Throttle(", searchChain, StringComparison.Ordinal);
+        var window = ReadRepositoryFile("src", "GmodAddonManager.UI", "Views", "MainWindow.axaml");
+        Assert.Contains("Text=\"{Binding AddonGridViewModel.FilterText, Mode=TwoWay}\"", window);
+        var grid = ReadRepositoryFile("src", "GmodAddonManager.UI", "ViewModels", "AddonGridViewModel.cs");
+        var start = grid.IndexOf("this.WhenAnyValue(x => x.FilterText)", StringComparison.Ordinal);
+        var end = grid.IndexOf(".Subscribe(", start, StringComparison.Ordinal);
+        var chain = grid[start..end];
+        Assert.Equal(2, chain.Split(".Throttle(", StringSplitOptions.None).Length);
+        Assert.True(chain.IndexOf(".ObserveOn(RxApp.MainThreadScheduler)", StringComparison.Ordinal) >
+                    chain.IndexOf(".Throttle(", StringComparison.Ordinal));
     }
 
     private static string ReadRepositoryFile(

@@ -44,8 +44,10 @@
                     
                     <!-- お気に入りボタン -->
                     <ToggleButton Grid.Column="1"
-                                 IsChecked="{Binding IsFavorite}"
+                                 IsChecked="{Binding IsFavorite, Mode=OneWay}"
                                  Command="{Binding ToggleFavoriteCommand}"
+                                 AutomationProperties.Name="{loc:Localize AddonDetails.Favorite}"
+                                 ToolTip.Tip="{loc:Localize AddonDetails.Favorite}"
                                  Width="32" Height="32"
                                  VerticalAlignment="Top"
                                  Background="Transparent"
@@ -73,7 +75,7 @@
                     <Border Background="{DynamicResource SystemControlBackgroundListLowBrush}"
                             CornerRadius="4"
                             Padding="12">
-                        <Grid RowDefinitions="Auto,Auto,Auto,Auto,Auto"
+                        <Grid RowDefinitions="Auto,Auto,Auto,Auto"
                               ColumnDefinitions="100,*"
                               RowSpacing="6">
                             <TextBlock Grid.Row="0" Grid.Column="0"
@@ -88,6 +90,7 @@
                                        Opacity="0.7"/>
                             <TextBlock Grid.Row="1" Grid.Column="1"
                                        Text="{Binding DesiredStateText}"
+                                       TextWrapping="Wrap"
                                        FontWeight="SemiBold"/>
 
                             <TextBlock Grid.Row="2" Grid.Column="0"
@@ -106,31 +109,38 @@
                                        TextWrapping="Wrap"
                                        Foreground="{DynamicResource SystemAccentColor}"
                                        IsVisible="{Binding IsRuntimeApplyPending}"/>
-                            <TextBlock Grid.Row="4" Grid.Column="0"
-                                      Text="{loc:Localize AddonDetails.AssetMembership}"
-                                      Opacity="0.7"/>
-                            <ItemsControl Grid.Row="4" Grid.Column="1"
-                                         ItemsSource="{Binding AssetMemberships}">
-                                <ItemsControl.ItemsPanel>
-                                    <ItemsPanelTemplate>
-                                        <WrapPanel />
-                                    </ItemsPanelTemplate>
-                                </ItemsControl.ItemsPanel>
-                                <ItemsControl.ItemTemplate>
-                                    <DataTemplate>
-                                        <Border Background="{DynamicResource SystemAccentColor}"
-                                               CornerRadius="3"
-                                               Padding="6,2"
-                                               Margin="0,0,4,4">
-                                            <TextBlock Text="{Binding}"
-                                                      FontSize="11"
-                                                      Foreground="White"/>
-                                        </Border>
-                                    </DataTemplate>
-                                </ItemsControl.ItemTemplate>
-                            </ItemsControl>
                         </Grid>
                     </Border>
+                </StackPanel>
+
+                <StackPanel Spacing="6" IsVisible="{Binding !!AssetMemberships.Count}">
+                    <TextBlock Text="{loc:Localize AddonDetails.AssetMembership}"
+                               FontWeight="Bold" FontSize="14" Opacity="0.7"/>
+                    <TextBlock Text="{loc:Localize AddonDetails.MembershipHelp}"
+                               TextWrapping="Wrap" FontSize="12" Opacity="0.8"/>
+                    <ItemsControl ItemsSource="{Binding AssetMemberships}">
+                        <ItemsControl.ItemTemplate>
+                            <DataTemplate x:DataType="vm:AddonAssetMembership">
+                                <Button Command="{Binding $parent[UserControl].DataContext.OpenMembershipCommand}"
+                                        CommandParameter="{Binding AssetId}"
+                                        AutomationProperties.Name="{Binding OpenLabel}"
+                                        ToolTip.Tip="{Binding OpenLabel}"
+                                        HorizontalAlignment="Stretch"
+                                        HorizontalContentAlignment="Stretch"
+                                        Padding="10,6" Margin="0,0,0,4">
+                                    <Grid ColumnDefinitions="Auto,*,Auto" ColumnSpacing="10">
+                                        <TextBlock Text="{Binding StateLabel}" FontWeight="SemiBold"
+                                                   VerticalAlignment="Center"/>
+                                        <TextBlock Grid.Column="1" Text="{Binding Name}"
+                                                   TextWrapping="Wrap" VerticalAlignment="Center"/>
+                                        <Path Grid.Column="2" Data="M 0,0 L 5,5 L 0,10"
+                                              Stroke="{DynamicResource SystemControlForegroundBaseHighBrush}"
+                                              StrokeThickness="1.5" VerticalAlignment="Center"/>
+                                    </Grid>
+                                </Button>
+                            </DataTemplate>
+                        </ItemsControl.ItemTemplate>
+                    </ItemsControl>
                 </StackPanel>
 
                 <!-- 基本情報 -->

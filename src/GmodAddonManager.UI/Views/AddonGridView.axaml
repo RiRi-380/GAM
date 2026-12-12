@@ -150,7 +150,7 @@
                             <Border HorizontalAlignment="Left" VerticalAlignment="Bottom"
                                     Background="#E61F252F" CornerRadius="4" Padding="4,2"
                                     IsHitTestVisible="False">
-                                <TextBlock Text="{Binding ActualStateText}" FontSize="10" Foreground="White"/>
+                                <TextBlock Text="{Binding ActualStateBadgeText}" FontSize="10" Foreground="White"/>
                             </Border>
                             <Border HorizontalAlignment="Right" VerticalAlignment="Bottom"
                                     Width="18" Height="18" Margin="0,0,4,4" CornerRadius="9"
@@ -265,6 +265,14 @@
 
                     <CheckBox Content="{loc:Localize AddonGrid.ShowCurrentAssetOnly}"
                               IsChecked="{Binding ShowOnlyAssetAddons}"
+                              Margin="0,0,12,6"
+                              VerticalAlignment="Center"/>
+
+                    <CheckBox Name="UnorganizedOnlyCheckBox"
+                              Content="{Binding UnorganizedFilterText}"
+                              IsChecked="{Binding ShowUnorganizedOnly}"
+                              ToolTip.Tip="{loc:Localize AddonGrid.UnorganizedHelp}"
+                              AutomationProperties.HelpText="{loc:Localize AddonGrid.UnorganizedHelp}"
                               Margin="0,0,12,6"
                               VerticalAlignment="Center"/>
 

@@ -235,7 +235,6 @@ public sealed partial class AddonGridView : UserControl, IDisposable
     {
         if (sender is not Border border ||
             !ReferenceEquals(e.Source, border) ||
-            e.Key is not (Key.Enter or Key.Space) ||
             border.DataContext is not AddonItemViewModel addonVm ||
             DataContext is not AddonGridViewModel gridVm ||
             addonVm.IsLocal)
@@ -243,6 +242,15 @@ public sealed partial class AddonGridView : UserControl, IDisposable
             return;
         }
 
+        if (e.Key == Key.Apps || (e.Key == Key.F10 && e.KeyModifiers == KeyModifiers.Shift))
+        {
+            _lastClickedAddonId = null;
+            gridVm.SelectedAddon = addonVm;
+            e.Handled = true;
+            return;
+        }
+
+        if (e.Key is not (Key.Enter or Key.Space)) return;
         SelectAddonFromCard(gridVm, addonVm.AddonId, e.KeyModifiers.HasFlag(KeyModifiers.Control));
         e.Handled = true;
     }

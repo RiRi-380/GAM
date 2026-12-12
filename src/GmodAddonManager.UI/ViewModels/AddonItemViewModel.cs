@@ -15,9 +15,16 @@ using System.Diagnostics;
 using System.Collections.Generic;
 using System.Globalization;
 using Avalonia.Media.Imaging;
+using Avalonia.ReactiveUI;
 using Avalonia.Threading;
 
 namespace GmodAddonManager.UI.ViewModels;
+
+public sealed record AddonAssetMembership(string AssetId, string Name, AddonState State)
+{
+    public string StateLabel => L.Get($"AddonState.{State}");
+    public string OpenLabel => L.Format("AddonDetails.OpenAsset", Name, StateLabel);
+}
 
 public sealed class AddonItemViewModel : ViewModelBase, IDisposable
 {
@@ -100,9 +107,10 @@ public sealed class AddonItemViewModel : ViewModelBase, IDisposable
         OpenWorkshopCommand = ReactiveCommand.Create(OpenWorkshopPage);
         CopyWorkshopUrlCommand = ReactiveCommand.CreateFromTask(CopyWorkshopUrlAsync);
         SaveNotesCommand = ReactiveCommand.Create(SaveNotes);
-        ToggleFavoriteCommand = ReactiveCommand.CreateFromTask(ToggleFavoriteAsync);
+        ToggleFavoriteCommand = ReactiveCommand.CreateFromTask(
+            ToggleFavoriteAsync, outputScheduler: AvaloniaScheduler.Instance);
         
-        // お気に入り状態の初期化
+        isFavorite = addon.IsFavorite;
 
         LocalizationManager.Instance.PropertyChanged += OnLocalizationChanged;
     }
@@ -200,6 +208,7 @@ public sealed class AddonItemViewModel : ViewModelBase, IDisposable
         addon.IsAvailable = workshopAddon.IsAvailable;
         addon.IsDownloadPending = workshopAddon.IsDownloadPending;
         addon.IsEnabled = workshopAddon.IsEnabled;
+        IsFavorite = addon.IsFavorite = workshopAddon.IsFavorite;
         addon.IsGmaFile = workshopAddon.IsGmaFile;
         addon.IsLocal = workshopAddon.IsLocal;
         addon.LocalMountPath = workshopAddon.LocalMountPath;
@@ -419,8 +428,28 @@ public sealed class AddonItemViewModel : ViewModelBase, IDisposable
     public string? TimeCreatedText => TimeCreated?.ToString("yyyy/MM/dd HH:mm");
     public string? TimeUpdatedText => TimeUpdated?.ToString("yyyy/MM/dd HH:mm");
     
-    // アセット情報
-    public ObservableCollection<string> AssetMemberships { get; } = new();
+    // Only the open details panel needs this projection. It must not wait for
+    // the background Workshop detail request or omit the currently viewed asset.
+    public IReadOnlyList<AddonAssetMembership> AssetMemberships
+    {
+        get
+        {
+            if (IsLocal) return Array.Empty<AddonAssetMembership>();
+
+            return addonManager.GetConfiguration().Assets
+                .Where(asset => asset.Id == SystemAssetDefinitions.SubscribeId
+                    ? resolvedState?.IsSubscribed == true
+                    : (!asset.IsSystem || asset.Id == SystemAssetDefinitions.GmodDisabledId) &&
+                      asset.Addons.Contains(AddonId))
+                .OrderBy(asset => asset.State == AddonState.Excluded ? 0 :
+                                  asset.State == AddonState.Enabled ? 1 : 2)
+                .Select(asset => new AddonAssetMembership(
+                    asset.Id,
+                    asset.Id == SystemAssetDefinitions.SubscribeId ? L.Get("Asset.SubscribeAsset") : asset.Name,
+                    asset.State))
+                .ToArray();
+        }
+    }
     
     // 技術情報
     public ObservableCollection<string> FileList { get; } = new();
@@ -442,7 +471,7 @@ public sealed class AddonItemViewModel : ViewModelBase, IDisposable
     public bool IsFavorite
     {
         get => isFavorite;
-        set => SetAndRaise(ref isFavorite, value);
+        private set => SetAndRaise(ref isFavorite, value);
     }
     
     // 現在のアセットを設定
@@ -453,12 +482,6 @@ public sealed class AddonItemViewModel : ViewModelBase, IDisposable
         this.RaisePropertyChanged(nameof(AssetContextNoticeText));
         this.RaisePropertyChanged(nameof(HasAssetContextNotice));
         this.RaisePropertyChanged(nameof(RuntimeStateTooltip));
-        
-        // 詳細が読み込まれている場合は、アセット情報を更新
-        if (IsDetailsLoaded)
-        {
-            UpdateAssetMemberships();
-        }
     }
     
     // アドオンの状態を更新
@@ -501,6 +524,7 @@ public sealed class AddonItemViewModel : ViewModelBase, IDisposable
         this.RaisePropertyChanged(nameof(ActualEnabled));
         this.RaisePropertyChanged(nameof(DesiredEnabled));
         this.RaisePropertyChanged(nameof(ResolvedState));
+        this.RaisePropertyChanged(nameof(AssetMemberships));
         this.RaisePropertyChanged(nameof(IsRuntimeApplyPending));
     }
 
@@ -513,6 +537,7 @@ public sealed class AddonItemViewModel : ViewModelBase, IDisposable
             this.RaisePropertyChanged(nameof(ActualStateBadgeText));
             this.RaisePropertyChanged(nameof(DesiredStateText));
             this.RaisePropertyChanged(nameof(StateReasonText));
+            this.RaisePropertyChanged(nameof(AssetMemberships));
             this.RaisePropertyChanged(nameof(RuntimeStateTooltip));
             this.RaisePropertyChanged(nameof(AssetContextNoticeText));
             this.RaisePropertyChanged(nameof(HasAssetContextNotice));
@@ -743,7 +768,7 @@ public sealed class AddonItemViewModel : ViewModelBase, IDisposable
                         resolvedState.ExcludedByAssets),
                 AddonStateResolutionReason.Excluded =>
                     FormatSourceReason(
-                        japanese ? "共通除外" : "Globally excluded",
+                        L.Get("AddonGrid.ExclusionOverridesAsset"),
                         resolvedState.ExcludedByAssets),
                 AddonStateResolutionReason.Enabled when
                     resolvedState.EnabledBySubscribe &&
@@ -921,9 +946,6 @@ public sealed class AddonItemViewModel : ViewModelBase, IDisposable
             // private readonly ILogger logger; // Removed logging
             LoadFileTree();
             
-            // アセット情報を更新
-            UpdateAssetMemberships();
-            
             IsDetailsLoaded = true;
             // logger.LogDebug($"Loaded details for addon {AddonId}"); // Removed logging
         }
@@ -1065,41 +1087,6 @@ public sealed class AddonItemViewModel : ViewModelBase, IDisposable
         return node;
     }
     
-    private void UpdateAssetMemberships()
-    {
-        try
-        {
-            AssetMemberships.Clear();
-            
-            var config = addonManager.GetConfiguration();
-            var addedAssets = new HashSet<string>(); // 重複チェック用
-            
-            foreach (var asset in config.Assets)
-            {
-                    // 重複を防ぐ
-                if (currentAsset != null && asset.Name == currentAsset.Name)
-                {
-                    continue;
-                }
-                
-                // アセットがすべてのアドオンを含む場合、または個別にこのアドオンを含む場合
-                if (asset.ContainsAllAddons() || asset.Addons.Contains(AddonId))
-                {
-                    // 重複を防ぐ
-                    if (!addedAssets.Contains(asset.Name))
-                    {
-                        AssetMemberships.Add(asset.Name);
-                        addedAssets.Add(asset.Name);
-                    }
-                }
-            }
-        }
-        catch (Exception ex)
-        {
-            SafeFileLogger.TryLogException($"AddonItemViewModel.UpdateAssetMemberships(AddonId={AddonId})", ex);
-        }
-    }
-
     private void RefreshFileMetadata(WorkshopAddon current)
     {
         var size = current.Size;
@@ -1557,35 +1544,39 @@ public sealed class AddonItemViewModel : ViewModelBase, IDisposable
     private async Task ToggleFavoriteAsync()
     {
         var previousFavorite = IsFavorite;
-        var nextFavorite = !IsFavorite;
+        // Retained missing references can be copies, not the object serialized to config.json.
+        addonManager.GetConfiguration().AddonMetadata.TryGetValue(AddonId, out var metadata);
+        var previousSavedFavorite = metadata?.IsFavorite ?? previousFavorite;
 
         try
         {
-            IsFavorite = nextFavorite;
-            addon.IsFavorite = nextFavorite;
-            
-            // 設定を保存
-            await addonManager.SaveConfigurationAsync();
-            
-            var errorHandler = ViewModelLocator.ErrorHandler as UIErrorHandler;
-            if (IsFavorite)
+            IsFavorite = !previousFavorite;
+            if (metadata == null)
             {
-                errorHandler?.HandleInfo(L.Get("AddonDetails.AddedToFavorites"), "AddonDetails");
+                throw new InvalidOperationException("Cannot save a favorite without addon metadata.");
             }
-            else
-            {
-                errorHandler?.HandleInfo(L.Get("AddonDetails.RemovedFromFavorites"), "AddonDetails");
-            }
+
+            metadata.IsFavorite = addon.IsFavorite = IsFavorite;
+            await addonManager.SaveConfigurationImmediatelyAsync();
         }
         catch (Exception ex)
         {
             // Keep UI/model state consistent when persistence fails.
             IsFavorite = previousFavorite;
             addon.IsFavorite = previousFavorite;
+            if (metadata != null)
+            {
+                metadata.IsFavorite = previousSavedFavorite;
+            }
 
             SafeFileLogger.TryLogException($"AddonItemViewModel.ToggleFavoriteAsync(AddonId={AddonId})", ex);
             (ViewModelLocator.ErrorHandler as UIErrorHandler)?.HandleError(ex, "AddonItemViewModel.ToggleFavoriteAsync");
+            return;
         }
+
+        (ViewModelLocator.ErrorHandler as UIErrorHandler)?.HandleInfo(
+            L.Get(IsFavorite ? "AddonDetails.AddedToFavorites" : "AddonDetails.RemovedFromFavorites"),
+            "AddonDetails");
     }
     
     private async Task LoadBitmapFromUrlAsync(
