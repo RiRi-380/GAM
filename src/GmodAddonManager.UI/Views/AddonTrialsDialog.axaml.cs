@@ -20,6 +20,7 @@ public partial class AddonTrialsDialog : Window
     private AddonBisection? trial;
     private string[] enabledIds = [];
     private string[] candidates = [];
+    private IReadOnlyList<string> recoveryIds = [];
     private bool busy;
     private bool restoring;
     private bool recoveryOnly;
@@ -49,12 +50,12 @@ public partial class AddonTrialsDialog : Window
                         .Select(item => item.Id).ToArray();
                 }
                 else recoveryOnly = true;
-                Render();
+                await RenderAsync();
             });
         };
     }
 
-    private void Render()
+    private async Task RenderAsync()
     {
         var inProgress = trial is { Finished: false } && !recoveryOnly;
         var complete = trial?.Finished == true && !recoveryOnly;
@@ -64,23 +65,14 @@ public partial class AddonTrialsDialog : Window
         BackStep.IsVisible = !recoveryOnly && answers.Count > 0;
         Stop.Content = L.Get(manager!.HasActiveTrial ? "Trials.Restore" : "Dialog.Close");
         Defer.IsVisible = Keep.IsVisible = recoveryOnly;
+        Caveat.IsVisible = !recoveryOnly;
         KeepPrompt.IsVisible = false;
+        CopyIds.IsVisible = false;
         if (recoveryOnly)
         {
             Heading.Text = L.Get("Trials.Recovery");
             Instruction.Text = L.Get("Trials.RecoveryHint");
-            try
-            {
-                var ids = manager.GetTrialRecoveryIds();
-                Scope.Text = L.Format("Trials.RecoveryCount", ids.Count);
-                Addons.ItemsSource = ids;
-            }
-            catch (Exception ex)
-            {
-                SafeFileLogger.TryLogException("ReadTrialRecovery", ex);
-                Scope.Text = L.Get("Trials.RecoveryUnknown");
-                Addons.ItemsSource = null;
-            }
+            await ShowRecoveryAsync();
         }
         else if (preview)
         {
@@ -105,7 +97,62 @@ public partial class AddonTrialsDialog : Window
             Scope.Text = L.Format("Trials.Disabled", trial.DisabledForTrial.Count);
             ShowIds(trial.DisabledForTrial);
         }
+        Stop.Classes.Set("accent", recoveryOnly && recoveryIds.Count > 0);
         UpdateGameState();
+    }
+
+    private async Task ShowRecoveryAsync()
+    {
+        try
+        {
+            recoveryIds = manager!.GetTrialRecoveryIds();
+        }
+        catch (Exception ex)
+        {
+            SafeFileLogger.TryLogException("ReadTrialRecovery", ex);
+            recoveryIds = [];
+        }
+        if (recoveryIds.Count == 0)
+        {
+            Scope.Text = L.Get("Trials.RecoveryUnknown");
+            Addons.ItemsSource = null;
+            return;
+        }
+
+        Scope.Text = L.Format("Trials.RecoveryCount", recoveryIds.Count);
+        CopyIds.Content = L.Get("Trials.CopyIds");
+        CopyIds.IsVisible = true;
+        try
+        {
+            var titles = await Task.Run(() => manager!.GetTrialRecoveryTitles(recoveryIds, original));
+            Addons.ItemsSource = recoveryIds.Select(id =>
+                titles.TryGetValue(id, out var title) ? $"{id}    ·    {title}" : id).ToArray();
+        }
+        catch (Exception ex)
+        {
+            SafeFileLogger.TryLogException("ReadTrialRecoveryTitles", ex);
+            Addons.ItemsSource = recoveryIds;
+        }
+    }
+
+    private async void OnCopyIds(object? sender, RoutedEventArgs args)
+    {
+        if (!recoveryOnly || busy || recoveryIds.Count == 0) return;
+        try
+        {
+            if (Clipboard is null)
+            {
+                CopyIds.Content = L.Get("Trials.CopyFailed");
+                return;
+            }
+            await Clipboard.SetTextAsync(string.Join(Environment.NewLine, recoveryIds));
+            CopyIds.Content = L.Get("Trials.Copied");
+        }
+        catch (Exception ex)
+        {
+            SafeFileLogger.TryLogException("CopyTrialRecoveryIds", ex);
+            CopyIds.Content = L.Get("Trials.CopyFailed");
+        }
     }
 
     private void ShowIds(IEnumerable<string> ids)
@@ -140,15 +187,15 @@ public partial class AddonTrialsDialog : Window
         trial = next;
         answers.Clear();
         answers.AddRange(proposed);
-        Render();
+        await RenderAsync();
     });
 
-    private async void Run(Func<Task> operation)
+    private async void Run(Func<Task> operation, bool clearNotice = true)
     {
         if (busy || manager == null) return;
         LayoutRoot.IsEnabled = false;
         busy = true;
-        Notice.Text = string.Empty;
+        if (clearNotice) Notice.Text = string.Empty;
         try
         {
             await operation();
@@ -157,7 +204,7 @@ public partial class AddonTrialsDialog : Window
         {
             SafeFileLogger.TryLogException("AddonTrials", ex);
             recoveryOnly = manager.HasActiveTrial;
-            Render();
+            await RenderAsync();
             Notice.Text = L.Get(recoveryOnly ? "Trials.RestoreFailed" : "Trials.Failed");
         }
         finally
@@ -174,7 +221,7 @@ public partial class AddonTrialsDialog : Window
         UpdateGameState();
     }
 
-    private void OnCancelKeep(object? sender, RoutedEventArgs args) => Render();
+    private void OnCancelKeep(object? sender, RoutedEventArgs args) => Run(RenderAsync, clearNotice: false);
 
     private void OnConfirmKeep(object? sender, RoutedEventArgs args) => Run(async () =>
     {

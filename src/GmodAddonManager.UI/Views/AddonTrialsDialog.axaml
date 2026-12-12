@@ -12,7 +12,11 @@
         <Border Grid.Row="1" Background="#192D40" CornerRadius="8" Padding="14">
             <StackPanel Spacing="7">
                 <TextBlock Name="Instruction" TextWrapping="Wrap"/>
-                <TextBlock Name="Scope" TextWrapping="Wrap" FontWeight="SemiBold"/>
+                <Grid ColumnDefinitions="*,Auto">
+                    <TextBlock Name="Scope" TextWrapping="Wrap" FontWeight="SemiBold" VerticalAlignment="Center"/>
+                    <Button Grid.Column="1" Name="CopyIds" IsVisible="False" Margin="8,0,0,0"
+                            Content="{loc:Localize Trials.CopyIds}" Click="OnCopyIds"/>
+                </Grid>
             </StackPanel>
         </Border>
         <ListBox Name="Addons" Grid.Row="2" ScrollViewer.HorizontalScrollBarVisibility="Disabled"
@@ -24,9 +28,9 @@
             </ListBox.ItemTemplate>
         </ListBox>
         <StackPanel Grid.Row="3" Spacing="4">
-            <TextBlock Text="{loc:Localize Trials.Caveat}" Opacity="0.75" FontSize="12" TextWrapping="Wrap"/>
+            <TextBlock Name="Caveat" Text="{loc:Localize Trials.Caveat}" Opacity="0.75" FontSize="12" TextWrapping="Wrap"/>
             <StackPanel Name="KeepPrompt" IsVisible="False" Spacing="5">
-                <TextBlock Text="{loc:Localize Trials.KeepWarning}" TextWrapping="Wrap"/>
+                <TextBlock Name="KeepWarning" Text="{loc:Localize Trials.KeepWarning}" TextWrapping="Wrap" Foreground="#FFCB7C"/>
                 <WrapPanel>
                     <Button Name="CancelKeep" Content="{loc:Localize Dialog.Cancel}" Click="OnCancelKeep"/>
                     <Button Name="ConfirmKeep" Content="{loc:Localize Trials.ConfirmKeep}" Click="OnConfirmKeep" Margin="6,0,0,0"/>

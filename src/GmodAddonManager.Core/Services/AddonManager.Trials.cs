@@ -5,6 +5,7 @@ using System.IO;
 using System.Linq;
 using System.Text;
 using System.Threading.Tasks;
+using GmodAddonManager.Core.Models;
 using Newtonsoft.Json;
 using Newtonsoft.Json.Linq;
 
@@ -51,6 +52,31 @@ public partial class AddonManager
         var journal = ReadTrialJournal(gmodAddonStateStore.NoMountFilePath);
         return journal.Active.Union(journal.Next ?? Array.Empty<string>(), StringComparer.Ordinal)
             .OrderBy(id => id, StringComparer.Ordinal).ToArray();
+    }
+
+    // Names are optional. Reading them must not depend on a valid mount file or
+    // current subscriptions, and must never change the set of IDs in the journal.
+    public IReadOnlyDictionary<string, string> GetTrialRecoveryTitles(
+        IReadOnlyList<string> ids, AddonEnvironment? original)
+    {
+        static bool IsKnown(string id, string? title) =>
+            !string.IsNullOrWhiteSpace(title) && title != id && title != $"Workshop-{id}";
+
+        var titles = new Dictionary<string, string>(StringComparer.Ordinal);
+        Dictionary<string, WorkshopItemInfo>? cached = null;
+        foreach (var id in ids)
+        {
+            var title = original?.Items.GetValueOrDefault(id)?.Title;
+            if (!IsKnown(id, title))
+                title = configuration.AddonMetadata.GetValueOrDefault(id)?.Title;
+            if (!IsKnown(id, title))
+            {
+                cached ??= GetAddonDetailsFromCache();
+                title = cached.GetValueOrDefault(id)?.Title;
+            }
+            if (IsKnown(id, title)) titles[id] = title!;
+        }
+        return titles;
     }
 
     public async Task KeepCurrentTrialSettingsAsync()
