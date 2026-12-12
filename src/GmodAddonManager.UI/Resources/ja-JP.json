@@ -960,5 +960,8 @@
   "StartupPathRecovery.ManualReady": "フォルダを確認しました。この場所を使用できます。",
   "StartupPathRecovery.PickerUnavailable": "フォルダ選択を開けませんでした。",
   "StartupPathRecovery.PickerTitle": "Garry's Mod、Steamライブラリ、または workshop\\content\\4000 を選択",
-  "StartupPathRecovery.InvalidFolder": "このフォルダは使えません。Garry's Mod本体、Steamライブラリ、または steamapps\\workshop\\content\\4000 を選んでください。"
+  "StartupPathRecovery.InvalidFolder": "このフォルダは使えません。Garry's Mod本体、Steamライブラリ、または steamapps\\workshop\\content\\4000 を選んでください。",
+  "Status.ConfirmApplyTarget": "保留中の変更があります。詳細で反映先を確認してください。",
+  "Status.ApplyTargetReason": "以前の反映先が異なるか不明なため、自動反映を止めました。現在の反映先を確認してください。\n{0}\nここに最新の構成を反映する場合は、GMod 終了後に「反映を再試行」を押してください。",
+  "Status.ApplyPendingStorageReason": "保留記録を更新できませんでした。すでに反映されている可能性があります。再試行すると最新の構成が再び反映されます。"
 }

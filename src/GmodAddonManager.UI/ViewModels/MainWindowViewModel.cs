@@ -968,7 +968,7 @@ public sealed class MainWindowViewModel : ViewModelBase, IDisposable
     }
 
     internal Task RetryPendingChangesAsync() => StatusBarViewModel.CanRetryPendingChanges
-        ? pendingChangeManager.ApplyPendingChangesAsync()
+        ? pendingChangeManager.RetryPendingChangesAsync()
         : Task.CompletedTask;
 
     internal Task<string> CreateDiagnosticReportAsync() => DiagnosticReportService.CreateReportAsync(addonManager);

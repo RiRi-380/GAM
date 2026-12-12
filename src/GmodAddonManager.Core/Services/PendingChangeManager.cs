@@ -33,6 +33,7 @@ namespace GmodAddonManager.Core.Services
         private PendingChanges pendingChanges = new PendingChanges();
         private Guid markerGeneration = Guid.Empty;
         private bool pendingStateReadWasAuthoritative;
+        private bool markerCleanupFailed;
 
         internal Func<Task>? BeforeRuntimeApplyAsync { get; set; }
 
@@ -42,6 +43,20 @@ namespace GmodAddonManager.Core.Services
 
         private int applyInProgress;
         public bool IsApplyingChanges => Volatile.Read(ref applyInProgress) != 0;
+        public PendingApplyFailureKind? LastFailureKind { get; private set; }
+
+        public string? UnconfirmedStateStorePath
+        {
+            get
+            {
+                lock (lockObject)
+                {
+                    return pendingChanges.Changes.Count > 0 && !TargetsCurrentInstallNoLock()
+                        ? addonManager.RuntimeStateStorePath
+                        : null;
+                }
+            }
+        }
 
         public PendingChangeManager(
             AddonManager addonManager,
@@ -57,8 +72,8 @@ namespace GmodAddonManager.Core.Services
             addonManager.PendingChangeCountProvider = () => GetPendingChangeCount();
             addonManager.PendingApplyInProgressProvider = () => IsApplyingChanges;
             addonManager.QueueRuntimeApplyTrackedProvider = QueueApplyStatesTracked;
-            addonManager.ClearRuntimeApplyIfGenerationProvider =
-                TryClearApplyMarkerIfGeneration;
+            addonManager.CaptureRuntimeApplyGenerationProvider = CaptureGenerationForCurrentInstall;
+            addonManager.ClearRuntimeApplyIfGenerationProvider = CompleteFullApply;
             addonManager.QueueRuntimeApplyProvider = QueueApplyStates;
             try
             {
@@ -105,48 +120,90 @@ namespace GmodAddonManager.Core.Services
 
         public void QueueApplyStates()
         {
-            _ = QueueApplyStatesTracked();
+            _ = QueueApplyStatesTracked(addonManager.RuntimeStateStorePath);
         }
 
-        internal Guid QueueApplyStatesTracked()
+        private Guid QueueApplyStatesTracked(string? stateStorePath)
         {
             lock (lockObject)
             {
-                var previousChanges = pendingChanges.Changes.ToList();
+                var previousChanges = pendingChanges;
                 var previousGeneration = markerGeneration;
-                ReplaceWithApplyMarkerNoLock(DateTime.UtcNow);
+                ReplaceWithApplyMarkerNoLock(DateTime.UtcNow, stateStorePath);
                 if (!TrySavePendingChangesNoLock())
                 {
-                    pendingChanges.Changes = previousChanges;
+                    pendingChanges = previousChanges;
                     markerGeneration = previousGeneration;
                     throw new IOException(
                         "The pending runtime apply marker could not be persisted.");
                 }
 
+                markerCleanupFailed = false;
                 return markerGeneration;
             }
+        }
+
+        private bool TargetsCurrentInstallNoLock() =>
+            !string.IsNullOrWhiteSpace(pendingChanges.StateStorePath) &&
+            string.Equals(pendingChanges.StateStorePath, addonManager.RuntimeStateStorePath,
+                StringComparison.OrdinalIgnoreCase);
+
+        private Guid? CaptureGenerationForCurrentInstall()
+        {
+            lock (lockObject)
+            {
+                return pendingChanges.Changes.Count > 0 && TargetsCurrentInstallNoLock()
+                    ? markerGeneration
+                    : null;
+            }
+        }
+
+        private bool CompleteFullApply(Guid generation)
+        {
+            AddonChange marker;
+            lock (lockObject)
+            {
+                if (markerGeneration != generation || pendingChanges.Changes.Count == 0)
+                    return false;
+                marker = pendingChanges.Changes[0];
+            }
+
+            try
+            {
+                if (!TryClearApplyMarkerIfGeneration(generation))
+                    return false;
+            }
+            catch (IOException ex)
+            {
+                ReportFailure(marker, ex, PendingApplyFailureKind.PendingStorageFailed);
+                throw;
+            }
+
+            ReportApplied(marker);
+            return true;
         }
 
         internal bool TryClearApplyMarkerIfGeneration(Guid expectedGeneration)
         {
             lock (lockObject)
             {
-                if (markerGeneration != expectedGeneration)
+                if (markerGeneration != expectedGeneration || pendingChanges.Changes.Count == 0)
                 {
                     return false;
                 }
 
-                var previousChanges = pendingChanges.Changes.ToList();
-                pendingChanges.Changes.RemoveAll(
-                    change => ParseActionType(change.Action) ==
-                              PendingChangeActionType.ApplyStates);
+                var previousChanges = pendingChanges;
+                pendingChanges = new PendingChanges();
                 if (!TrySavePendingChangesNoLock())
                 {
-                    pendingChanges.Changes = previousChanges;
+                    pendingChanges = previousChanges;
+                    markerCleanupFailed = true;
                     throw new IOException(
                         "The pending runtime apply marker could not be durably cleared.");
                 }
 
+                markerGeneration = Guid.Empty;
+                markerCleanupFailed = false;
                 return true;
             }
         }
@@ -161,12 +218,17 @@ namespace GmodAddonManager.Core.Services
                 : PendingChangeActionType.Unknown;
         }
 
-        public async Task ApplyPendingChangesAsync()
+        public Task ApplyPendingChangesAsync() => ApplyPendingChangesAsync(confirmCurrentTarget: false);
+
+        /// <summary>Only the user-initiated Retry action may adopt another or unknown target.</summary>
+        public Task RetryPendingChangesAsync() => ApplyPendingChangesAsync(confirmCurrentTarget: true);
+
+        private async Task ApplyPendingChangesAsync(bool confirmCurrentTarget)
         {
             await applyGate.WaitAsync();
             try
             {
-                await ApplyPendingChangesCoreAsync();
+                await ApplyPendingChangesCoreAsync(confirmCurrentTarget);
             }
             finally
             {
@@ -174,159 +236,118 @@ namespace GmodAddonManager.Core.Services
             }
         }
 
-        private async Task ApplyPendingChangesCoreAsync()
+        private async Task ApplyPendingChangesCoreAsync(bool confirmCurrentTarget)
         {
             AddonChange? marker;
-            Guid capturedMarkerGeneration;
+            Guid generation;
+            bool targetMatches;
             lock (lockObject)
             {
-                marker = pendingChanges.Changes
-                    .Where(change => ParseActionType(change.Action) == PendingChangeActionType.ApplyStates)
-                    .OrderByDescending(change => change.Timestamp)
-                    .FirstOrDefault();
-                capturedMarkerGeneration = markerGeneration;
+                marker = pendingChanges.Changes.FirstOrDefault();
+                generation = markerGeneration;
+                targetMatches = TargetsCurrentInstallNoLock();
+                if (markerCleanupFailed && !confirmCurrentTarget)
+                    return;
             }
 
-            if (marker == null)
-            {
+            if (marker == null || addonManager.IsGmodCurrentlyRunning())
                 return;
-            }
-
-            if (addonManager.IsGmodCurrentlyRunning())
-            {
-                return;
-            }
 
             try
             {
-                Volatile.Write(ref applyInProgress, 1);
-                ApplyStateChanged?.Invoke(this, EventArgs.Empty);
-                if (BeforeRuntimeApplyAsync != null)
+                if (!targetMatches)
                 {
-                    await BeforeRuntimeApplyAsync();
-                }
-
-                var pendingObservation =
-                    await addonManager.RefreshGmodDisabledAddonsBeforePendingApplyAsync();
-                if (pendingObservation?.PendingRecovery ==
-                    PendingGamRuntimeWriteRecovery.Conflicted)
-                {
-                    var markerCleared = TryClearApplyMarkerIfGeneration(
-                        capturedMarkerGeneration);
-                    if (markerCleared)
+                    var target = addonManager.RuntimeStateStorePath;
+                    if (!confirmCurrentTarget || target == null)
                     {
-                        await addonManager.FinalizeRuntimeAttributionConflictAsync(
-                            pendingObservation.PendingOperationId);
-                    }
-
-                    var conflictError = new InvalidOperationException(
-                        "Automatic runtime apply was cancelled because GMod changed while a prior GAM write was unresolved.");
-                    ChangeFailed?.Invoke(this, new ChangeFailedEventArgs
-                    {
-                        Change = marker,
-                        Error = conflictError,
-                        FailureKind = PendingApplyFailureKind.ConflictingGameChanges
-                    });
-                    errorHandler?.HandleWarning(
-                        conflictError.Message,
-                        "PendingChangeManager.ApplyPendingChangesAsync");
-                    return;
-                }
-
-                var applyResult = await addonManager.UpdateAddonStatesWithResultAsync();
-                if (!applyResult.Succeeded)
-                {
-                    if (string.Equals(
-                            applyResult.FailureCode,
-                            AddonManager.RuntimeAttributionConflictFailureCode,
-                            StringComparison.Ordinal))
-                    {
-                        var markerCleared = TryClearApplyMarkerIfGeneration(
-                            capturedMarkerGeneration);
-                        if (markerCleared)
-                        {
-                            await addonManager.FinalizeRuntimeAttributionConflictAsync(
-                                applyResult.AttributionConflictOperationId);
-                        }
-
-                        var conflictError = new InvalidOperationException(
-                            "Automatic runtime apply was cancelled because GMod changed while a prior GAM write was unresolved.");
-                        ChangeFailed?.Invoke(this, new ChangeFailedEventArgs
-                        {
-                            Change = marker,
-                            Error = conflictError,
-                            FailureKind = PendingApplyFailureKind.ConflictingGameChanges
-                        });
-                        errorHandler?.HandleWarning(
-                            conflictError.Message,
-                            "PendingChangeManager.ApplyPendingChangesAsync");
+                        ReportFailure(marker, new InvalidOperationException(
+                            "Pending changes require confirmation of the current GMod installation."),
+                            target == null ? PendingApplyFailureKind.RuntimeWriteFailed
+                                           : PendingApplyFailureKind.TargetConfirmationRequired);
                         return;
                     }
 
-                    var applyError = new InvalidOperationException(
-                        "The latest desired addon state could not be reconciled.");
-                    ChangeFailed?.Invoke(this, new ChangeFailedEventArgs
+                    lock (lockObject)
                     {
-                        Change = marker,
-                        Error = applyError,
-                        FailureKind = applyResult.FailureCode switch
+                        if (generation != markerGeneration)
+                            return;
+                        generation = QueueApplyStatesTracked(target);
+                        marker = pendingChanges.Changes[0];
+                    }
+                }
+
+                Volatile.Write(ref applyInProgress, 1);
+                ApplyStateChanged?.Invoke(this, EventArgs.Empty);
+                if (BeforeRuntimeApplyAsync != null)
+                    await BeforeRuntimeApplyAsync();
+
+                var result = await addonManager.ApplyPendingRuntimeStatesAsync(generation);
+                if (result == null)
+                    return;
+
+                if (result.FailureCode == AddonManager.RuntimeAttributionConflictFailureCode)
+                {
+                    if (TryClearApplyMarkerIfGeneration(generation))
+                    {
+                        await addonManager.FinalizeRuntimeAttributionConflictAsync(
+                            result.AttributionConflictOperationId);
+                    }
+
+                    ReportFailure(marker, new InvalidOperationException(
+                        "Automatic runtime apply was cancelled because GMod changed while a prior GAM write was unresolved."),
+                        PendingApplyFailureKind.ConflictingGameChanges);
+                    return;
+                }
+
+                if (!result.Succeeded)
+                {
+                    ReportFailure(marker, new InvalidOperationException(
+                        "The latest desired addon state could not be reconciled."),
+                        result.FailureCode switch
                         {
                             "subscription_state_unavailable" => PendingApplyFailureKind.SubscriptionUnavailable,
                             "runtime_state_invalid" => PendingApplyFailureKind.InvalidRuntimeState,
                             "runtime_write_failed" => PendingApplyFailureKind.RuntimeWriteFailed,
                             _ => PendingApplyFailureKind.Other
-                        }
-                    });
-                    errorHandler?.HandleWarning(
-                        applyError.Message,
-                        "PendingChangeManager.ApplyPendingChangesAsync");
+                        });
                     return;
                 }
 
-                if (addonManager.IsGmodCurrentlyRunning())
+                if (!addonManager.IsGmodCurrentlyRunning())
                 {
-                    return;
+                    TryClearApplyMarkerIfGeneration(generation);
+                    ReportApplied(marker);
                 }
-
-                lock (lockObject)
-                {
-                    // A user operation may queue a replacement marker while the
-                    // previous generation is being applied. Only clear the exact
-                    // generation captured above; the replacement represents newer
-                    // desired state and must survive for another full reconcile.
-                    if (markerGeneration == capturedMarkerGeneration)
-                    {
-                        var previousChanges = pendingChanges.Changes.ToList();
-                        pendingChanges.Changes.RemoveAll(
-                            change => ParseActionType(change.Action) == PendingChangeActionType.ApplyStates);
-                        if (!TrySavePendingChangesNoLock())
-                        {
-                            pendingChanges.Changes = previousChanges;
-                            throw new IOException(
-                                "The applied pending marker could not be durably cleared.");
-                        }
-                    }
-                }
-
-                ChangeApplied?.Invoke(this, new ChangeAppliedEventArgs { Change = marker });
             }
             catch (Exception ex)
             {
-                ChangeFailed?.Invoke(this, new ChangeFailedEventArgs
-                {
-                    Change = marker,
-                    Error = ex
-                });
-                errorHandler?.HandleError(
-                    ex,
-                    "PendingChangeManager.ApplyPendingChangesAsync",
-                    ErrorSeverity.Warning);
+                ReportFailure(marker, ex, ex is IOException && !pendingStateReadWasAuthoritative
+                    ? PendingApplyFailureKind.PendingStorageFailed
+                    : PendingApplyFailureKind.Other);
             }
             finally
             {
                 Volatile.Write(ref applyInProgress, 0);
                 ApplyStateChanged?.Invoke(this, EventArgs.Empty);
             }
+        }
+
+        private void ReportFailure(AddonChange marker, Exception error, PendingApplyFailureKind kind)
+        {
+            LastFailureKind = kind;
+            ChangeFailed?.Invoke(this, new ChangeFailedEventArgs
+            {
+                Change = marker,
+                Error = error,
+                FailureKind = kind
+            });
+            errorHandler?.HandleWarning(error.Message, "PendingChangeManager.ApplyPendingChangesAsync");
+        }
+
+        private void ReportApplied(AddonChange marker)
+        {
+            LastFailureKind = null;
+            ChangeApplied?.Invoke(this, new ChangeAppliedEventArgs { Change = marker });
         }
 
         public bool HasPendingChanges()
@@ -358,8 +379,10 @@ namespace GmodAddonManager.Core.Services
         {
             lock (lockObject)
             {
-                pendingChanges.Changes.Clear();
-                markerGeneration = Guid.NewGuid();
+                pendingChanges = new PendingChanges();
+                markerGeneration = Guid.Empty;
+                markerCleanupFailed = false;
+                LastFailureKind = null;
                 TryDeletePendingFile(pendingPath);
                 TryDeletePendingFile(pendingBackupPath);
             }
@@ -396,15 +419,24 @@ namespace GmodAddonManager.Core.Services
                 pendingChanges = new PendingChanges();
                 if (!loadedAny || loadedChanges.Count == 0)
                 {
+                    if (!pendingStateReadWasAuthoritative)
+                        LastFailureKind = PendingApplyFailureKind.PendingStorageFailed;
                     return;
                 }
 
-                ReplaceWithApplyMarkerNoLock(
-                    loadedChanges.Max(change => change.Timestamp));
-                if (TrySavePendingChangesNoLock())
+                // Neither a legacy marker without a target nor disagreeing
+                // copies prove authority to write to the current installation.
+                var path = primaryReadable ? primary.StateStorePath : backup.StateStorePath;
+                if (!pendingStateReadWasAuthoritative || (primaryReadable && backupReadable &&
+                    (primary.Changes.Count == 0 || backup.Changes.Count == 0 ||
+                     !string.Equals(primary.StateStorePath, backup.StateStorePath,
+                         StringComparison.OrdinalIgnoreCase))))
                 {
-                    pendingStateReadWasAuthoritative = true;
+                    path = null;
                 }
+
+                ReplaceWithApplyMarkerNoLock(loadedChanges.Max(change => change.Timestamp), path);
+                TrySavePendingChangesNoLock();
             }
         }
 
@@ -419,9 +451,9 @@ namespace GmodAddonManager.Core.Services
             }
         }
 
-        private void ReplaceWithApplyMarkerNoLock(DateTime timestamp)
+        private void ReplaceWithApplyMarkerNoLock(DateTime timestamp, string? stateStorePath)
         {
-            pendingChanges.Changes.Clear();
+            pendingChanges = new PendingChanges { StateStorePath = stateStorePath };
             pendingChanges.Changes.Add(new AddonChange(ApplyStatesAction, ApplyStatesTarget)
             {
                 Timestamp = timestamp
@@ -467,16 +499,26 @@ namespace GmodAddonManager.Core.Services
         private bool TrySavePendingChangesNoLock()
         {
             var json = JsonConvert.SerializeObject(pendingChanges, Formatting.Indented);
+            var backupSaved = TryWritePendingFile(pendingBackupPath, json);
+            // On removal, leave evidence of completion in whichever copy is
+            // writable. Disagreeing copies require confirmation after restart.
+            var primarySaved = (backupSaved || pendingChanges.Changes.Count == 0) &&
+                TryWritePendingFile(pendingPath, json);
+            pendingStateReadWasAuthoritative = backupSaved && primarySaved;
+            if (!pendingStateReadWasAuthoritative)
+                LastFailureKind = PendingApplyFailureKind.PendingStorageFailed;
+            return pendingStateReadWasAuthoritative;
+        }
+
+        private bool TryWritePendingFile(string path, string json)
+        {
             try
             {
-                WriteAtomic(pendingBackupPath, json);
-                WriteAtomic(pendingPath, json);
-                pendingStateReadWasAuthoritative = true;
+                WriteAtomic(path, json);
                 return true;
             }
             catch (Exception ex)
             {
-                pendingStateReadWasAuthoritative = false;
                 errorHandler?.HandleError(
                     ex,
                     "PendingChangeManager.SavePendingChanges",
@@ -536,7 +578,9 @@ namespace GmodAddonManager.Core.Services
         ConflictingGameChanges,
         SubscriptionUnavailable,
         InvalidRuntimeState,
-        RuntimeWriteFailed
+        RuntimeWriteFailed,
+        TargetConfirmationRequired,
+        PendingStorageFailed
     }
 
     public sealed class ChangeFailedEventArgs : EventArgs

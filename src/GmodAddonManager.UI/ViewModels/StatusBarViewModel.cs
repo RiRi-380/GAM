@@ -13,6 +13,8 @@ internal interface IStatusBarRuntimeSource
 
     int PendingChangesCount { get; }
     bool IsApplyingChanges { get; }
+    bool HasFailure => false;
+    string? UnconfirmedStateStorePath => null;
     PendingApplyFailureKind LastFailureKind => PendingApplyFailureKind.Other;
 
     event EventHandler? GmodStarted;
@@ -51,7 +53,10 @@ internal sealed class StatusBarRuntimeSource : IStatusBarRuntimeSource, IDisposa
 
     public int PendingChangesCount => pendingChangeManager.GetPendingChangeCount();
     public bool IsApplyingChanges => pendingChangeManager.IsApplyingChanges;
-    public PendingApplyFailureKind LastFailureKind { get; private set; }
+    public bool HasFailure => pendingChangeManager.LastFailureKind.HasValue;
+    public string? UnconfirmedStateStorePath => pendingChangeManager.UnconfirmedStateStorePath;
+    public PendingApplyFailureKind LastFailureKind =>
+        pendingChangeManager.LastFailureKind ?? PendingApplyFailureKind.Other;
 
     public event EventHandler? GmodStarted;
 
@@ -73,7 +78,6 @@ internal sealed class StatusBarRuntimeSource : IStatusBarRuntimeSource, IDisposa
 
     private void OnChangeFailed(object? sender, ChangeFailedEventArgs e)
     {
-        LastFailureKind = e.FailureKind;
         ChangeFailed?.Invoke(this, EventArgs.Empty);
     }
 
@@ -143,6 +147,8 @@ public sealed class StatusBarViewModel : ViewModelBase, IDisposable
         runtimeSource.ChangeFailed += OnChangeFailed;
         runtimeSource.ApplyStateChanged += OnApplyStateChanged;
 
+        // Startup retries run before the main window subscribes to the events.
+        lastApplyFailed = runtimeSource.HasFailure;
         statusMessage = L.Get("Status.Ready");
         RequestStatusUpdate();
     }
@@ -221,16 +227,31 @@ public sealed class StatusBarViewModel : ViewModelBase, IDisposable
     public bool HasApplyDetails => HasPendingChanges || lastApplyFailed;
     public bool CanRetryPendingChanges => HasPendingChanges && !IsGmodRunning && !runtimeSource.IsApplyingChanges &&
         !(lastApplyFailed && runtimeSource.LastFailureKind == PendingApplyFailureKind.ConflictingGameChanges);
-    public string ApplyDetails => lastApplyFailed
-        ? L.Get(runtimeSource.LastFailureKind switch
+    public string ApplyDetails
+    {
+        get
         {
-            PendingApplyFailureKind.ConflictingGameChanges => "Status.ApplyConflictReason",
-            PendingApplyFailureKind.SubscriptionUnavailable => "Status.ApplySubscriptionReason",
-            PendingApplyFailureKind.InvalidRuntimeState => "Status.ApplyInvalidStateReason",
-            PendingApplyFailureKind.RuntimeWriteFailed => "Status.ApplyWriteReason",
-            _ => "Status.ApplyUnknownReason"
-        })
-        : statusMessage;
+            if (runtimeSource.UnconfirmedStateStorePath is string target)
+            {
+                var confirmation = L.Format("Status.ApplyTargetReason", target);
+                return lastApplyFailed && runtimeSource.LastFailureKind == PendingApplyFailureKind.PendingStorageFailed
+                    ? L.Get("Status.ApplyPendingStorageReason") + Environment.NewLine + confirmation
+                    : confirmation;
+            }
+
+            return lastApplyFailed
+                ? L.Get(runtimeSource.LastFailureKind switch
+                {
+                    PendingApplyFailureKind.ConflictingGameChanges => "Status.ApplyConflictReason",
+                    PendingApplyFailureKind.SubscriptionUnavailable => "Status.ApplySubscriptionReason",
+                    PendingApplyFailureKind.InvalidRuntimeState => "Status.ApplyInvalidStateReason",
+                    PendingApplyFailureKind.RuntimeWriteFailed => "Status.ApplyWriteReason",
+                    PendingApplyFailureKind.PendingStorageFailed => "Status.ApplyPendingStorageReason",
+                    _ => "Status.ApplyUnknownReason"
+                })
+                : statusMessage;
+        }
+    }
 
     private void OnTimerTick(object? sender, EventArgs e) => RequestStatusUpdate();
 
@@ -300,6 +321,10 @@ public sealed class StatusBarViewModel : ViewModelBase, IDisposable
                 StatusMessage = PendingChangesCount > 0
                     ? L.Format("Status.GmodRunningWithChanges", PendingChangesCount)
                     : L.Get("Status.GmodRunning");
+            }
+            else if (runtimeSource.UnconfirmedStateStorePath != null)
+            {
+                StatusMessage = L.Get("Status.ConfirmApplyTarget");
             }
             else if (PendingChangesCount > 0)
             {

@@ -116,6 +116,10 @@ namespace GmodAddonManager.Core.Models
         [JsonProperty("pendingRuntimeApplyRequired")]
         public bool PendingRuntimeApplyRequired { get; set; }
 
+        // A missing path on a legacy latch cannot establish which install it targeted.
+        [JsonProperty("pendingRuntimeApplyStateStorePath", NullValueHandling = NullValueHandling.Ignore)]
+        public string? PendingRuntimeApplyStateStorePath { get; set; }
+
         /// <summary>
         /// One valid post-upgrade observation must classify only runtime OFF
         /// states that the pre-attribution Asset model expected to be ON.
@@ -261,6 +265,9 @@ namespace GmodAddonManager.Core.Models
 
     public class PendingChanges
     {
+        [JsonProperty("stateStorePath", NullValueHandling = NullValueHandling.Ignore)]
+        public string? StateStorePath { get; set; }
+
         [JsonProperty("changes")]
         public List<AddonChange> Changes { get; set; }
 

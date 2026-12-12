@@ -961,5 +961,8 @@
   "StartupPathRecovery.ManualReady": "Folder accepted. GAM can use this location.",
   "StartupPathRecovery.PickerUnavailable": "The folder picker is not available.",
   "StartupPathRecovery.PickerTitle": "Select Garry's Mod, a Steam library, or workshop\\content\\4000",
-  "StartupPathRecovery.InvalidFolder": "This folder cannot be used. Select the Garry's Mod install folder, a Steam library, or steamapps\\workshop\\content\\4000."
+  "StartupPathRecovery.InvalidFolder": "This folder cannot be used. Select the Garry's Mod install folder, a Steam library, or steamapps\\workshop\\content\\4000.",
+  "Status.ConfirmApplyTarget": "Changes are pending. Check the destination in Details.",
+  "Status.ApplyTargetReason": "Automatic apply paused because the previous destination differs or is unknown. Check the current destination.\n{0}\nTo apply the latest configuration here, close GMod and choose Retry applying changes.",
+  "Status.ApplyPendingStorageReason": "GAM could not update its pending record. Changes may already be applied. Retrying will apply the latest configuration again."
 }
