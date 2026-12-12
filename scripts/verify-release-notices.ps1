@@ -1,13 +1,47 @@
 [CmdletBinding()]
 param(
     [string]$ProjectAssetsPath = "src\GmodAddonManager.UI\obj\project.assets.json",
-    [string]$PublishDirectory
+    [string]$PublishDirectory,
+    [switch]$CheckRuntimeSecurity
 )
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = "Stop"
 
 $repositoryRoot = Split-Path -Parent $PSScriptRoot
+$expectedRuntimeVersion = "10.0.16"
+
+# The self-contained runtime is supplied by the SDK, outside the NuGet lock files.
+if ($CheckRuntimeSecurity) {
+    $uri = "https://builds.dotnet.microsoft.com/dotnet/release-metadata/10.0/releases.json"
+    for ($attempt = 1; $attempt -le 3; $attempt++) {
+        try {
+            $metadata = Invoke-RestMethod -Uri $uri -TimeoutSec 30 -ErrorAction Stop
+            break
+        } catch {
+            if ($attempt -eq 3) { throw }
+            Start-Sleep -Seconds $attempt
+        }
+    }
+    if ($metadata.'channel-version' -ne '10.0') {
+        throw "Unexpected .NET release channel from $uri"
+    }
+    $securityVersions = @(
+        foreach ($release in $metadata.releases) {
+            if ($release.security -eq $true -and $release.'release-version' -match '^10\.0\.\d+$') {
+                $version = $release.runtime.version
+                if ($version -notmatch '^10\.0\.\d+$') { throw "Invalid runtime version from $uri" }
+                [version]$version
+            }
+        }
+    )
+    if ($securityVersions.Count -eq 0) { throw "Missing .NET security releases from $uri" }
+    $latestSecurity = $securityVersions | Sort-Object -Descending | Select-Object -First 1
+    if ([version]$expectedRuntimeVersion -lt $latestSecurity) {
+        throw ".NET $expectedRuntimeVersion is older than security update $latestSecurity. Refresh the SDK, runtime hashes and notices."
+    }
+    Write-Host "Latest .NET 10 security update: $latestSecurity. Expected runtime: $expectedRuntimeVersion."
+}
 
 function Resolve-RepositoryPath([string]$Path) {
     if ([System.IO.Path]::IsPathRooted($Path)) {
@@ -125,7 +159,7 @@ $microsoftNoticeHashes = @{
     "MICROSOFT-DOTNET-LIBRARY-LICENSE.txt" =
         "7F6839A61CE892B79C6549E2DC5A81FDBD240A0B260F8881216B45B7FDA8B45D"
     "MICROSOFT-DOTNET-THIRD-PARTY-NOTICES.txt" =
-        "DEB4427A295E1ED474B0D81C5A0D972C1B550B9A715CDA939CDFA9236B1B418F"
+        "387F2A4D457D0885D65589C117DAB1BB9F36F2B8E0DFDCF807855078B05F5450"
 }
 foreach ($entry in $microsoftNoticeHashes.GetEnumerator()) {
     $actualHash = (Get-FileHash -Algorithm SHA256 -LiteralPath (
@@ -172,12 +206,33 @@ if (-not [string]::IsNullOrWhiteSpace($PublishDirectory)) {
             Where-Object { [string]$_.Value.type -eq "runtimepack" } |
             ForEach-Object { $_.Name }
     )
-    $expectedRuntimePack = "runtimepack.Microsoft.NETCore.App.Runtime.win-x64/10.0.10"
+    $expectedRuntimePack = "runtimepack.Microsoft.NETCore.App.Runtime.win-x64/$expectedRuntimeVersion"
     if ($runtimePacks.Count -ne 1 -or $runtimePacks[0] -ne $expectedRuntimePack) {
         throw "Unexpected .NET runtime pack: $($runtimePacks -join ', ')"
     }
 
-    Assert-File (Join-Path $resolvedPublishDirectory "coreclr.dll") "Self-contained .NET runtime"
+    $configPath = Join-Path $resolvedPublishDirectory "GmodAddonManager.UI.runtimeconfig.json"
+    Assert-File $configPath "Published .NET runtime configuration"
+    $config = Get-Content -LiteralPath $configPath -Raw -Encoding UTF8 | ConvertFrom-Json
+    $frameworks = @($config.runtimeOptions.includedFrameworks)
+    if ($frameworks.Count -ne 1 -or $frameworks[0].name -ne "Microsoft.NETCore.App" -or
+        $frameworks[0].version -ne $expectedRuntimeVersion -or $config.runtimeOptions.tfm -ne "net10.0") {
+        throw "Expected self-contained .NET $expectedRuntimeVersion in $configPath"
+    }
+
+    # SHA-256 of the DLLs in Microsoft's win-x64 runtime ZIP, checked against the runtime pack.
+    $runtimeHashes = @{
+        "coreclr.dll" = "14E0754BF3A6AC6643D16B1813AC716EB20193EC741E2614C73F1B6E3B4495B2"
+        "System.IO.Compression.Brotli.dll" = "1FBC4EC143927A1C1BA6BF3239B6E5BB020A58D5E7F680B2A2EC56FD40E174C5"
+        "System.IO.Compression.Native.dll" = "3C17F42613BD621EA4B32987154296D86924C275EE2BC2A762C4D465F34AAFA9"
+    }
+    foreach ($entry in $runtimeHashes.GetEnumerator()) {
+        $path = Join-Path $resolvedPublishDirectory $entry.Key
+        Assert-File $path "Published .NET runtime DLL"
+        if ((Get-FileHash -Algorithm SHA256 -LiteralPath $path).Hash -ne $entry.Value) {
+            throw "Published $($entry.Key) does not match .NET $expectedRuntimeVersion win-x64."
+        }
+    }
 }
 
 Write-Host (

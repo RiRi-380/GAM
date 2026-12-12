@@ -2,7 +2,8 @@
 param(
     [Parameter(Mandatory = $true)]
     [string]$PublishDirectory,
-    [string]$ProjectAssetsPath = "src\GmodAddonManager.UI\obj\project.assets.json"
+    [string]$ProjectAssetsPath = "src\GmodAddonManager.UI\obj\project.assets.json",
+    [switch]$CheckRuntimeSecurity
 )
 
 Set-StrictMode -Version Latest
@@ -68,4 +69,5 @@ $utf8WithoutBom = New-Object System.Text.UTF8Encoding($false)
 
 & (Join-Path $PSScriptRoot "verify-release-notices.ps1") `
     -ProjectAssetsPath $ProjectAssetsPath `
-    -PublishDirectory $resolvedPublishDirectory
+    -PublishDirectory $resolvedPublishDirectory `
+    -CheckRuntimeSecurity:$CheckRuntimeSecurity

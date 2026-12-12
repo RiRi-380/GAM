@@ -6,6 +6,22 @@ namespace GmodAddonManager.UI.Tests;
 public sealed class ReleasePackagingContractTests
 {
     [Fact]
+    public void ReleaseAndCiCheckRuntimeSecurityUsingTheRepositorySdk()
+    {
+        foreach (var name in new[] { "ci.yml", "release.yml", "v2-updater-e2e.yml" })
+        {
+            var workflow = ReadRepositoryFile3(".github", "workflows", name);
+            Assert.Contains("global-json-file: global.json", workflow, StringComparison.Ordinal);
+            Assert.DoesNotContain("dotnet-version:", workflow, StringComparison.Ordinal);
+            if (name != "v2-updater-e2e.yml")
+                Assert.Contains("-CheckRuntimeSecurity", workflow, StringComparison.Ordinal);
+        }
+
+        var prepare = ReadRepositoryFile2("scripts", "prepare-release-notices.ps1");
+        Assert.Contains("-CheckRuntimeSecurity:$CheckRuntimeSecurity", prepare, StringComparison.Ordinal);
+    }
+
+    [Fact]
     public void ReleasePublishIsSelfContainedMultiFileWithoutNativeSelfExtraction()
     {
         var workflow = ReadRepositoryFile3(".github", "workflows", "release.yml");
