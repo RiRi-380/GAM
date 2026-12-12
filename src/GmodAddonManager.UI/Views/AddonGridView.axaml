@@ -278,7 +278,7 @@
 
                     <!-- 選択モードトグル -->
                     <ToggleButton IsChecked="{Binding IsSelectionMode}"
-                                  MinWidth="110"
+                                  HorizontalContentAlignment="Center" MinWidth="110"
                                   Height="32"
                                   Margin="0,0,8,6"
                                   Padding="10,0"

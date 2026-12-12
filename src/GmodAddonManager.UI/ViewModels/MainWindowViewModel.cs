@@ -964,7 +964,8 @@ public sealed class MainWindowViewModel : ViewModelBase, IDisposable
             }
 
             var initial = addonManager.PreviewAllOff();
-            if (initial.Assets == 0 && initial.Off != 0)
+            if (initial.Assets == 0 && initial.Off == 0) return;
+            if (initial.Assets == 0)
             {
                 if (!initial.Off.HasValue || !addonManager.CanReapplySwitchSetNow)
                 {
@@ -981,7 +982,8 @@ public sealed class MainWindowViewModel : ViewModelBase, IDisposable
                 }
             }
             else if (!await BulkStateConfirmation.RunAsync(AppSettings.Load().PreviewBulkChanges,
-                L.Get("MainWindow.AllOff"), addonManager.PreviewAllOff, ApplyAsync, undoDialogs))
+                L.Get("MainWindow.AllOff"), addonManager.PreviewAllOff,
+                preview => ApplyAsync(preview ?? initial), undoDialogs))
             {
                 return;
             }

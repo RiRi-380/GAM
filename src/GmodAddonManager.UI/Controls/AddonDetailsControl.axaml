@@ -21,13 +21,12 @@
                 BorderThickness="0"
                 IsVisible="{Binding SelectedAddon, Converter={x:Static ObjectConverters.IsNotNull}}">
             <ScrollViewer Name="AddonDetailsScrollViewer"
-                         Padding="15"
                          HorizontalScrollBarVisibility="Disabled"
                          VerticalScrollBarVisibility="Auto"
                          AllowAutoHide="False"
                          DataContext="{Binding SelectedAddon}">
-                <StackPanel Spacing="15">
-                
+                <StackPanel Spacing="15" Margin="15">
+
                 <!-- タイトルと作者 -->
                 <Grid ColumnDefinitions="*,Auto">
                     <StackPanel Grid.Column="0" Spacing="4">
@@ -79,14 +78,14 @@
                               ColumnDefinitions="100,*"
                               RowSpacing="6">
                             <TextBlock Grid.Row="0" Grid.Column="0"
-                                       Text="{loc:Localize AddonDetails.ActualState}"
+                                       Text="{loc:Localize AddonDetails.ActualState}" TextWrapping="Wrap"
                                        Opacity="0.7"/>
                             <TextBlock Grid.Row="0" Grid.Column="1"
                                        Text="{Binding ActualStateText}"
                                        FontWeight="SemiBold"/>
 
                             <TextBlock Grid.Row="1" Grid.Column="0"
-                                       Text="{loc:Localize AddonDetails.DesiredState}"
+                                       Text="{loc:Localize AddonDetails.DesiredState}" TextWrapping="Wrap"
                                        Opacity="0.7"/>
                             <TextBlock Grid.Row="1" Grid.Column="1"
                                        Text="{Binding DesiredStateText}"
@@ -94,14 +93,14 @@
                                        FontWeight="SemiBold"/>
 
                             <TextBlock Grid.Row="2" Grid.Column="0"
-                                       Text="{loc:Localize AddonDetails.StateReason}"
+                                       Text="{loc:Localize AddonDetails.StateReason}" TextWrapping="Wrap"
                                        Opacity="0.7"/>
                             <TextBlock Grid.Row="2" Grid.Column="1"
                                        Text="{Binding StateReasonText}"
                                        TextWrapping="Wrap"/>
 
                             <TextBlock Grid.Row="3" Grid.Column="0"
-                                       Text="{loc:Localize AddonDetails.PendingState}"
+                                       Text="{loc:Localize AddonDetails.PendingState}" TextWrapping="Wrap"
                                        Opacity="0.7"
                                        IsVisible="{Binding IsRuntimeApplyPending}"/>
                             <TextBlock Grid.Row="3" Grid.Column="1"

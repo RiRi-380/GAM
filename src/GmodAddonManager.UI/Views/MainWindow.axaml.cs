@@ -229,10 +229,11 @@ public partial class MainWindow : Window, IDisposable
     private void OnWindowActivated(object? sender, EventArgs e)
     {
         var generation = Interlocked.Increment(ref _activationRefreshGeneration);
-        _ = RefreshActualStateAfterActivationAsync(generation);
+        if (DataContext is MainWindowViewModel viewModel)
+            _ = RefreshActualStateAfterActivationAsync(generation, viewModel);
     }
 
-    private async Task RefreshActualStateAfterActivationAsync(int generation)
+    private async Task RefreshActualStateAfterActivationAsync(int generation, MainWindowViewModel viewModel)
     {
         try
         {
@@ -245,7 +246,7 @@ public partial class MainWindow : Window, IDisposable
                 return;
             }
 
-            if (DataContext is MainWindowViewModel viewModel)
+            if (ReferenceEquals(DataContext, viewModel))
             {
                 await viewModel.RefreshActualStateFromRuntimeAsync();
             }

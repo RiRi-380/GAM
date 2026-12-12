@@ -14,12 +14,15 @@ namespace GmodAddonManager.Core.Services
         public AssetStateChangePreview PreviewAssetStates(IReadOnlyDictionary<string, AddonState> states) =>
             BuildStateChangePreview(GetBatchTargets(states));
 
-        public AssetStateChangePreview PreviewAllOff() =>
-            BuildAllOffPreview(GetBatchTargets(GetAllOffStates(), allOff: true));
-
-        private AssetStateChangePreview BuildAllOffPreview(Dictionary<Asset, AddonState> targets)
+        public AssetStateChangePreview PreviewAllOff()
         {
-            var impact = PreviewBatchRuntime(targets);
+            var targets = GetBatchTargets(GetAllOffStates(), allOff: true);
+            return BuildAllOffPreview(targets, PreviewBatchRuntime(targets));
+        }
+
+        private static AssetStateChangePreview BuildAllOffPreview(Dictionary<Asset, AddonState> targets,
+            GamImportRuntimeImpact impact)
+        {
             return new AssetStateChangePreview(targets.Select(p => (p.Key.Id, p.Key.State, p.Value)),
                 Array.Empty<(string, AddonState, AddonState)>(),
                 impact.IsKnown ? impact.Changes.Where(p => p.Value).Select(p => p.Key) : null,
@@ -108,9 +111,17 @@ namespace GmodAddonManager.Core.Services
             try
             {
                 var targets = GetBatchTargets(getStates(), allOff: actionType == UndoActionType.AllOff);
-                if (expected != null && !expected.Matches(actionType == UndoActionType.AllOff
-                    ? BuildAllOffPreview(targets) : BuildStateChangePreview(targets))) return false;
-                if (expectedRuntime != null && !expectedRuntime.Matches(PreviewBatchRuntime(targets))) return false;
+                if (actionType == UndoActionType.AllOff)
+                {
+                    expectedRuntime = PreviewBatchRuntime(targets);
+                    if (expected != null && !expected.Matches(BuildAllOffPreview(targets, expectedRuntime)))
+                        return false;
+                }
+                else
+                {
+                    if (expected != null && !expected.Matches(BuildStateChangePreview(targets))) return false;
+                    if (expectedRuntime != null && !expectedRuntime.Matches(PreviewBatchRuntime(targets))) return false;
+                }
 
                 var changed = targets.Where(pair => pair.Key.State != pair.Value).ToList();
                 if (changed.Count == 0)

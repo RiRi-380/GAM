@@ -208,6 +208,7 @@ public partial class EnvironmentDialog : Window
         deleting = record;
         DeleteQuestion.Text = L.Format("Environment.Delete", record.Name);
         DeletePrompt.IsVisible = true;
+        RecordPanel.IsVisible = false;
         References.IsEnabled = false;
         UpdateButtons();
     }
@@ -216,6 +217,7 @@ public partial class EnvironmentDialog : Window
     {
         deleting = null;
         DeletePrompt.IsVisible = false;
+        RecordPanel.IsVisible = true;
         References.IsEnabled = true;
         UpdateButtons();
     }

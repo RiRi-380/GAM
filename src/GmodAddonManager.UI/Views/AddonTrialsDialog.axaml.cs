@@ -63,13 +63,24 @@ public partial class AddonTrialsDialog : Window
         Reproduced.IsVisible = Resolved.IsVisible = inProgress;
         BackStep.IsVisible = !recoveryOnly && answers.Count > 0;
         Stop.Content = L.Get(manager!.HasActiveTrial ? "Trials.Restore" : "Dialog.Close");
-        Defer.IsVisible = recoveryOnly;
+        Defer.IsVisible = Keep.IsVisible = recoveryOnly;
+        KeepPrompt.IsVisible = false;
         if (recoveryOnly)
         {
             Heading.Text = L.Get("Trials.Recovery");
             Instruction.Text = L.Get("Trials.RecoveryHint");
-            Scope.Text = string.Empty;
-            Addons.ItemsSource = null;
+            try
+            {
+                var ids = manager.GetTrialRecoveryIds();
+                Scope.Text = L.Format("Trials.RecoveryCount", ids.Count);
+                Addons.ItemsSource = ids;
+            }
+            catch (Exception ex)
+            {
+                SafeFileLogger.TryLogException("ReadTrialRecovery", ex);
+                Scope.Text = L.Get("Trials.RecoveryUnknown");
+                Addons.ItemsSource = null;
+            }
         }
         else if (preview)
         {
@@ -109,7 +120,8 @@ public partial class AddonTrialsDialog : Window
         var running = manager.TrialGameRunning;
         GameState.Text = L.Get(running ? "Trials.Running" : "Trials.Stopped");
         Start.IsEnabled = BackStep.IsEnabled = Resolved.IsEnabled = Reproduced.IsEnabled = !running;
-        Stop.IsEnabled = !running || !manager.HasActiveTrial;
+        Stop.IsEnabled = !KeepPrompt.IsVisible && (!running || !manager.HasActiveTrial);
+        Keep.IsEnabled = ConfirmKeep.IsEnabled = !running;
     }
 
     private void OnStart(object? sender, RoutedEventArgs args) => Transition([]);
@@ -155,6 +167,22 @@ public partial class AddonTrialsDialog : Window
         }
     }
 
+    private void OnKeep(object? sender, RoutedEventArgs args)
+    {
+        KeepPrompt.IsVisible = true;
+        Keep.IsVisible = false;
+        UpdateGameState();
+    }
+
+    private void OnCancelKeep(object? sender, RoutedEventArgs args) => Render();
+
+    private void OnConfirmKeep(object? sender, RoutedEventArgs args) => Run(async () =>
+    {
+        if (!recoveryOnly || !KeepPrompt.IsVisible || manager!.TrialGameRunning) return;
+        await manager.KeepCurrentTrialSettingsAsync();
+        Dispatcher.UIThread.Post(Close);
+    });
+
     private void OnDefer(object? sender, RoutedEventArgs args)
     {
         if (!recoveryOnly || busy) return;
@@ -162,13 +190,24 @@ public partial class AddonTrialsDialog : Window
         Close();
     }
 
-    private void OnStop(object? sender, RoutedEventArgs args) => Close();
+    private bool restoreRequested;
+    private void OnStop(object? sender, RoutedEventArgs args)
+    {
+        restoreRequested = true;
+        Close();
+    }
 
     private void OnClosingTrial(object? sender, WindowClosingEventArgs args)
     {
         if (manager == null) return;
         args.Cancel = busy || (manager.HasActiveTrial && !deferRecovery) || restoring;
         if (!args.Cancel || busy || restoring) return;
+        if (recoveryOnly && sender == this && !restoreRequested)
+        {
+            args.Cancel = false; // Title-bar close always defers; only the restore button can write.
+            return;
+        }
+        restoreRequested = false;
         if (manager.TrialGameRunning)
         {
             Notice.Text = L.Get("Trials.CloseGame");

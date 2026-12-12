@@ -274,8 +274,10 @@ public sealed class AddonOrganizationTests : IDisposable
             Assert.Equal(0, launches);
         }, initializeInventory: true);
 
-    [AvaloniaFact]
-    public Task UnorganizedIntersectsOtherFiltersAndTracksCommittedManualMembershipOnly() =>
+    [AvaloniaTheory]
+    [InlineData("ja-JP")]
+    [InlineData("en-US")]
+    public Task UnorganizedIntersectsOtherFiltersAndTracksCommittedManualMembershipOnly(string language) =>
         WithWindowAsync(async (window, main, manager) =>
         {
             var grid = main.AddonGridViewModel;
@@ -333,7 +335,7 @@ public sealed class AddonOrganizationTests : IDisposable
             Assert.False(grid.HasActiveFilters);
             Assert.Equal(4, grid.FilteredAddons.Count);
             Assert.Equal(0, launches);
-        });
+        }, language: language);
 
     [AvaloniaTheory]
     [InlineData("ja-JP", "GMod: 有効", "除外")]
@@ -342,7 +344,6 @@ public sealed class AddonOrganizationTests : IDisposable
         string language, string badge, string excludedLabel) =>
         WithWindowAsync(async (window, main, manager) =>
         {
-            LocalizationManager.Instance.ChangeLanguage(language);
             var grid = main.AddonGridViewModel;
             var list = main.AssetListViewModel;
             var addon = grid.AllAddons[0];
@@ -431,7 +432,7 @@ public sealed class AddonOrganizationTests : IDisposable
             Assert.False(list.IsGmodDisabledCollapsed);
             Assert.Contains(list.Entries, entry => entry.Id == SystemAssetDefinitions.GmodDisabledId);
             Assert.Equal(SystemAssetDefinitions.GmodDisabledId, grid.CurrentAsset?.Id);
-        }, initializeInventory: true);
+        }, initializeInventory: true, language: language);
 
     private static void PresentSubscriptions(AddonGridViewModel grid, AddonManager manager, params string[] ids)
     {
@@ -464,7 +465,7 @@ public sealed class AddonOrganizationTests : IDisposable
     }
 
     private async Task WithWindowAsync(Func<MainWindow, MainWindowViewModel, AddonManager, Task> check,
-        bool initializeInventory = false, UIErrorHandler? errorHandler = null)
+        bool initializeInventory = false, UIErrorHandler? errorHandler = null, string? language = null)
     {
         using var manager = CreateManager(errorHandler);
         await manager.InitializeAsync();
@@ -473,6 +474,7 @@ public sealed class AddonOrganizationTests : IDisposable
         var previousList = ViewModelLocator.AssetListViewModel;
         var previousGrid = ViewModelLocator.AddonGridViewModel;
         var previousLanguage = LocalizationManager.Instance.CurrentLanguage;
+        if (language != null) LocalizationManager.Instance.ChangeLanguage(language);
         using var main = new MainWindowViewModel(manager, watcher, pending,
             initialSettings: new AppSettings { CollapseGmodDisabledAddons = true });
         if (initializeInventory) await main.InitializeAsync();
@@ -492,9 +494,8 @@ public sealed class AddonOrganizationTests : IDisposable
         using var window = new MainWindow { WindowState = WindowState.Normal, Width = 680, Height = 800 };
         // Attach after opening to skip the real startup scan and update check.
         window.Show();
-        // Finish activation before attaching the synthetic inventory. Otherwise the
-        // delayed activation refresh can replace test memberships with the empty ACF.
-        await Task.Delay(250);
+        // Exercise subscription to a view model attached after the visual tree is ready.
+        await WaitForAsync(() => window.IsLoaded);
         window.DataContext = main;
         var previousHandler = ViewModelLocator.ErrorHandler;
         ViewModelLocator.ErrorHandler = errorHandler;

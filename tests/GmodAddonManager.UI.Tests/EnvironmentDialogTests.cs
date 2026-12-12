@@ -40,6 +40,36 @@ public sealed class EnvironmentDialogTests : IDisposable
     }
 
     [AvaloniaFact]
+    public async Task RecoveryOffersAnExplicitChoiceToKeepManualChangesWithoutRestoring()
+    {
+        using var manager = await CreateManager();
+        manager.GmodRunningProvider = () => false;
+        var store = new GmodAddonStateStore(manager.GmodInstallPath!);
+        await manager.ApplyTrialAsync(["100"], ["100"]);
+        var before = File.ReadAllBytes(store.NoMountFilePath);
+        var dialog = new AddonTrialsDialog(manager);
+        dialog.Show();
+        try
+        {
+            await Ready(dialog);
+            Assert.Equal("100", Assert.Single(dialog.FindControl<ListBox>("Addons")!.Items));
+            await ClickAsync(dialog, "Keep");
+            await Ready(dialog);
+            await ClickAsync(dialog, "CancelKeep");
+            await Ready(dialog);
+            Assert.True(manager.HasActiveTrial);
+            await ClickAsync(dialog, "Keep");
+            await Ready(dialog);
+            await ClickAsync(dialog, "ConfirmKeep");
+            for (int i = 0; i < 100 && dialog.IsVisible; i++) await Task.Delay(20);
+            Assert.False(dialog.IsVisible);
+            Assert.False(manager.HasActiveTrial);
+            Assert.Equal(before, File.ReadAllBytes(store.NoMountFilePath));
+        }
+        finally { dialog.Close(); }
+    }
+
+    [AvaloniaFact]
     public async Task FinalAnswerRejectsChangedTrialConditionsAndAllowsLeavingRecovery()
     {
         using var manager = await CreateManager();
@@ -51,14 +81,14 @@ public sealed class EnvironmentDialogTests : IDisposable
         try
         {
             await Ready(dialog);
-            Click(dialog, "Start");
+            await ClickAsync(dialog, "Start");
             await Ready(dialog);
             store.WriteDisabledIds(["999"]);
-            Click(dialog, "Resolved");
+            await ClickAsync(dialog, "Resolved");
             await Ready(dialog);
             Assert.True(manager.HasActiveTrial);
             Assert.False(dialog.FindControl<Button>("BackStep")!.IsVisible);
-            Click(dialog, "Defer");
+            await ClickAsync(dialog, "Defer");
             Assert.False(dialog.IsVisible);
             Assert.True(manager.HasActiveTrial);
             await manager.RestoreTrialAsync();
@@ -81,7 +111,7 @@ public sealed class EnvironmentDialogTests : IDisposable
         try
         {
             await Ready(dialog);
-            Click(dialog, "Start");
+            await ClickAsync(dialog, "Start");
             await Ready(dialog);
             Assert.True(manager.HasActiveTrial);
             Assert.Equal(["100", "999"], store.GetDisabledIds().Order());
@@ -93,15 +123,15 @@ public sealed class EnvironmentDialogTests : IDisposable
             Assert.True(manager.HasActiveTrial);
             running = false;
             await Task.Delay(1200);
-            Click(dialog, "Resolved");
+            await ClickAsync(dialog, "Resolved");
             await Ready(dialog);
             Assert.False(manager.HasActiveTrial);
             Assert.Equal(["999"], store.GetDisabledIds());
             Assert.Equal("100", Assert.Single(dialog.FindControl<ListBox>("Addons")!.Items));
-            Click(dialog, "BackStep");
+            await ClickAsync(dialog, "BackStep");
             await Ready(dialog);
             Assert.True(manager.HasActiveTrial);
-            Click(dialog, "Stop");
+            await ClickAsync(dialog, "Stop");
             for (int i = 0; i < 100 && dialog.IsVisible; i++) await Task.Delay(20);
             Assert.False(dialog.IsVisible);
             Assert.False(manager.HasActiveTrial);
@@ -126,7 +156,7 @@ public sealed class EnvironmentDialogTests : IDisposable
             Assert.Single(rows.Items);
             dialog.FindControl<TextBox>("RecordName")!.Text = "Hallway";
             await Task.Delay(50);
-            Click(dialog, "SaveRecord");
+            await ClickAsync(dialog, "SaveRecord");
             await Ready(dialog);
             var history = new EnvironmentHistory(manager.GetManagerPath());
             var record = Assert.Single(history.List(out var damaged));
@@ -146,7 +176,7 @@ public sealed class EnvironmentDialogTests : IDisposable
             var result = dialog.FindControl<ListBox>("Results")!.Items.Cast<EnvironmentRow>().ToArray();
             Assert.Contains(result, row => row.Id == "100" && row.Kind == EnvironmentDifference.Disabled);
             Assert.Contains(result, row => row.Id == "200" && row.Kind == EnvironmentDifference.Extra);
-            Click(dialog, "Extract");
+            await ClickAsync(dialog, "Extract");
             await Ready(dialog);
             var copy = Assert.Single(manager.GetConfiguration().Assets, asset => !asset.IsSystem);
             Assert.Equal("Hallway", copy.Name);
@@ -155,9 +185,9 @@ public sealed class EnvironmentDialogTests : IDisposable
             Assert.Equal(bytes, File.ReadAllBytes(store.NoMountFilePath));
             Assert.True(await manager.UndoLastActionAsync());
             Assert.Equal(bytes, File.ReadAllBytes(store.NoMountFilePath));
-            Click(dialog, "DeleteRecord");
+            await ClickAsync(dialog, "DeleteRecord");
             await Ready(dialog);
-            Click(dialog, "ConfirmDelete");
+            await ClickAsync(dialog, "ConfirmDelete");
             await Ready(dialog);
             Assert.Empty(new EnvironmentHistory(manager.GetManagerPath()).List(out _));
             Assert.Equal(bytes, File.ReadAllBytes(store.NoMountFilePath));
@@ -179,18 +209,18 @@ public sealed class EnvironmentDialogTests : IDisposable
         try
         {
             await Ready(dialog);
-            Click(dialog, "RequestRestore");
+            await ClickAsync(dialog, "RequestRestore");
             await Ready(dialog);
             var rows = dialog.FindControl<ListBox>("Results")!.Items.Cast<EnvironmentRow>().ToArray();
             Assert.Contains(rows, row => row.Id == "100" && row.Kind == EnvironmentDifference.RestoreOn);
             Assert.Contains(rows, row => row.Id == "200" && row.Kind == EnvironmentDifference.RestoreOff);
-            Click(dialog, "CancelRestore");
+            await ClickAsync(dialog, "CancelRestore");
             await Ready(dialog);
             Assert.Single(history.List(out _));
             Assert.Equal(["100", "999"], store.GetDisabledIds().Order());
-            Click(dialog, "RequestRestore");
+            await ClickAsync(dialog, "RequestRestore");
             await Ready(dialog);
-            Click(dialog, "ConfirmRestore");
+            await ClickAsync(dialog, "ConfirmRestore");
             await Ready(dialog);
             Assert.True(dialog.RuntimeChanged);
             Assert.Equal(["200", "999"], store.GetDisabledIds().Order());
@@ -204,9 +234,9 @@ public sealed class EnvironmentDialogTests : IDisposable
         try
         {
             await Ready(dialog);
-            Click(dialog, "RequestRestore");
+            await ClickAsync(dialog, "RequestRestore");
             await Ready(dialog);
-            Click(dialog, "ConfirmRestore");
+            await ClickAsync(dialog, "ConfirmRestore");
             await Ready(dialog);
             Assert.Equal(["100", "999"], store.GetDisabledIds().Order());
         }
@@ -226,13 +256,13 @@ public sealed class EnvironmentDialogTests : IDisposable
             Assert.Single(dialog.FindControl<ListBox>("Results")!.Items);
             var path = Path.Combine(root, "appworkshop_4000.acf");
             File.Move(path, path + ".offline");
-            Click(dialog, "RefreshButton");
+            await ClickAsync(dialog, "RefreshButton");
             await Ready(dialog);
             Assert.Empty(dialog.FindControl<ListBox>("Results")!.Items);
             Assert.False(dialog.FindControl<ComboBox>("Filter")!.IsVisible);
             Assert.DoesNotContain("0", dialog.FindControl<TextBlock>("Status")!.Text!);
             File.Move(path + ".offline", path);
-            Click(dialog, "RefreshButton");
+            await ClickAsync(dialog, "RefreshButton");
             await Ready(dialog);
             Assert.Single(dialog.FindControl<ListBox>("Results")!.Items);
             Assert.True(dialog.FindControl<ComboBox>("Filter")!.IsVisible);
@@ -314,14 +344,23 @@ public sealed class EnvironmentDialogTests : IDisposable
         dialog.UpdateLayout();
     }
 
-    internal static void Click(Window dialog, string name)
+    internal static async Task ClickAsync(Window dialog, string name)
     {
         var button = dialog.FindControl<Button>(name)!;
-        Assert.True(button.IsEffectivelyVisible && button.IsEffectivelyEnabled, name);
-        var point = button.TranslatePoint(new Point(button.Bounds.Width / 2, button.Bounds.Height / 2), dialog)!.Value;
-        var hit = dialog.InputHitTest(point) as Visual;
-        Assert.True(hit == button || hit?.GetVisualAncestors().Contains(button) == true,
-            $"{name} at {point} in {dialog.Bounds}, hit {hit} ({button.Bounds})");
+        var timeout = System.Diagnostics.Stopwatch.StartNew();
+        Point point;
+        while (true)
+        {
+            // The layout can complete one frame before the compositor updates its hit-test tree.
+            dialog.UpdateLayout();
+            point = button.TranslatePoint(new Point(button.Bounds.Width / 2, button.Bounds.Height / 2), dialog)!.Value;
+            var hit = dialog.InputHitTest(point) as Visual;
+            if (button.IsEffectivelyVisible && button.IsEffectivelyEnabled &&
+                (hit == button || hit?.GetVisualAncestors().Contains(button) == true)) break;
+            Assert.True(timeout.Elapsed < TimeSpan.FromSeconds(5),
+                $"{name} at {point} in {dialog.Bounds}, hit {hit} ({button.Bounds})");
+            await Task.Delay(20);
+        }
         dialog.MouseDown(point, MouseButton.Left, RawInputModifiers.LeftMouseButton);
         dialog.MouseUp(point, MouseButton.Left, RawInputModifiers.None);
     }

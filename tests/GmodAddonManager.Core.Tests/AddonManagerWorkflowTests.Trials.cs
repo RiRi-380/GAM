@@ -50,6 +50,30 @@ public sealed partial class AddonManagerWorkflowTests
     }
 
     [Fact]
+    public async Task ManualOffMatchingTheOldTrialRoundIsNeverAutomaticallyReversed()
+    {
+        WorkshopManifestTestData.Write(rootPath, "100", "200", "300", "400");
+        string[] enabled = ["100", "200", "300", "400"];
+        using (var manager = await CreateInitializedManager())
+        {
+            await manager.ApplyTrialAsync(enabled, ["100", "200"]);
+            manager.RuntimeWriteObserver = _ => throw new IOException("aborted after replace");
+            await Assert.ThrowsAsync<IOException>(() => manager.ApplyTrialAsync(enabled, ["100"]));
+        }
+        var store = new GmodAddonStateStore(gmodRootPath);
+        store.WriteDisabledIds(["100", "200", "999"]);
+        var manual = File.ReadAllBytes(noMountPath);
+        using var restart = await CreateInitializedManager();
+        Assert.True(restart.HasActiveTrial);
+        await restart.RefreshGmodDisabledAddonsFromRuntimeAsync();
+        Assert.Equal(manual, File.ReadAllBytes(noMountPath));
+        await restart.KeepCurrentTrialSettingsAsync();
+        Assert.False(restart.HasActiveTrial);
+        Assert.Equal(manual, File.ReadAllBytes(noMountPath));
+        Assert.Single(Directory.GetFiles(appDataPath, "addon-trial.json.*.archived"));
+    }
+
+    [Fact]
     public async Task TrialRoundsOwnOnlyTheCurrentDeltaAndLeaveDesiredStateUndoAndAttributionAlone()
     {
         WorkshopManifestTestData.Write(rootPath, "100", "200", "300", "400");
@@ -231,6 +255,11 @@ public sealed partial class AddonManagerWorkflowTests
         }
 
         using var recovered = await CreateInitializedManager();
+        Assert.True(recovered.HasActiveTrial);
+        Assert.Equal(["100", "200"], recovered.GetTrialRecoveryIds());
+        var actual = new GmodAddonStateStore(gmodRootPath).ReadSnapshot().DisabledIds;
+        Assert.Equal([applied ? "200" : "100", "999"], actual);
+        await recovered.RestoreTrialAsync();
         Assert.False(recovered.HasActiveTrial);
         Assert.Equal(["999"], new GmodAddonStateStore(gmodRootPath).ReadSnapshot().DisabledIds);
         Assert.Empty(recovered.GetConfiguration().Assets.Single(a => a.Id == SystemAssetDefinitions.GmodDisabledId).Addons);

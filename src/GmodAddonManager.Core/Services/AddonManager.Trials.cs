@@ -43,6 +43,37 @@ public partial class AddonManager
 
     public Task RestoreTrialAsync() => ChangeTrialAsync(null, new HashSet<string>(StringComparer.Ordinal));
 
+    // Recovery can be interrupted between replacing the game file and finalizing the
+    // journal. A manual change can exactly mimic either endpoint of that transition.
+    public IReadOnlyList<string> GetTrialRecoveryIds()
+    {
+        if (!HasActiveTrial || gmodAddonStateStore == null) return Array.Empty<string>();
+        var journal = ReadTrialJournal(gmodAddonStateStore.NoMountFilePath);
+        return journal.Active.Union(journal.Next ?? Array.Empty<string>(), StringComparer.Ordinal)
+            .OrderBy(id => id, StringComparer.Ordinal).ToArray();
+    }
+
+    public async Task KeepCurrentTrialSettingsAsync()
+    {
+        await _runtimeReconcileGate.WaitAsync();
+        try
+        {
+            await Task.Run(() => ExecuteWithConfigurationPathMutex(() =>
+            {
+                if (!trialActive) return;
+                if (TrialGameRunning)
+                    throw new InvalidOperationException("Close GMod before accepting the current settings.");
+                // Explicit opt-out leaves GMod untouched and retains the original recovery evidence.
+                File.Move(TrialPath, TrialPath + "." + Guid.NewGuid().ToString("N") + ".archived");
+                trialActive = recoverTrialOnRefresh = false;
+            }));
+        }
+        finally
+        {
+            _runtimeReconcileGate.Release();
+        }
+    }
+
     private async Task ChangeTrialAsync(HashSet<string>? original, HashSet<string> next)
     {
         if (!_initializationCompleted || !await _runtimeReconcileGate.WaitAsync(0))
@@ -88,7 +119,7 @@ public partial class AddonManager
         try
         {
             await Task.Run(() => ExecuteWithConfigurationPathMutex(
-                () => ChangeTrial(null, new HashSet<string>(StringComparer.Ordinal))));
+                () => ChangeTrial(null, new HashSet<string>(StringComparer.Ordinal), automatic: true)));
         }
         catch (Exception ex)
         {
@@ -97,7 +128,7 @@ public partial class AddonManager
         }
     }
 
-    private void ChangeTrial(HashSet<string>? original, HashSet<string> next)
+    private void ChangeTrial(HashSet<string>? original, HashSet<string> next, bool automatic = false)
     {
         if (original == null && !trialActive)
             return;
@@ -132,6 +163,8 @@ public partial class AddonManager
         };
         if (!before.FileExists && (journal.Active.Length != 0 || journal.OriginalDisabled.Length != 0))
             throw new InvalidDataException("The mount file used by this addon trial is missing.");
+        if (automatic && journal.Next != null)
+            throw new InvalidOperationException("Confirm recovery of the interrupted trial transition.");
         var active = journal.ResolveActive(disabled);
 
         if (original != null)

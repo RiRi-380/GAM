@@ -25,11 +25,19 @@
         </ListBox>
         <StackPanel Grid.Row="3" Spacing="4">
             <TextBlock Text="{loc:Localize Trials.Caveat}" Opacity="0.75" FontSize="12" TextWrapping="Wrap"/>
+            <StackPanel Name="KeepPrompt" IsVisible="False" Spacing="5">
+                <TextBlock Text="{loc:Localize Trials.KeepWarning}" TextWrapping="Wrap"/>
+                <WrapPanel>
+                    <Button Name="CancelKeep" Content="{loc:Localize Dialog.Cancel}" Click="OnCancelKeep"/>
+                    <Button Name="ConfirmKeep" Content="{loc:Localize Trials.ConfirmKeep}" Click="OnConfirmKeep" Margin="6,0,0,0"/>
+                </WrapPanel>
+            </StackPanel>
             <TextBlock Name="Notice" Foreground="#FFCB7C" TextWrapping="Wrap"/>
         </StackPanel>
         <DockPanel Grid.Row="4" LastChildFill="False">
             <Button DockPanel.Dock="Right" Name="Stop" Content="{loc:Localize Dialog.Close}" Click="OnStop"/>
             <WrapPanel>
+                <Button Name="Keep" IsVisible="False" Click="OnKeep" Content="{loc:Localize Trials.Keep}" Margin="0,0,6,0"/>
                 <Button Name="Defer" IsVisible="False" Click="OnDefer" Content="{loc:Localize Trials.Defer}"/>
                 <Button Name="Start" Classes="accent" Click="OnStart" Content="{loc:Localize Trials.Start}" IsVisible="False"/>
                 <Button Name="Reproduced" Click="OnReproduced" Content="{loc:Localize Trials.Reproduced}"
