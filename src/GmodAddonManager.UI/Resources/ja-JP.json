@@ -1,4 +1,8 @@
 {
+  "Environment.Exported": "比較用ファイルを保存しました。",
+  "Environment.ExportHint": "有効なWorkshop IDと更新日時だけを保存",
+  "Environment.Export": "今の構成を書き出す…",
+  "Environment.OpenFile": "フレンドの構成と比較…",
   "Environment.Same": "ID・更新日時一致",
   "Environment.DateUnknown": "更新日時不明",
   "Environment.Updated": "更新日時が違う",

@@ -4,6 +4,7 @@ using System.Linq;
 using System.Threading.Tasks;
 using Avalonia.Controls;
 using Avalonia.Interactivity;
+using Avalonia.Platform.Storage;
 using GmodAddonManager.Core.Models;
 using GmodAddonManager.Core.Services;
 using GmodAddonManager.UI.Services;
@@ -18,6 +19,7 @@ public partial class EnvironmentDialog : Window
     private readonly EnvironmentHistory? history;
     private AddonEnvironment? current;
     private EnvironmentRecord? deleting;
+    private EnvironmentRecord? external;
     private IReadOnlyList<EnvironmentRow> rows = [];
     private bool busy;
 
@@ -59,13 +61,52 @@ public partial class EnvironmentDialog : Window
 
     private void OnRefresh(object? sender, RoutedEventArgs args) => RefreshRecords();
 
+    private static FilePickerFileType FileType => new("GAM (*.gamset)") { Patterns = ["*.gamset"] };
+
+    private void OnExport(object? sender, RoutedEventArgs args) => Run(async () =>
+    {
+        await RefreshCurrentAsync();
+        using var file = await StorageProvider.SaveFilePickerAsync(new FilePickerSaveOptions
+        {
+            Title = L.Get("Environment.ExportHint"),
+            SuggestedFileName = "GAM-enabled.gamset",
+            DefaultExtension = "gamset",
+            FileTypeChoices = [FileType],
+            ShowOverwritePrompt = true
+        });
+        if (file == null) return;
+        await EnvironmentExchange.WriteAsync(file.TryGetLocalPath() ?? throw new InvalidOperationException(), current!);
+        Status.Text = L.Get("Environment.Exported");
+    });
+
+    private void OnCompareFile(object? sender, RoutedEventArgs args) => Run(async () =>
+    {
+        var files = await StorageProvider.OpenFilePickerAsync(new FilePickerOpenOptions
+        {
+            Title = L.Get("Environment.OpenFile"), AllowMultiple = false, FileTypeFilter = [FileType]
+        });
+        if (files.Count == 0) return;
+        using var file = files[0];
+        await CompareFileAsync(file.TryGetLocalPath() ?? throw new InvalidOperationException());
+    });
+
+    internal async Task CompareFileAsync(string path)
+    {
+        var entries = await Task.Run(() => EnvironmentExchange.Read(path));
+        await RefreshCurrentAsync();
+        external = new EnvironmentRecord(Guid.Empty, System.IO.Path.GetFileName(path), default, entries);
+        await ReloadHistoryAsync(external.Id);
+    }
+
     private void OnNameChanged(object? sender, TextChangedEventArgs args) => UpdateButtons();
 
     private void UpdateButtons()
     {
         if (SaveRecord == null || References == null || DeleteRecord == null) return;
         SaveRecord.IsEnabled = current != null && !string.IsNullOrWhiteSpace(RecordName.Text) && deleting == null;
-        DeleteRecord.IsEnabled = deleting == null && References.SelectedItem != null;
+        DeleteRecord.IsEnabled = deleting == null && References.SelectedItem is EnvironmentRecord record &&
+            record != external;
+        OpenComparison.IsEnabled = ExportComparison.IsEnabled = deleting == null;
     }
 
     private void OnSave(object? sender, RoutedEventArgs args)
@@ -84,7 +125,7 @@ public partial class EnvironmentDialog : Window
 
     private void OnRequestDelete(object? sender, RoutedEventArgs args)
     {
-        if (References.SelectedItem is not EnvironmentRecord record) return;
+        if (References.SelectedItem is not EnvironmentRecord record || record == external) return;
         deleting = record;
         DeleteQuestion.Text = L.Format("Environment.Delete", record.Name);
         DeletePrompt.IsVisible = true;
@@ -122,6 +163,7 @@ public partial class EnvironmentDialog : Window
             return (records, count);
         });
         Notice.Text = damaged > 0 ? L.Format("Environment.Damaged", damaged) : string.Empty;
+        if (external != null) items = items.Prepend(external).ToArray();
         References.ItemsSource = items;
         References.SelectedItem = items.FirstOrDefault(r => r.Id == id) ?? (items.Count > 0 ? items[0] : null);
         Render();

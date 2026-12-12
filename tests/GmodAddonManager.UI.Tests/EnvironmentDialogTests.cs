@@ -98,6 +98,54 @@ public sealed class EnvironmentDialogTests : IDisposable
         Assert.False(File.Exists(Path.Combine(manager.GetManagerPath(), "scene.json")));
     }
 
+    [AvaloniaFact]
+    public async Task FriendComparisonSharesOnlyEnabledIdsAndDatesAndLeavesTheProfileUntouched()
+    {
+        using var manager = await CreateManager();
+        var folder = manager.GetManagerPath();
+        var store = new GmodAddonStateStore(manager.GmodInstallPath!);
+        var addon = new WorkshopAddon("100", "local-private-folder") { Title = "private-title" };
+        manager.GetConfiguration().AddonMetadata["100"] = addon;
+        var current = manager.ReadAddonEnvironment();
+        var file = Path.Combine(root, "friend.gamset");
+        await EnvironmentExchange.WriteAsync(file, current);
+        var json = File.ReadAllText(file);
+        Assert.DoesNotContain("private", json, StringComparison.Ordinal);
+        Assert.DoesNotContain("200", json, StringComparison.Ordinal);
+        Assert.DoesNotContain("999", json, StringComparison.Ordinal);
+        Assert.Equal(["100"], EnvironmentExchange.Read(file).Keys);
+        store.WriteDisabledIds(["100", "999"]);
+        var original = File.ReadAllBytes(store.NoMountFilePath);
+        var dialog = new EnvironmentDialog(manager);
+        dialog.Show();
+        try
+        {
+            await Ready(dialog);
+            await dialog.CompareFileAsync(file);
+            var rows = dialog.FindControl<ListBox>("Results")!.Items.Cast<EnvironmentRow>().ToArray();
+            Assert.Contains(rows, row => row.Id == "100" && row.Kind == EnvironmentDifference.Disabled);
+            Assert.Contains(rows, row => row.Id == "200" && row.Kind == EnvironmentDifference.Extra);
+            Assert.False(dialog.FindControl<Button>("DeleteRecord")!.IsEnabled);
+            Assert.Empty(new EnvironmentHistory(folder).List(out _));
+            Assert.Equal(original, File.ReadAllBytes(store.NoMountFilePath));
+        }
+        finally { dialog.Close(); }
+        Assert.True(File.Exists(file));
+    }
+
+    [Theory]
+    [InlineData("""{"format":"GAM.EnabledWorkshopIds","version":2,"enabled":{"1":null}}""")]
+    [InlineData("""{"format":"GAM.EnabledWorkshopIds","version":1,"enabled":{"0":null}}""")]
+    [InlineData("""{"format":"GAM.EnabledWorkshopIds","version":1,"enabled":{"local_345":null}}""")]
+    [InlineData("""{"format":"GAM.EnabledWorkshopIds","version":1,"enabled":{"0012":null}}""")]
+    public void FriendFilesRejectInvalidData(string json)
+    {
+        Directory.CreateDirectory(root);
+        var path = Path.Combine(root, "invalid.gamset");
+        File.WriteAllText(path, json);
+        Assert.Throws<InvalidDataException>(() => EnvironmentExchange.Read(path));
+    }
+
     internal static async Task Ready(Window dialog)
     {
         await Task.Delay(80);

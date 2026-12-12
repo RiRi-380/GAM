@@ -1,4 +1,8 @@
 {
+  "Environment.Exported": "Comparison file saved.",
+  "Environment.ExportHint": "Save only enabled Workshop IDs and update dates",
+  "Environment.Export": "Export current setup…",
+  "Environment.OpenFile": "Compare a friend’s setup…",
   "Environment.Same": "ID and date match",
   "Environment.DateUnknown": "Unknown date",
   "Environment.Updated": "Update date differs",

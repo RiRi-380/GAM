@@ -11,14 +11,14 @@ namespace GmodAddonManager.UI.Services;
 internal sealed record EnvironmentRecord(Guid Id, string Name, DateTime CapturedUtc,
     IReadOnlyDictionary<string, DateTime?> Enabled)
 {
-    public override string ToString() =>
+    public override string ToString() => Id == Guid.Empty ? $"↔  {Name}  ({Enabled.Count})" :
         $"{CapturedUtc.ToLocalTime():yyyy-MM-dd HH:mm}   {Name}   ({Enabled.Count})";
 }
 
 // Records deliberately contain no profile paths, notes, asset definitions or local addon IDs.
 internal sealed class EnvironmentHistory(string profile)
 {
-    private const int MaxBytes = 8 * 1024 * 1024;
+    internal const int MaxBytes = 8 * 1024 * 1024;
     private const int MaxEntries = 100_000;
     private readonly string directory = Path.Combine(profile, "environment-history");
 

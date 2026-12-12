@@ -24,6 +24,11 @@
             </Grid>
         </Border>
         <StackPanel Grid.Row="2" Spacing="6">
+            <WrapPanel>
+                <Button Name="OpenComparison" Margin="0,0,8,4" Click="OnCompareFile" Content="{loc:Localize Environment.OpenFile}"/>
+                <Button Name="ExportComparison" Margin="0,0,0,4" Click="OnExport" Content="{loc:Localize Environment.Export}"
+                        ToolTip.Tip="{loc:Localize Environment.ExportHint}"/>
+            </WrapPanel>
             <Grid ColumnDefinitions="Auto,*,Auto" ColumnSpacing="8">
                 <TextBlock VerticalAlignment="Center" Text="{loc:Localize Environment.Reference}"/>
                 <ComboBox Grid.Column="1" Name="References" HorizontalAlignment="Stretch"
