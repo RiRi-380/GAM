@@ -40,6 +40,34 @@ public sealed class EnvironmentDialogTests : IDisposable
     }
 
     [AvaloniaFact]
+    public async Task FinalAnswerRejectsChangedTrialConditionsAndAllowsLeavingRecovery()
+    {
+        using var manager = await CreateManager();
+        manager.GmodRunningProvider = () => false;
+        var store = new GmodAddonStateStore(manager.GmodInstallPath!);
+        store.WriteDisabledIds(["999"]);
+        var dialog = new AddonTrialsDialog(manager);
+        dialog.Show();
+        try
+        {
+            await Ready(dialog);
+            Click(dialog, "Start");
+            await Ready(dialog);
+            store.WriteDisabledIds(["999"]);
+            Click(dialog, "Resolved");
+            await Ready(dialog);
+            Assert.True(manager.HasActiveTrial);
+            Assert.False(dialog.FindControl<Button>("BackStep")!.IsVisible);
+            Click(dialog, "Defer");
+            Assert.False(dialog.IsVisible);
+            Assert.True(manager.HasActiveTrial);
+            await manager.RestoreTrialAsync();
+            Assert.False(manager.HasActiveTrial);
+        }
+        finally { dialog.Close(); }
+    }
+
+    [AvaloniaFact]
     public async Task TrialButtonsProtectRunningGameAndRestoreOnCompletionBackAndClose()
     {
         using var manager = await CreateManager();

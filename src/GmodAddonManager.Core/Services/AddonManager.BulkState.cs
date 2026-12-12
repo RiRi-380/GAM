@@ -15,7 +15,16 @@ namespace GmodAddonManager.Core.Services
             BuildStateChangePreview(GetBatchTargets(states));
 
         public AssetStateChangePreview PreviewAllOff() =>
-            BuildStateChangePreview(GetBatchTargets(GetAllOffStates(), allOff: true));
+            BuildAllOffPreview(GetBatchTargets(GetAllOffStates(), allOff: true));
+
+        private AssetStateChangePreview BuildAllOffPreview(Dictionary<Asset, AddonState> targets)
+        {
+            var impact = PreviewBatchRuntime(targets);
+            return new AssetStateChangePreview(targets.Select(p => (p.Key.Id, p.Key.State, p.Value)),
+                Array.Empty<(string, AddonState, AddonState)>(),
+                impact.IsKnown ? impact.Changes.Where(p => p.Value).Select(p => p.Key) : null,
+                impact.IsKnown ? impact.Changes.Where(p => !p.Value).Select(p => p.Key) : null);
+        }
 
         public AssetStateChangePreview PreviewAssetGroupState(string groupId, AddonState state)
         {
@@ -85,7 +94,7 @@ namespace GmodAddonManager.Core.Services
             ApplyBatchAsync(() => states, expected, UndoActionType.AssetStatesChanged, reconcileUnchanged: false);
 
         public Task<bool> TrySetAllOffAsync(AssetStateChangePreview? expected) =>
-            ApplyBatchAsync(GetAllOffStates, expected, UndoActionType.AllOff, reconcileUnchanged: false);
+            ApplyBatchAsync(GetAllOffStates, expected, UndoActionType.AllOff, reconcileUnchanged: true);
 
         private async Task<bool> ApplyBatchAsync(
             Func<IReadOnlyDictionary<string, AddonState>> getStates,
@@ -94,11 +103,13 @@ namespace GmodAddonManager.Core.Services
             bool reconcileUnchanged,
             GamImportRuntimeImpact? expectedRuntime = null)
         {
+            RequireNoActiveTrial();
             await assetStatesGate.WaitAsync();
             try
             {
                 var targets = GetBatchTargets(getStates(), allOff: actionType == UndoActionType.AllOff);
-                if (expected != null && !expected.Matches(BuildStateChangePreview(targets))) return false;
+                if (expected != null && !expected.Matches(actionType == UndoActionType.AllOff
+                    ? BuildAllOffPreview(targets) : BuildStateChangePreview(targets))) return false;
                 if (expectedRuntime != null && !expectedRuntime.Matches(PreviewBatchRuntime(targets))) return false;
 
                 var changed = targets.Where(pair => pair.Key.State != pair.Value).ToList();
@@ -146,6 +157,7 @@ namespace GmodAddonManager.Core.Services
 
         public async Task<bool> TryApplyAssetGroupStateAsync(string groupId, AddonState state, AssetStateChangePreview? expected)
         {
+            RequireNoActiveTrial();
             await assetStatesGate.WaitAsync();
             try
             {

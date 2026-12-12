@@ -1,4 +1,7 @@
 {
+  "Trials.Resume": "復元を再試行…",
+  "Trials.Locked": "切り分けの設定が残っているため、編集を停止しています。GModを終了して復元してください。GModの場所が変わった場合は元のパスを確認してください。",
+  "Trials.Defer": "復旧を保留して閉じる",
   "Environment.NoChange": "共通のアドオンに有効・無効の差はありません。",
   "Environment.AddedLater": "記録後に購読・維持",
   "Environment.RestoreOff": "無効にする",

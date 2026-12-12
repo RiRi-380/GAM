@@ -30,6 +30,7 @@
         <DockPanel Grid.Row="4" LastChildFill="False">
             <Button DockPanel.Dock="Right" Name="Stop" Content="{loc:Localize Dialog.Close}" Click="OnStop"/>
             <WrapPanel>
+                <Button Name="Defer" IsVisible="False" Click="OnDefer" Content="{loc:Localize Trials.Defer}"/>
                 <Button Name="Start" Classes="accent" Click="OnStart" Content="{loc:Localize Trials.Start}" IsVisible="False"/>
                 <Button Name="Reproduced" Click="OnReproduced" Content="{loc:Localize Trials.Reproduced}"
                         IsVisible="False" Margin="0,0,6,0"/>

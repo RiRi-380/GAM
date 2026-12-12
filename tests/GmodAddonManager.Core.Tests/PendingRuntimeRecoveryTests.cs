@@ -212,6 +212,36 @@ public sealed partial class AddonManagerWorkflowTests
     }
 
     [Fact]
+    public async Task PendingRecovery_ConflictedAutomaticApplyCannotResurrectFromFallback()
+    {
+        var store = new GmodAddonStateStore(gmodRootPath);
+        using (var manager = CreateScopedManager())
+        {
+            await manager.InitializeAsync();
+            var queue = new PendingChangeManager(manager, appDataPath);
+            queue.QueueApplyStates();
+            await DeferWithLockedBackupAsync(manager, AddonState.Disabled);
+            Assert.True(manager.GetConfiguration().PendingRuntimeApplyRequired);
+            manager.GetConfiguration().PendingGamRuntimeWrite =
+                new GmodDisabledAddonReconciliationService().CreatePendingWrite(
+                    new Dictionary<string, bool> { ["100"] = false, ["200"] = false },
+                    new Dictionary<string, bool> { ["100"] = true, ["200"] = true }, DateTime.UtcNow, noMountPath);
+            await manager.SaveConfigurationImmediatelyAsync();
+            store.WriteDisabledIds(["100", "999"]);
+            await queue.ApplyPendingChangesAsync();
+            Assert.Equal(PendingApplyFailureKind.ConflictingGameChanges, queue.LastFailureKind);
+            Assert.False(queue.HasPendingChanges());
+            Assert.False(ReadPendingRuntimeConfiguration().PendingRuntimeApplyRequired);
+        }
+        using var restart = CreateScopedManager();
+        await restart.InitializeAsync();
+        var reloaded = new PendingChangeManager(restart, appDataPath);
+        await reloaded.ApplyPendingChangesAsync();
+        Assert.False(reloaded.HasPendingChanges());
+        Assert.Equal(["100", "999"], store.GetDisabledIds().Order());
+    }
+
+    [Fact]
     public async Task PendingRecovery_FullRetryCannotClearChangedFallbackTarget()
     {
         using var manager = CreateScopedManager();

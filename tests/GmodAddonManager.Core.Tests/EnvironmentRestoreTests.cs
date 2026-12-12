@@ -64,6 +64,21 @@ public sealed partial class AddonManagerWorkflowTests
     }
 
     [Fact]
+    public async Task AllOffIncludesAnAddonReenabledFromHistoryWhenSourcesWereAlreadyOff()
+    {
+        using var manager = await CreateInitializedManager();
+        await manager.SetAllOffAsync();
+        var plan = new EnvironmentRestore(manager.ReadAddonEnvironment(), ["100"], ["200"]);
+        Assert.True(await manager.TryRestoreEnvironmentAsync(plan, _ => { }));
+        Assert.True(manager.ReadAddonEnvironment().Items["100"].Enabled);
+        var preview = manager.PreviewAllOff();
+        Assert.Equal(0, preview.Assets);
+        Assert.Equal(1, preview.Off);
+        Assert.True(await manager.TrySetAllOffAsync(preview));
+        Assert.False(manager.ReadAddonEnvironment().Items["100"].Enabled);
+    }
+
+    [Fact]
     public async Task EnvironmentRestoreInterruptedBeforeWriteNeverQueuesAnAssetReapply()
     {
         using var manager = await CreateInitializedManager();
@@ -75,7 +90,7 @@ public sealed partial class AddonManagerWorkflowTests
             StateStorePath = noMountPath,
             TargetStates = new() { ["100"] = false },
             PreviousStates = new() { ["100"] = true },
-            IsEnvironmentRestore = true
+            IsOneTimeApply = true
         };
         await manager.SaveConfigurationImmediatelyAsync();
         var before = File.ReadAllBytes(noMountPath);

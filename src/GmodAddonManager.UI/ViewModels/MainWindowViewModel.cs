@@ -80,6 +80,9 @@ public sealed class MainWindowViewModel : ViewModelBase, IDisposable
         UndoCommand = ReactiveCommand.CreateFromTask(UndoLastActionAsync);
         AllOffCommand = ReactiveCommand.CreateFromTask(AllOffAsync);
         OpenSettingsCommand = ReactiveCommand.CreateFromTask(OpenSettingsAsync);
+        RecoverTrialCommand = ReactiveCommand.CreateFromTask(RecoverTrialAsync);
+        RepairTrialPathCommand = ReactiveCommand.CreateFromTask(() =>
+            RunSettingsActionSafeAsync(RunManualPathRecoveryAsync, "PathRecoveryRequested"));
         OpenEnvironmentCommand = ReactiveCommand.CreateFromTask(OpenEnvironmentAsync);
         OpenSwitchSetsCommand = ReactiveCommand.CreateFromTask(OpenSwitchSetsAsync);
         ResetManagerCommand = ReactiveCommand.CreateFromTask(ResetManagerAsync);
@@ -292,6 +295,29 @@ public sealed class MainWindowViewModel : ViewModelBase, IDisposable
     public ReactiveCommand<Unit, Unit> UndoCommand { get; }
     public ReactiveCommand<Unit, Unit> AllOffCommand { get; }
     public ReactiveCommand<Unit, Unit> OpenSettingsCommand { get; }
+    public ReactiveCommand<Unit, Unit> RecoverTrialCommand { get; }
+    public ReactiveCommand<Unit, Unit> RepairTrialPathCommand { get; }
+    public bool TrialRecoveryRequired => addonManager.HasActiveTrial;
+
+    private async Task RecoverTrialAsync()
+    {
+        if (Avalonia.Application.Current?.ApplicationLifetime is
+            Avalonia.Controls.ApplicationLifetimes.IClassicDesktopStyleApplicationLifetime { MainWindow: { } owner })
+            await ShowTrialsAsync(owner);
+    }
+
+    private async Task ShowTrialsAsync(Avalonia.Controls.Window owner)
+    {
+        try
+        {
+            await new AddonTrialsDialog(addonManager).ShowDialog(owner);
+        }
+        finally
+        {
+            this.RaisePropertyChanged(nameof(TrialRecoveryRequired));
+        }
+        await RefreshActualStateFromRuntimeAsync();
+    }
     public ReactiveCommand<Unit, Unit> OpenEnvironmentCommand { get; }
     public ReactiveCommand<Unit, Unit> OpenSwitchSetsCommand { get; }
     public ReactiveCommand<Unit, Unit> ResetManagerCommand { get; }
@@ -443,6 +469,7 @@ public sealed class MainWindowViewModel : ViewModelBase, IDisposable
 
     public void RefreshGmodDisabledAssetPresentation()
     {
+        this.RaisePropertyChanged(nameof(TrialRecoveryRequired));
         var currentAssetId = AddonGridViewModel.CurrentAsset?.Id ??
                              AssetListViewModel.SelectedAsset?.Id;
         AssetListViewModel.RefreshGmodDisabledAsset();
@@ -936,7 +963,24 @@ public sealed class MainWindowViewModel : ViewModelBase, IDisposable
                 return await addonManager.TrySetAllOffAsync(preview);
             }
 
-            if (!await BulkStateConfirmation.RunAsync(AppSettings.Load().PreviewBulkChanges,
+            var initial = addonManager.PreviewAllOff();
+            if (initial.Assets == 0 && initial.Off != 0)
+            {
+                if (!initial.Off.HasValue || !addonManager.CanReapplySwitchSetNow)
+                {
+                    await undoDialogs.ShowErrorAsync(L.Get("MainWindow.AllOff"),
+                        L.Get(!initial.Off.HasValue ? "SwitchSets.UnknownRuntime" : "SwitchSets.CloseGame"));
+                    return;
+                }
+                if (!await undoDialogs.ShowConfirmAsync(L.Get("MainWindow.AllOff"),
+                    L.Format("SwitchSets.RuntimeOnly", 0, initial.Off.Value))) return;
+                if (!await ApplyAsync(initial))
+                {
+                    await undoDialogs.ShowErrorAsync(L.Get("MainWindow.AllOff"), L.Get("Bulk.Changed"));
+                    return;
+                }
+            }
+            else if (!await BulkStateConfirmation.RunAsync(AppSettings.Load().PreviewBulkChanges,
                 L.Get("MainWindow.AllOff"), addonManager.PreviewAllOff, ApplyAsync, undoDialogs))
             {
                 return;
@@ -1009,8 +1053,7 @@ public sealed class MainWindowViewModel : ViewModelBase, IDisposable
 
             if (dialog.TrialsRequested)
             {
-                await new AddonTrialsDialog(addonManager).ShowDialog(mainWindow);
-                await RefreshActualStateFromRuntimeAsync();
+                await ShowTrialsAsync(mainWindow);
             }
             if (dialog.WasSaved)
             {

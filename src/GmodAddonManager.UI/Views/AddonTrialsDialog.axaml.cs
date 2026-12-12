@@ -23,6 +23,7 @@ public partial class AddonTrialsDialog : Window
     private bool busy;
     private bool restoring;
     private bool recoveryOnly;
+    private bool deferRecovery;
 
     public AddonTrialsDialog()
     {
@@ -62,6 +63,7 @@ public partial class AddonTrialsDialog : Window
         Reproduced.IsVisible = Resolved.IsVisible = inProgress;
         BackStep.IsVisible = !recoveryOnly && answers.Count > 0;
         Stop.Content = L.Get(manager!.HasActiveTrial ? "Trials.Restore" : "Dialog.Close");
+        Defer.IsVisible = recoveryOnly;
         if (recoveryOnly)
         {
             Heading.Text = L.Get("Trials.Recovery");
@@ -121,10 +123,8 @@ public partial class AddonTrialsDialog : Window
         // Do not advance the user's answers until the requested state has been written.
         var next = new AddonBisection(candidates);
         foreach (var answer in proposed) next.Answer(answer);
-        if (next.Finished)
-            await manager.RestoreTrialAsync();
-        else
-            await manager.ApplyTrialAsync(enabledIds, next.DisabledForTrial);
+        // Even a final answer is invalid if the game changed the tested set.
+        await manager.ApplyTrialAsync(enabledIds, next.DisabledForTrial);
         trial = next;
         answers.Clear();
         answers.AddRange(proposed);
@@ -155,12 +155,19 @@ public partial class AddonTrialsDialog : Window
         }
     }
 
+    private void OnDefer(object? sender, RoutedEventArgs args)
+    {
+        if (!recoveryOnly || busy) return;
+        deferRecovery = true;
+        Close();
+    }
+
     private void OnStop(object? sender, RoutedEventArgs args) => Close();
 
     private void OnClosingTrial(object? sender, WindowClosingEventArgs args)
     {
         if (manager == null) return;
-        args.Cancel = busy || manager.HasActiveTrial || restoring;
+        args.Cancel = busy || (manager.HasActiveTrial && !deferRecovery) || restoring;
         if (!args.Cancel || busy || restoring) return;
         if (manager.TrialGameRunning)
         {

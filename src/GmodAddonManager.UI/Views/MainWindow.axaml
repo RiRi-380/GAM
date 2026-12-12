@@ -17,7 +17,7 @@
         Icon="/Assets/logo.ico">
     
     <Grid>
-        <DockPanel Name="MainDockPanel" Background="Transparent" Focusable="True">
+        <DockPanel Name="MainDockPanel" IsEnabled="{Binding !TrialRecoveryRequired}" Background="Transparent" Focusable="True">
         <!-- ツールバー -->
         <Border DockPanel.Dock="Top" Height="64" 
                 BoxShadow="0 2 8 0 #40000000">
@@ -288,6 +288,22 @@
                 </StackPanel>
             </Border>
         </Canvas>
+
+        <Border Name="TrialRecoveryOverlay" IsVisible="{Binding TrialRecoveryRequired}" ZIndex="90"
+                Background="#E5161616" Padding="24">
+            <Border Background="#192D40" CornerRadius="10" MaxWidth="540" Padding="20"
+                    VerticalAlignment="Center" HorizontalAlignment="Center">
+                <StackPanel Spacing="12">
+                    <TextBlock Text="{loc:Localize Trials.Recovery}" FontSize="18" FontWeight="SemiBold"/>
+                    <TextBlock Text="{loc:Localize Trials.Locked}" TextWrapping="Wrap"/>
+                    <WrapPanel>
+                        <Button Command="{Binding RecoverTrialCommand}" Content="{loc:Localize Trials.Resume}"
+                                Classes="accent" Margin="0,0,8,0"/>
+                        <Button Command="{Binding RepairTrialPathCommand}" Content="{loc:Localize Settings.PathRecoveryButton}"/>
+                    </WrapPanel>
+                </StackPanel>
+            </Border>
+        </Border>
 
         <!-- Busy overlay (full window) -->
         <Border IsVisible="{Binding IsBusy}"

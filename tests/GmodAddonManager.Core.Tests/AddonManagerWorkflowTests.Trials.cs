@@ -10,6 +10,46 @@ public sealed partial class AddonManagerWorkflowTests
     private string TrialJournalPath => Path.Combine(appDataPath, "addon-trial.json");
 
     [Fact]
+    public async Task TrialRecoveryGuardsUserActionsBeforeSavingOrQueuingAndPreservesUndo()
+    {
+        using var manager = await CreateInitializedManager();
+        var pending = new PendingChangeManager(manager, appDataPath);
+        var asset = await manager.CreateAssetAsync("Before");
+        var action = manager.GetUndoManager().PeekLastAction();
+        Assert.NotNull(action);
+        await manager.ApplyTrialAsync(["100", "200"], ["100"]);
+        var before = File.ReadAllBytes(Path.Combine(appDataPath, "config.json"));
+        await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            manager.AddAddonsToAssetBatchAsync(asset.Id, ["100"]));
+        await Assert.ThrowsAsync<InvalidOperationException>(() => manager.UndoLastActionAsync());
+        await Assert.ThrowsAsync<InvalidOperationException>(() => manager.SetAllOffAsync());
+        Assert.Empty(asset.Addons);
+        Assert.False(pending.HasPendingChanges());
+        Assert.Equal(before, File.ReadAllBytes(Path.Combine(appDataPath, "config.json")));
+        await manager.RestoreTrialAsync();
+        Assert.Same(action, manager.GetUndoManager().PeekLastAction());
+    }
+
+    [Fact]
+    public async Task AmbiguousTrialTransitionDoesNotClaimManualOffOnStartup()
+    {
+        using (var first = await CreateInitializedManager())
+        {
+            first.RuntimeWriteObserver = _ => throw new IOException("interrupted");
+            await Assert.ThrowsAsync<IOException>(() => first.ApplyTrialAsync(["100", "200"], ["100"]));
+        }
+        var store = new GmodAddonStateStore(gmodRootPath);
+        store.WriteDisabledIds(["100", "888", "999"]);
+        using var recovered = await CreateInitializedManager();
+        Assert.True(recovered.HasActiveTrial);
+        Assert.Equal(["100", "888", "999"], store.GetDisabledIds().Order());
+        store.WriteDisabledIds(["100", "999"]);
+        await recovered.RestoreTrialAsync();
+        Assert.False(recovered.HasActiveTrial);
+        Assert.Equal(["999"], store.GetDisabledIds());
+    }
+
+    [Fact]
     public async Task TrialRoundsOwnOnlyTheCurrentDeltaAndLeaveDesiredStateUndoAndAttributionAlone()
     {
         WorkshopManifestTestData.Write(rootPath, "100", "200", "300", "400");

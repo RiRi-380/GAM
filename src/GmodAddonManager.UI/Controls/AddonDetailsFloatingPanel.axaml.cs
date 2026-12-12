@@ -21,6 +21,10 @@ namespace GmodAddonManager.UI.Controls
         {
             InitializeComponent();
             Loaded += OnLoaded;
+            DataContextChanged += (_, _) =>
+            {
+                if (IsLoaded) ObserveSelectedAddon();
+            };
         }
 
         public void ApplyResponsiveLayout(ResponsiveLayoutState layout)
@@ -41,9 +45,15 @@ namespace GmodAddonManager.UI.Controls
                 FloatingPanel.RenderTransform = CreateHorizontalTranslation(_panelWidth);
             }
 
+            ObserveSelectedAddon();
+        }
+
+        private void ObserveSelectedAddon()
+        {
+            _disposeSelectedAddonSubscription?.Invoke();
+            _disposeSelectedAddonSubscription = null;
             if (DataContext is ViewModels.MainWindowViewModel vm)
             {
-                _disposeSelectedAddonSubscription?.Invoke();
                 var subscription = vm.AddonGridViewModel.WhenAnyValue(x => x.SelectedAddon)
                     .Subscribe(addon =>
                     {
@@ -58,6 +68,10 @@ namespace GmodAddonManager.UI.Controls
                     });
 
                 _disposeSelectedAddonSubscription = subscription.Dispose;
+            }
+            else if (_isPanelOpen)
+            {
+                HidePanel();
             }
         }
 

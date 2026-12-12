@@ -1041,6 +1041,13 @@ namespace GmodAddonManager.Core.Services
                     observeExternalChanges: true, allowConflictSupersede: false);
                 // A failed enqueue can leave both an older marker and a durable
                 // fallback. Retire only the generations captured before this retry.
+                if (result.FailureCode == RuntimeAttributionConflictFailureCode && deferredGeneration.HasValue)
+                {
+                    // Keep the conflict latched until both copies of this exact request are retired.
+                    ClearDeferredRuntimeApply(deferredGeneration.Value, "CancelConflictedApply");
+                    if (CaptureDeferredRuntimeApplyGeneration() == deferredGeneration)
+                        throw new IOException("Could not persist cancellation of the conflicting deferred apply.");
+                }
                 CompletePendingRuntimeApply((generation, deferredGeneration), result);
                 return new RuntimeApplyAttemptResult(result.Succeeded, result.FailureCode,
                     result.AttributionConflictOperationId);
@@ -7109,6 +7116,7 @@ namespace GmodAddonManager.Core.Services
                                             StringComparer.Ordinal),
                                         CreatedAtUtc = configuration.PendingGamRuntimeWrite.CreatedAtUtc,
                                         StateStorePath = configuration.PendingGamRuntimeWrite.StateStorePath,
+                                        IsOneTimeApply = configuration.PendingGamRuntimeWrite.IsOneTimeApply,
                                         ConflictDetected =
                                             configuration.PendingGamRuntimeWrite.ConflictDetected
                                     },
@@ -7420,6 +7428,7 @@ namespace GmodAddonManager.Core.Services
             AssetImageCrop? crop,
             bool removeImage)
         {
+            RequireNoActiveTrial();
             var group = configuration.AssetGroups.FirstOrDefault(candidate =>
                 string.Equals(candidate.Id, groupId, StringComparison.Ordinal));
             if (group == null)
@@ -7713,6 +7722,7 @@ namespace GmodAddonManager.Core.Services
             AssetImageCrop? crop,
             bool removeImage)
         {
+            RequireNoActiveTrial();
             ThrowIfProtectedSystemAsset(assetId);
             var asset = configuration.Assets.FirstOrDefault(a =>
                 a.Id == assetId &&
@@ -8019,6 +8029,7 @@ namespace GmodAddonManager.Core.Services
 
         public async Task<Asset> CreateAssetAsync(string name)
         {
+            RequireNoActiveTrial();
             var previousIds = new HashSet<string>(
                 configuration.Assets.Select(asset => asset.Id),
                 StringComparer.Ordinal);
@@ -8053,6 +8064,7 @@ namespace GmodAddonManager.Core.Services
             string name,
             AssetMembershipRule rule)
         {
+            RequireNoActiveTrial();
             var normalizedName = NormalizeGamAssetName(name);
             if (AssetNameExists(normalizedName))
             {
@@ -8182,6 +8194,7 @@ namespace GmodAddonManager.Core.Services
             string groupId,
             AssetMembershipRule? rule)
         {
+            RequireNoActiveTrial();
             var normalizedName = NormalizeGamAssetName(name);
             AssetMembershipRule? normalizedRule = null;
             if (rule != null && !AddonClassificationService.TryNormalizeRule(
@@ -8365,6 +8378,7 @@ namespace GmodAddonManager.Core.Services
 
         public Task<bool> DeleteAssetGroupAsync(string groupId)
         {
+            RequireNoActiveTrial();
             return DeleteAssetGroupAsync(
                 groupId,
                 AssetGroupDeleteMode.KeepAssets);
@@ -8374,6 +8388,7 @@ namespace GmodAddonManager.Core.Services
             string groupId,
             AssetGroupDeleteMode deleteMode)
         {
+            RequireNoActiveTrial();
             if (!Enum.IsDefined(typeof(AssetGroupDeleteMode), deleteMode))
             {
                 throw new ArgumentOutOfRangeException(nameof(deleteMode));
@@ -8884,6 +8899,7 @@ namespace GmodAddonManager.Core.Services
             GamAssetImportPreview preview,
             string assetName)
         {
+            RequireNoActiveTrial();
             var result = await ImportGamAssetAsync(preview, assetName, confirmedImpact: null);
             return result.Asset;
         }
@@ -8966,6 +8982,7 @@ namespace GmodAddonManager.Core.Services
             GamAssetFileImportPreview preview,
             string? singleAssetName = null)
         {
+            RequireNoActiveTrial();
             return ImportGamFileAsync(preview, singleAssetName, confirmedImpact: null);
         }
 
@@ -8974,6 +8991,7 @@ namespace GmodAddonManager.Core.Services
             string? singleAssetName,
             GamImportRuntimeImpact? confirmedImpact)
         {
+            RequireNoActiveTrial();
             if (preview == null)
             {
                 throw new ArgumentNullException(nameof(preview));
@@ -9554,6 +9572,7 @@ namespace GmodAddonManager.Core.Services
 
         public async Task<bool> DeleteAssetAsync(string assetId)
         {
+            RequireNoActiveTrial();
             if (GmodDisabledAddonReconciliationService.IsProtectedSystemAsset(assetId))
             {
                 return false;
@@ -9634,6 +9653,7 @@ namespace GmodAddonManager.Core.Services
 
         public async Task<bool> RestoreAssetVersionAsync(string assetId, int version)
         {
+            RequireNoActiveTrial();
             if (GmodDisabledAddonReconciliationService.IsProtectedSystemAsset(assetId))
             {
                 return false;
@@ -9777,6 +9797,7 @@ namespace GmodAddonManager.Core.Services
 
         public void AddAddonToAsset(string assetId, string addonId, AddonState state = AddonState.Enabled)
         {
+            RequireNoActiveTrial();
             if (GmodDisabledAddonReconciliationService.IsProtectedSystemAsset(assetId))
             {
                 return;
@@ -9913,6 +9934,7 @@ namespace GmodAddonManager.Core.Services
             AddonState state = AddonState.Enabled,
             IProgress<(int current, int total)>? progress = null)
         {
+            RequireNoActiveTrial();
             if (GmodDisabledAddonReconciliationService.IsProtectedSystemAsset(assetId))
             {
                 return Array.Empty<string>();
@@ -10008,6 +10030,7 @@ namespace GmodAddonManager.Core.Services
             AddonState state = AddonState.Enabled,
             IProgress<(int current, int total)>? progress = null)
         {
+            RequireNoActiveTrial();
             var latestAction = undoManager.PeekLastAction();
             var canFoldIntoCreation =
                 latestAction?.Type == UndoActionType.AssetCreated &&
@@ -10035,6 +10058,7 @@ namespace GmodAddonManager.Core.Services
         // Batch removal to avoid per-addon full state updates
         public void RemoveAddonsFromAssetBatch(string assetId, List<string> addonIds, IProgress<(int current, int total)>? progress = null)
         {
+            RequireNoActiveTrial();
             if (GmodDisabledAddonReconciliationService.IsProtectedSystemAsset(assetId))
             {
                 return;
@@ -10211,6 +10235,7 @@ namespace GmodAddonManager.Core.Services
 
         public async Task EnableAssetAsync(string assetId, IProgress<(int current, int total)>? progress = null)
         {
+            RequireNoActiveTrial();
             if (GmodDisabledAddonReconciliationService.IsProtectedSystemAsset(assetId))
             {
                 return;
@@ -10268,6 +10293,7 @@ namespace GmodAddonManager.Core.Services
 
         public async Task DisableAssetAsync(string assetId, IProgress<(int current, int total)>? progress = null)
         {
+            RequireNoActiveTrial();
             if (GmodDisabledAddonReconciliationService.IsProtectedSystemAsset(assetId))
             {
                 return;
@@ -10329,6 +10355,7 @@ namespace GmodAddonManager.Core.Services
             IProgress<(int current, int total)>? progress = null,
             bool updateAddonStates = true)
         {
+            RequireNoActiveTrial();
             if (GmodDisabledAddonReconciliationService.IsProtectedSystemAsset(assetId))
             {
                 return;
@@ -10373,6 +10400,7 @@ namespace GmodAddonManager.Core.Services
 
         public async Task ApplyAssetDefaultStateAsync(string assetId, AddonState newDefaultState, IProgress<(int current, int total)>? progress = null)
         {
+            RequireNoActiveTrial();
             var asset = configuration.Assets.FirstOrDefault(a => a.Id == assetId);
             if (asset == null) return;
             if (!Enum.IsDefined(typeof(AddonState), newDefaultState))
@@ -10462,6 +10490,7 @@ namespace GmodAddonManager.Core.Services
 
         public async Task<AssetApplyResult> ApplyAssetExclusiveAsync(string assetId, IProgress<(int current, int total)>? progress = null)
         {
+            RequireNoActiveTrial();
             var result = new AssetApplyResult { AssetId = assetId };
             var operationId = eventLogger.NewOperationId();
             var beforeSnapshot = CaptureState();
@@ -11396,7 +11425,7 @@ namespace GmodAddonManager.Core.Services
                 filteredStates,
                 () => gmodAddonStateStore.SetEnabledBulk(filteredStates),
                 "UpdateAddonStates",
-                out failureCode);
+                out failureCode, oneTime: !allowDeferral);
         }
 
         private bool TryPersistSingleAddonRuntimeState(string addonId, bool enabled, string operationName)
@@ -11432,7 +11461,7 @@ namespace GmodAddonManager.Core.Services
             Func<bool> writeRuntimeState,
             string operationName,
             out string? failureCode,
-            string? restoreSourceHash = null)
+            string? restoreSourceHash = null, bool oneTime = false)
         {
             failureCode = null;
             if (gmodAddonStateStore == null)
@@ -11481,7 +11510,7 @@ namespace GmodAddonManager.Core.Services
                 previousStates,
                 DateTime.UtcNow,
                 gmodAddonStateStore.NoMountFilePath);
-            pendingIntent.IsEnvironmentRestore = restoreSourceHash != null;
+            pendingIntent.IsOneTimeApply = oneTime || restoreSourceHash != null;
             configuration.PendingGamRuntimeWrite = pendingIntent;
 
             try
@@ -12085,6 +12114,7 @@ namespace GmodAddonManager.Core.Services
         // Initialize WorkshopIconResolver
         public void SetAddonState(string assetId, string addonId, AddonState state)
         {
+            RequireNoActiveTrial();
             if (GmodDisabledAddonReconciliationService.IsProtectedSystemAsset(assetId))
             {
                 return;
@@ -12178,6 +12208,7 @@ namespace GmodAddonManager.Core.Services
 
         public void SetAddonStatesBatch(string assetId, List<string> addonIds, AddonState state, IProgress<(int current, int total)>? progress = null)
         {
+            RequireNoActiveTrial();
             if (GmodDisabledAddonReconciliationService.IsProtectedSystemAsset(assetId))
             {
                 return;
@@ -12300,6 +12331,7 @@ namespace GmodAddonManager.Core.Services
 
         public async Task<bool> UndoLastActionAsync(UndoAction? expectedAction)
         {
+            RequireNoActiveTrial();
             await assetStatesGate.WaitAsync();
             try
             {
@@ -13351,6 +13383,7 @@ namespace GmodAddonManager.Core.Services
         
         public async Task ResetManagerAsync()
         {
+            RequireNoActiveTrial();
             var pendingAtStart = CapturePendingRuntimeApply();
             await _runtimeReconcileGate.WaitAsync();
             try

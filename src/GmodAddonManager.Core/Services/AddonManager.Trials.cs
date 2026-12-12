@@ -19,6 +19,13 @@ public partial class AddonManager
     private bool recoverTrialOnRefresh;
 
     public bool HasActiveTrial => trialActive;
+
+    private void RequireNoActiveTrial()
+    {
+        if (HasActiveTrial)
+            throw new InvalidOperationException("Restore the addon trial before editing addon settings.");
+    }
+
     public bool TrialGameRunning => GmodRunningProvider is { } running
         ? running() != false
         : IsGmodCurrentlyRunning();
@@ -155,6 +162,9 @@ public partial class AddonManager
                 // second interruption cannot leave an obsolete pair of rounds.
                 journal.Active = active.ToArray();
                 journal.Next = next.Count == 0 ? null : next.ToArray();
+                journal.TransitionBefore = before.SemanticHash;
+                journal.TransitionAfter = GmodAddonStateStore.ComputeSemanticHash(
+                    disabled.Except(active, StringComparer.Ordinal).Concat(next));
                 SaveTrialJournal(journal, replace: wasActive);
                 trialActive = true;
             }
@@ -211,6 +221,7 @@ public partial class AddonManager
     private void CheckTrialSafety()
     {
         if (configuration.PendingGamRuntimeWrite != null || configuration.PendingRuntimeApplyRequired ||
+            configuration.PathState.PendingMembershipApply != null ||
             runtimeApplyRequiredWhileQueueUnavailable ||
             (PendingChangeCountProvider != null && PendingChangeCountProvider() != 0) ||
             (PendingApplyInProgressProvider != null && PendingApplyInProgressProvider() != false) ||
@@ -304,6 +315,8 @@ public partial class AddonManager
         public string[] OriginalDisabled { get; set; } = null!;
         public string[] Active { get; set; } = null!;
         public string[]? Next { get; set; }
+        public string? TransitionBefore { get; set; }
+        public string? TransitionAfter { get; set; }
 
         public HashSet<string> ResolveActive(HashSet<string> disabled)
         {
@@ -311,11 +324,12 @@ public partial class AddonManager
             if (Next == null)
                 return active;
 
-            var observed = new HashSet<string>(Active.Concat(Next).Where(disabled.Contains),
-                StringComparer.Ordinal);
-            if (!observed.SetEquals(active) && !observed.SetEquals(Next))
-                throw new InvalidDataException("GMod settings conflict with the interrupted addon trial.");
-            return observed;
+            // A journal saved before replace does not prove we own a later manual OFF.
+            // Recover an interrupted transition only if the complete state matches one side.
+            var actual = GmodAddonStateStore.ComputeSemanticHash(disabled);
+            if (actual == TransitionBefore) return active;
+            if (actual == TransitionAfter) return new HashSet<string>(Next, StringComparer.Ordinal);
+            throw new InvalidDataException("GMod settings conflict with the interrupted addon trial.");
         }
     }
 }

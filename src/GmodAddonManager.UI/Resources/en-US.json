@@ -1,4 +1,7 @@
 {
+  "Trials.Resume": "Retry recovery…",
+  "Trials.Locked": "Editing is paused while temporary settings remain. Close GMod and restore them. Check the original game path if it has changed.",
+  "Trials.Defer": "Close and recover later",
   "Environment.NoChange": "All subscriptions in common already have the recorded on/off settings.",
   "Environment.AddedLater": "Keep new subscription",
   "Environment.RestoreOff": "Turn off",

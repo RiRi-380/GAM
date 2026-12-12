@@ -207,9 +207,9 @@ namespace GmodAddonManager.Core.Models
         [JsonProperty("stateStorePath")]
         public string StateStorePath { get; set; } = string.Empty;
 
-        // Snapshot restores do not represent a change to the desired asset configuration.
-        [JsonProperty("isEnvironmentRestore", DefaultValueHandling = DefaultValueHandling.Ignore)]
-        public bool IsEnvironmentRestore { get; set; }
+        // A confirmed one-time action must never be retried as a full asset apply.
+        [JsonProperty("isOneTimeApply", DefaultValueHandling = DefaultValueHandling.Ignore)]
+        public bool IsOneTimeApply { get; set; }
 
         /// <summary>
         /// Durable fail-closed latch. Once an unresolved GAM write and the

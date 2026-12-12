@@ -492,6 +492,9 @@ public sealed class AddonOrganizationTests : IDisposable
         using var window = new MainWindow { WindowState = WindowState.Normal, Width = 680, Height = 800 };
         // Attach after opening to skip the real startup scan and update check.
         window.Show();
+        // Finish activation before attaching the synthetic inventory. Otherwise the
+        // delayed activation refresh can replace test memberships with the empty ACF.
+        await Task.Delay(250);
         window.DataContext = main;
         var previousHandler = ViewModelLocator.ErrorHandler;
         ViewModelLocator.ErrorHandler = errorHandler;

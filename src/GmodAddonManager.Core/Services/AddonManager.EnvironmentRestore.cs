@@ -10,7 +10,8 @@ namespace GmodAddonManager.Core.Services;
 public partial class AddonManager
 {
     private bool CanRestoreEnvironment() =>
-        !IsGmodCurrentlyRunning() && !HasActiveTrial && configuration.PendingGamRuntimeWrite == null &&
+        !TrialGameRunning && !HasActiveTrial && configuration.PendingGamRuntimeWrite == null &&
+        configuration.PathState.PendingMembershipApply == null && !runtimeApplyRequiredWhileQueueUnavailable &&
         !configuration.PendingRuntimeApplyRequired && PendingApplyInProgressProvider?.Invoke() != true &&
         GetPendingChangeCount().GetValueOrDefault() == 0;
 
@@ -38,7 +39,7 @@ public partial class AddonManager
             saveBefore(current);
             bool StillCurrent()
             {
-                if (IsGmodCurrentlyRunning() || HasActiveTrial || configuration.PendingRuntimeApplyRequired ||
+                if (TrialGameRunning || HasActiveTrial || configuration.PendingRuntimeApplyRequired ||
                     GetPendingChangeCount().GetValueOrDefault() > 0)
                     return false;
                 var snapshot = GetWorkshopSnapshotFromCache();

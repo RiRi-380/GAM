@@ -496,7 +496,7 @@ namespace GmodAddonManager.Core.Services
             if (matchesPrevious)
             {
                 // An interrupted one-off restore must not enqueue the user's asset rules.
-                if (pending.IsEnvironmentRestore)
+                if (pending.IsOneTimeApply)
                 {
                     configuration.PendingGamRuntimeWrite = null;
                     return PendingGamRuntimeWriteRecovery.Completed;

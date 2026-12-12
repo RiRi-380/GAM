@@ -26,6 +26,34 @@ public sealed partial class AddonManagerWorkflowTests
     }
 
     [Fact]
+    public async Task FailedConfirmedReapplyNeverBecomesAFullApplyAfterRestart()
+    {
+        var store = new GmodAddonStateStore(gmodRootPath);
+        using (var manager = CreateScopedManager())
+        {
+            await manager.InitializeAsync();
+            var set = await manager.SaveSwitchSetAsync("One-off");
+            store.WriteDisabledIds(["100", "999"]);
+            var impact = manager.PreviewSwitchSetRuntime(set.Id);
+            var field = typeof(AddonManager).GetField("gmodAddonStateStore",
+                System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!;
+            var internalStore = (GmodAddonStateStore)field.GetValue(manager)!;
+            internalStore.BeforeMergeCommitForTesting = () => throw new IOException("before replace");
+            Assert.False(await manager.TryApplySwitchSetAsync(set.Id, impact));
+            Assert.True(manager.GetConfiguration().PendingGamRuntimeWrite?.IsOneTimeApply);
+            Assert.True(ReadPendingRuntimeConfiguration().PendingGamRuntimeWrite?.IsOneTimeApply);
+        }
+        store.WriteDisabledIds(["100", "200", "999"]);
+        using var restart = CreateScopedManager();
+        await restart.InitializeAsync();
+        var pending = new PendingChangeManager(restart, appDataPath);
+        await pending.ApplyPendingChangesAsync();
+        Assert.False(pending.HasPendingChanges());
+        Assert.Null(restart.GetConfiguration().PendingGamRuntimeWrite);
+        Assert.Equal(["100", "200", "999"], store.GetDisabledIds().Order());
+    }
+
+    [Fact]
     public async Task SwitchSetWithNoAssetChangesPreviewsManualOverridesAndRejectsStaleApproval()
     {
         using var manager = await CreateInitializedManager();
