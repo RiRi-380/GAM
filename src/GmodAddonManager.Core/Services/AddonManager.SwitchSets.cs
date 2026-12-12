@@ -60,6 +60,8 @@ namespace GmodAddonManager.Core.Services
                 expectedRuntime: expected);
         }
 
+        public bool CanReapplySwitchSetNow => !IsGmodCurrentlyRunning();
+
         public GamImportRuntimeImpact PreviewSwitchSetRuntime(string id)
         {
             var set = configuration.SwitchSets[FindSwitchSetIndex(configuration.SwitchSets, id)];

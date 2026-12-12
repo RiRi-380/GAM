@@ -104,8 +104,13 @@ namespace GmodAddonManager.Core.Services
                 var changed = targets.Where(pair => pair.Key.State != pair.Value).ToList();
                 if (changed.Count == 0)
                 {
-                    if (reconcileUnchanged) await UpdateAddonStatesAsync();
-                    return true;
+                    if (!reconcileUnchanged) return true;
+                    var impact = expectedRuntime ?? PreviewBatchRuntime(targets);
+                    if (!impact.IsKnown) return false;
+                    if (impact.Changes.Count == 0) return true;
+                    var result = await UpdateAddonStatesWithResultAsync(
+                        allowConflictSupersede: true, approvedImportImpact: impact, allowDeferral: false);
+                    return result.Succeeded;
                 }
 
                 var previous = changed.ToDictionary(pair => pair.Key.Id, pair => pair.Key.State, StringComparer.Ordinal);

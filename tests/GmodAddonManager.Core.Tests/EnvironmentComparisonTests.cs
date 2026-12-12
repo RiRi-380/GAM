@@ -38,6 +38,31 @@ public sealed partial class AddonManagerWorkflowTests
     }
 
     [Fact]
+    public async Task EnvironmentTreatsZeroTimestampsAsUnknownAndUsesValidMetadata()
+    {
+        using var manager = await CreateInitializedManager();
+        AddKnownAddon(manager, "100");
+        AddKnownAddon(manager, "200");
+        var date = new DateTime(2026, 12, 1, 0, 0, 0, DateTimeKind.Utc);
+        manager.GetConfiguration().AddonMetadata["100"].WorkshopUpdatedAtUtc = date;
+        manager.GetConfiguration().AddonMetadata["200"].WorkshopUpdatedAtUtc = DateTime.UnixEpoch;
+        File.WriteAllText(workshopManifestPath, """
+            "AppWorkshop" {
+                "WorkshopItemDetails" {
+                    "100" { "timeupdated" "0" "subscribedby" "101" }
+                    "200" { "timeupdated" "0" "subscribedby" "101" }
+                }
+                "WorkshopItemsInstalled" { "100" { "size" "1" } "200" { "size" "1" } }
+            }
+            """);
+        var environment = manager.ReadAddonEnvironment();
+        Assert.Equal(date, environment.Enabled["100"]);
+        Assert.Null(environment.Enabled["200"]);
+        Assert.Contains(environment.Compare(environment.Enabled),
+            d => d.Id == "200" && d.Difference == EnvironmentDifference.DateUnknown);
+    }
+
+    [Fact]
     public async Task EnvironmentSeparatesNewSubscriptionUpdateUnknownAndPendingDownload()
     {
         using var manager = await CreateInitializedManager();

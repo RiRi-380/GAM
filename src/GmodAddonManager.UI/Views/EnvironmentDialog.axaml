@@ -12,7 +12,7 @@
                 <TextBlock Text="{loc:Localize Environment.Source}" FontSize="18" FontWeight="SemiBold"/>
                 <TextBlock Name="CurrentSummary" TextWrapping="Wrap" Opacity="0.85"/>
             </StackPanel>
-            <Button Grid.Column="1" Content="{loc:Localize Environment.Refresh}" Click="OnRefresh"/>
+            <Button x:Name="RefreshButton" Grid.Column="1" Content="{loc:Localize Environment.Refresh}" Click="OnRefresh"/>
         </Grid>
         <Border Grid.Row="1" Padding="12" CornerRadius="8" Background="#192D40">
             <Grid ColumnDefinitions="*,Auto" RowDefinitions="Auto,Auto" RowSpacing="7" ColumnSpacing="8">

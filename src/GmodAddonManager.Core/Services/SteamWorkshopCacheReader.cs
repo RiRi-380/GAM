@@ -323,7 +323,8 @@ namespace GmodAddonManager.Core.Services
                 }
 
                 var timeUpdated = ReadStringField(item.Body, "timeupdated");
-                if (long.TryParse(timeUpdated, out var timestamp))
+                if (long.TryParse(timeUpdated, out var timestamp) && timestamp > 0 &&
+                    timestamp <= DateTimeOffset.MaxValue.ToUnixTimeSeconds())
                 {
                     info.TimeUpdated = DateTimeOffset
                         .FromUnixTimeSeconds(timestamp)

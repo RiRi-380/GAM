@@ -93,6 +93,33 @@ public sealed class EnvironmentDialogTests : IDisposable
     }
 
     [AvaloniaFact]
+    public async Task MissingCurrentStateDoesNotReportZeroDifferences()
+    {
+        using var manager = await CreateManager();
+        new EnvironmentHistory(manager.GetManagerPath()).Save("Scene", manager.ReadAddonEnvironment());
+        var dialog = new EnvironmentDialog(manager);
+        dialog.Show();
+        try
+        {
+            await Ready(dialog);
+            Assert.Single(dialog.FindControl<ListBox>("Results")!.Items);
+            var path = Path.Combine(root, "appworkshop_4000.acf");
+            File.Move(path, path + ".offline");
+            Click(dialog, "RefreshButton");
+            await Ready(dialog);
+            Assert.Empty(dialog.FindControl<ListBox>("Results")!.Items);
+            Assert.False(dialog.FindControl<ComboBox>("Filter")!.IsVisible);
+            Assert.DoesNotContain("0", dialog.FindControl<TextBlock>("Status")!.Text!);
+            File.Move(path + ".offline", path);
+            Click(dialog, "RefreshButton");
+            await Ready(dialog);
+            Assert.Single(dialog.FindControl<ListBox>("Results")!.Items);
+            Assert.True(dialog.FindControl<ComboBox>("Filter")!.IsVisible);
+        }
+        finally { dialog.Close(); }
+    }
+
+    [AvaloniaFact]
     public async Task OneDamagedHistoryFileCannotHideOtherRecordsOrLoadPathsFromNames()
     {
         using var manager = await CreateManager();

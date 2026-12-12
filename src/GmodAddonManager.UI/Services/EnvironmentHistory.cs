@@ -112,6 +112,7 @@ internal sealed class EnvironmentHistory(string profile)
         foreach (var item in root.GetProperty("enabled").EnumerateObject())
         {
             DateTime? date = item.Value.ValueKind == JsonValueKind.Null ? null : item.Value.GetDateTime();
+            if (date <= DateTime.UnixEpoch) date = null;
             if (!ValidId(item.Name) || entries.Count >= MaxEntries ||
                 (date.HasValue && date.Value.Kind != DateTimeKind.Utc) || !entries.TryAdd(item.Name, date))
                 throw new InvalidDataException("Invalid Workshop ID or timestamp.");

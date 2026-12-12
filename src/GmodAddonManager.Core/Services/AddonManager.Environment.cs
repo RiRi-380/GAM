@@ -39,11 +39,13 @@ public partial class AddonManager
         {
             configuration.AddonMetadata.TryGetValue(id, out var metadata);
             changes.TryGetValue(id, out var cached);
-            var updated = cached?.TimeUpdated ?? metadata?.WorkshopUpdatedAtUtc;
+            var updated = cached?.TimeUpdated;
+            if (!updated.HasValue || updated <= DateTime.UnixEpoch)
+                updated = metadata?.WorkshopUpdatedAtUtc;
             var title = string.IsNullOrWhiteSpace(metadata?.Title) ? cached?.Title : metadata!.Title;
             items.Add(id, new EnvironmentAddon(id, title ?? string.Empty,
                 !disabled.Contains(id), desired[id], installed.Contains(id),
-                updated.HasValue ? NormalizeWorkshopTimestampUtc(updated.Value) : (DateTime?)null));
+                updated > DateTime.UnixEpoch ? NormalizeWorkshopTimestampUtc(updated.Value) : (DateTime?)null));
         }
         return new AddonEnvironment(mount.ObservedAtUtc, items);
     }

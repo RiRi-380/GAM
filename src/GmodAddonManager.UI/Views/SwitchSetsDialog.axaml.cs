@@ -120,14 +120,17 @@ public partial class SwitchSetsDialog : Window
             return;
         }
 
+        if (!impact.IsKnown || !manager.CanReapplySwitchSetNow)
+        {
+            Feedback.Text = L.Get(!impact.IsKnown ? "SwitchSets.UnknownRuntime" : "SwitchSets.CloseGame");
+            return;
+        }
         applying = set;
         approval = impact;
         Rows.IsEnabled = Editor.IsVisible = false;
         ApplyPrompt.IsVisible = true;
-        ApplyMessage.Text = impact.IsKnown
-            ? L.Format("SwitchSets.RuntimeOnly", impact.Changes.Values.Count(value => value),
-                impact.Changes.Values.Count(value => !value))
-            : L.Get("SwitchSets.UnknownRuntime");
+        ApplyMessage.Text = L.Format("SwitchSets.RuntimeOnly", impact.Changes.Values.Count(value => value),
+            impact.Changes.Values.Count(value => !value));
     }
 
     private void OnCancelApply(object? sender, RoutedEventArgs args) => ResetApply();

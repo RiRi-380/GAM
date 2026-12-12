@@ -43,6 +43,7 @@ public partial class EnvironmentDialog : Window
         {
             var selected = select ?? (References.SelectedItem as EnvironmentRecord)?.Id;
             current = null;
+            Render();
             CurrentSummary.Text = L.Get("Environment.Loading");
             ResetDelete();
             await ReloadHistoryAsync(selected);
@@ -211,12 +212,14 @@ public partial class EnvironmentDialog : Window
         var filters = new List<RowFilter> { new(null, L.Format("Environment.All", rows.Count)) };
         foreach (var group in rows.Where(row => row.Kind != null).GroupBy(row => row.Kind))
             filters.Add(new RowFilter(group.Key, $"{group.First().Label}  ({group.Count()})"));
+        Filter.IsVisible = current != null;
         Filter.ItemsSource = filters;
         Filter.SelectedIndex = 0;
         Results.ItemsSource = rows;
         CopyMissing.Content = L.Get("GamAssetFile.CopyMissingIds");
         CopyMissing.SetIds(rows.Where(r => r.Kind == EnvironmentDifference.NotSubscribed).Select(r => r.Id).ToArray());
-        Status.Text = reference == null ? L.Get("Environment.CurrentOnly") :
+        Status.Text = current == null ? L.Get("Environment.CannotCompare") :
+            reference == null ? L.Get("Environment.CurrentOnly") :
             L.Format("Environment.Compared", rows.Count(r => r.Kind is not (EnvironmentDifference.Same or
                 EnvironmentDifference.DateUnknown)), rows.Count(r => r.Kind == EnvironmentDifference.DateUnknown));
     }
@@ -258,6 +261,7 @@ public partial class EnvironmentDialog : Window
         catch (Exception ex)
         {
             SafeFileLogger.TryLogException("EnvironmentDialog", ex);
+            if (current == null) Render();
             Notice.Text = L.Get("Environment.Failed");
         }
         finally

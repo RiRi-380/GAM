@@ -10587,7 +10587,8 @@ namespace GmodAddonManager.Core.Services
         internal async Task<RuntimeApplyAttemptResult> UpdateAddonStatesWithResultAsync(
             IProgress<(int current, int total)>? progress = null,
             bool allowConflictSupersede = false,
-            GamImportRuntimeImpact? approvedImportImpact = null)
+            GamImportRuntimeImpact? approvedImportImpact = null,
+            bool allowDeferral = true)
         {
             // Capture before the first await and the running check. A later
             // enqueue may carry a newer intent even when timestamps coincide.
@@ -10603,7 +10604,11 @@ namespace GmodAddonManager.Core.Services
                     return new RuntimeApplyAttemptResult(false, GamImportImpactChangedFailureCode);
                 }
 
-                if (DeferRuntimeApplyIfGmodRunning(allowConflictSupersede))
+                // A confirmed runtime-only action must never become a future full-profile apply.
+                if (!allowDeferral && IsGmodCurrentlyRunning())
+                    return new RuntimeApplyAttemptResult(false, "gmod_running");
+
+                if (allowDeferral && DeferRuntimeApplyIfGmodRunning(allowConflictSupersede))
                 {
                     return new RuntimeApplyAttemptResult(
                         succeeded: false,

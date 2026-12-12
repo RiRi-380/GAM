@@ -5,6 +5,26 @@ namespace GmodAddonManager.Core.Tests;
 
 public sealed partial class AddonManagerWorkflowTests
 {
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task ReapplyingAnUnchangedSetNeverQueuesAFullWriteDuringPlay(bool manualOff)
+    {
+        using var manager = await CreateInitializedManager();
+        var pending = new PendingChangeManager(manager, manager.GetManagerPath());
+        var set = await manager.SaveSwitchSetAsync("Scene");
+        manager.GmodRunningProvider = () => true;
+        var store = new GmodAddonStateStore(gmodRootPath);
+        if (manualOff) store.WriteDisabledIds(["100", "999"]);
+        var preview = manager.PreviewSwitchSetRuntime(set.Id);
+        Assert.Equal(!manualOff, await manager.TryApplySwitchSetAsync(set.Id, preview));
+        Assert.False(pending.HasPendingChanges());
+        store.WriteDisabledIds(["100", "200", "999"]);
+        manager.GmodRunningProvider = () => false;
+        await pending.ApplyPendingChangesAsync();
+        Assert.Contains("200", store.GetDisabledIds());
+    }
+
     [Fact]
     public async Task SwitchSetWithNoAssetChangesPreviewsManualOverridesAndRejectsStaleApproval()
     {

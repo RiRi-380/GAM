@@ -1,4 +1,6 @@
 {
+  "SwitchSets.CloseGame": "現在の設定に再適用するには、GModを終了してから差分を確認してください。",
+  "Environment.CannotCompare": "現在の構成を取得できないため、比較できません。",
   "Environment.Extracted": "「{0}」に{1}件を保存しました。アセットは無効です。",
   "Environment.ExtractHint": "保存時の有効IDから無効の固定アセットを新規作成します。GMod設定は変えません。",
   "Environment.Extract": "固定アセット化",
@@ -35,7 +37,7 @@
   "Environment.Refresh": "再読み込み",
   "Environment.Source": "GMod設定で有効なアドオン",
   "Environment.Title": "構成の記録と比較",
-  "SwitchSets.UnknownRuntime": "アセットの変更はありません。現在のGMod設定との差を確認できません。再適用すると手動変更が上書きされる場合があります。",
+  "SwitchSets.UnknownRuntime": "GModの設定との差を確認できないため、再適用を中止しました。",
   "SwitchSets.RuntimeOnly": "アセットの変更はありません。現在のGMod設定は有効へ{0}件、無効へ{1}件変わります。手動変更はUndoで復元できません。",
   "SwitchSets.Reapply": "GModに再適用",
   "StartupPathRecovery.LaterHint.Manual": "「あとで」を選ぶと、今回は現在使用中の場所で続行します。次回起動時の設定もそのままです。",
