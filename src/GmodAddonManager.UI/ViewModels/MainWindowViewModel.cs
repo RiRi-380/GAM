@@ -67,6 +67,7 @@ public sealed class MainWindowViewModel : ViewModelBase, IDisposable
         assetListViewModel = new AssetListViewModel(
             addonManager, pendingChangeManager, processWatcher, initialSettings);
         addonGridViewModel = new AddonGridViewModel(addonManager, pendingChangeManager, processWatcher);
+        addonGridViewModel.SubscriptionCountRefreshed += OnSubscriptionCountRefreshed;
         statusBarViewModel = new StatusBarViewModel(
             processWatcher, pendingChangeManager);
         
@@ -515,8 +516,12 @@ public sealed class MainWindowViewModel : ViewModelBase, IDisposable
         return $"{len:0.##} {sizes[order]}";
     }
 
+    private void OnSubscriptionCountRefreshed(int count) =>
+        AssetListViewModel.GetAssetById(SystemAssetDefinitions.SubscribeId)?.RefreshSubscriptionCount(count);
+
     public void Dispose()
     {
+        addonGridViewModel.SubscriptionCountRefreshed -= OnSubscriptionCountRefreshed;
         statusBarViewModel.PendingChangesApplied -= OnPendingChangesApplied;
         subscriptions.Dispose();
         assetListViewModel?.Dispose();

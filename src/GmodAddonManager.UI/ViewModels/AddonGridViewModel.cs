@@ -56,7 +56,8 @@ public sealed class AddonGridViewModel : ViewModelBase, IDisposable
     private bool isSelectionMode;
     private bool hasSelectedAddons;
     private int addonFilterIndex = 0; // 0=All, 1=Enabled, 2=Disabled/Excluded
-    private HashSet<string> currentSubscribedAddonIds = new(StringComparer.Ordinal);
+    private readonly HashSet<string> currentSubscribedAddonIds = new(StringComparer.Ordinal);
+    internal event Action<int>? SubscriptionCountRefreshed;
     private DashboardViewModel? dashboardViewModel;
     private bool enableBackgroundTitleUpdates;
     private bool enableBackgroundAddonPreload;
@@ -1329,7 +1330,7 @@ public sealed class AddonGridViewModel : ViewModelBase, IDisposable
             cancellationToken);
 
         var sortedAddons = addonSortService.Sort(addonList, sortOptions).ToList();
-        return new PreparedAddonInventory(sortedAddons, subscribedAddonIds);
+        return new PreparedAddonInventory(sortedAddons);
     }
 
     private void ApplyPreparedAddonInventory(PreparedAddonInventory inventory)
@@ -1338,7 +1339,6 @@ public sealed class AddonGridViewModel : ViewModelBase, IDisposable
         var existingViewModels = AllAddons.ToDictionary(vm => vm.AddonId, vm => vm);
         var reusedAddonIds = new HashSet<string>(StringComparer.Ordinal);
 
-        currentSubscribedAddonIds = inventory.SubscribedAddonIds;
         foreach (var addon in inventory.Addons)
         {
             if (existingViewModels.TryGetValue(addon.Id, out var existingVm) &&
@@ -1388,20 +1388,7 @@ public sealed class AddonGridViewModel : ViewModelBase, IDisposable
         QueueMetadataSupplement();
     }
 
-    private sealed class PreparedAddonInventory
-    {
-        public PreparedAddonInventory(
-            IReadOnlyList<WorkshopAddon> addons,
-            HashSet<string> subscribedAddonIds)
-        {
-            Addons = addons;
-            SubscribedAddonIds = subscribedAddonIds;
-        }
-
-        public IReadOnlyList<WorkshopAddon> Addons { get; }
-
-        public HashSet<string> SubscribedAddonIds { get; }
-    }
+    private sealed record PreparedAddonInventory(IReadOnlyList<WorkshopAddon> Addons);
 
     public void ApplyFilter() => ApplyFilter(runtimeSnapshot: null, changedMembershipIds: null);
 
@@ -1517,9 +1504,14 @@ public sealed class AddonGridViewModel : ViewModelBase, IDisposable
                 else
                 {
                     IReadOnlyCollection<string> assetAddonIds =
-                        CurrentAsset.Id == "subscribe-system-asset"
+                        CurrentAsset.IsSubscribeAsset
                             ? Array.Empty<string>()
                             : GetPresentedMembers(CurrentAsset);
+                    // A retained unavailable reference can be resubscribed before its payload returns.
+                    if (CurrentAsset.IsSubscribeAsset)
+                    {
+                        query = query.Where(addon => addon.IsLocal || addon.IsAvailable);
+                    }
                     query = query.Where(addon => MatchesAssetMembership(
                         CurrentAsset.Id,
                         assetAddonIds,
@@ -2651,6 +2643,15 @@ public sealed class AddonGridViewModel : ViewModelBase, IDisposable
 
     private void RefreshRuntimeStates(RuntimeStatePresentation snapshot)
     {
+        // Activation refreshes membership without rescanning payloads. Count even
+        // subscriptions without a card, using the same snapshot as open details.
+        currentSubscribedAddonIds.Clear();
+        foreach (var (id, state) in snapshot.Resolved)
+        {
+            if (state.IsSubscribed) currentSubscribedAddonIds.Add(id);
+        }
+        SubscriptionCountRefreshed?.Invoke(currentSubscribedAddonIds.Count);
+
         foreach (var addon in AllAddons)
         {
             if (!snapshot.Resolved.TryGetValue(addon.AddonId, out var resolved))

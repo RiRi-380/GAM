@@ -143,33 +143,136 @@ public sealed class AddonOrganizationTests : IDisposable
         Assert.True(restored.IsFavorite);
     }
 
-    [AvaloniaFact]
-    public Task FailedSaveRestoresTheStarAndThePersistedModel() =>
-        WithWindowAsync(async (window, main, manager) =>
+    [AvaloniaTheory]
+    [InlineData(0, false)]
+    [InlineData(1, true)]
+    public async Task FailedSaveRestoresTheStarAndThePersistedModelAndReportsOnce(int index, bool original)
+    {
+        var errors = new RecordingErrorHandler();
+        await WithWindowAsync(async (window, main, manager) =>
         {
             var grid = main.AddonGridViewModel;
-            var addon = grid.AllAddons[0];
+            var addon = grid.AllAddons[index];
             var star = await OpenFavoriteAsync(window, grid, addon);
-            var finished = false;
-            using var spy = addon.ToggleFavoriteCommand.Subscribe(_ => finished = true);
+            var executions = 0;
+            using var spy = addon.ToggleFavoriteCommand.Subscribe(_ => executions++);
             await manager.SaveConfigurationImmediatelyAsync();
+            Assert.Equal(original, ReadFavorite(manager, addon.AddonId));
             var path = Path.Combine(manager.GetManagerPath(), "config.json");
             File.Move(path, path + ".original");
             Directory.CreateDirectory(path);
             try
             {
                 await ClickAsync(window, star);
-                await WaitForAsync(() => finished);
-                Assert.False(star.IsChecked);
-                Assert.False(addon.IsFavorite);
-                Assert.False(manager.GetConfiguration().AddonMetadata[addon.AddonId].IsFavorite);
+                await WaitForAsync(() => executions > 0 && star.IsEffectivelyEnabled);
+                Assert.Equal(1, executions);
+                Assert.Equal(original, star.IsChecked);
+                Assert.Equal(original, addon.IsFavorite);
+                Assert.Equal(original, addon.SortSource.IsFavorite);
+                Assert.Equal(original, manager.GetConfiguration().AddonMetadata[addon.AddonId].IsFavorite);
+                Assert.Equal("Failed to save configuration", Assert.Single(errors.Contexts));
             }
             finally
             {
                 Directory.Delete(path);
                 File.Move(path + ".original", path);
             }
-        });
+        }, errorHandler: errors);
+    }
+
+    [AvaloniaFact]
+    public async Task MissingMetadataReportsOnceBeforeSaveAndRestoresTheStar()
+    {
+        var errors = new RecordingErrorHandler();
+        await WithWindowAsync(async (window, main, manager) =>
+        {
+            var grid = main.AddonGridViewModel;
+            var addon = grid.AllAddons[0];
+            var star = await OpenFavoriteAsync(window, grid, addon);
+            Assert.True(manager.GetConfiguration().AddonMetadata.Remove(addon.AddonId));
+            var completed = false;
+            using var spy = addon.ToggleFavoriteCommand.Subscribe(_ => completed = true);
+            await ClickAsync(window, star);
+            await WaitForAsync(() => completed);
+            Assert.False(star.IsChecked);
+            Assert.False(addon.IsFavorite);
+            Assert.False(addon.SortSource.IsFavorite);
+            Assert.Equal("AddonItemViewModel.ToggleFavoriteAsync", Assert.Single(errors.Contexts));
+        }, errorHandler: errors);
+    }
+
+    private sealed class RecordingErrorHandler() : UIErrorHandler(new DialogService())
+    {
+        public List<string> Contexts { get; } = [];
+        public override void HandleError(Exception ex, string context, ErrorSeverity severity = ErrorSeverity.Error) =>
+            Contexts.Add(context);
+        public override void HandleInfo(string message, string context) { }
+        public override void HandleWarning(string message, string context) { }
+    }
+
+    [AvaloniaFact]
+    public Task ActivationAndMembershipRefreshKeepSubscribeCountsFiltersAndOpenDetailsTogether() =>
+        WithWindowAsync(async (window, main, manager) =>
+        {
+            LocalizationManager.Instance.ChangeLanguage("en-US");
+            var grid = main.AddonGridViewModel;
+            var subscribe = main.AssetListViewModel.GetAssetById(SystemAssetDefinitions.SubscribeId)!;
+            Assert.Same(subscribe, grid.CurrentAsset);
+            Assert.True(grid.ShowOnlyAssetAddons);
+            var inventory = grid.AllAddons;
+            var alpha = inventory[0];
+            var bravo = inventory[1];
+            var retained = new AddonItemViewModel(
+                new WorkshopAddon { Id = "test-retained", IsAvailable = false }, manager);
+            Assert.False(retained.HasWorkshopId);
+            var launches = 0;
+            using var spy = retained.OpenWorkshopCommand.Subscribe(_ => launches++);
+            inventory.Add(retained);
+            grid.SelectedAddon = alpha;
+
+            bool HasSubscribeLink() => window.GetVisualDescendants().OfType<Button>().Any(button =>
+                button.DataContext is AddonAssetMembership row && row.AssetId == subscribe.Id);
+
+            PresentSubscriptions(grid, manager, alpha.AddonId, bravo.AddonId, retained.AddonId, "test-no-payload");
+            Assert.Equal(2, grid.FilteredAddonsCount);
+            Assert.DoesNotContain(retained, grid.FilteredAddons);
+            Assert.Equal("(Available 2 / Subscribed 4)", grid.AddonCountDisplay);
+            Assert.Equal(4, subscribe.AddonCount);
+            Assert.Equal(L.Format("AddonGrid.UnorganizedOnly", 2), grid.UnorganizedFilterText);
+            await WaitForAsync(HasSubscribeLink);
+
+            grid.ShowUnorganizedOnly = true;
+            PresentSubscriptions(grid, manager, bravo.AddonId);
+            Assert.Same(bravo, Assert.Single(grid.FilteredAddons));
+            Assert.Equal("(Available 1 / Subscribed 1)", grid.AddonCountDisplay);
+            Assert.Equal(1, subscribe.AddonCount);
+            Assert.Equal(L.Format("AddonGrid.UnorganizedOnly", 1), grid.UnorganizedFilterText);
+            Assert.Same(alpha, grid.SelectedAddon);
+            Assert.Empty(alpha.AssetMemberships);
+            await WaitForAsync(() => !HasSubscribeLink());
+            grid.ShowUnorganizedOnly = false;
+            Assert.Same(bravo, Assert.Single(grid.FilteredAddons));
+            grid.SelectedAddon = bravo;
+            await WaitForAsync(HasSubscribeLink);
+
+            // The isolated profile's real Workshop manifest is empty on activation.
+            await main.RefreshActualStateFromRuntimeAsync();
+            Assert.Same(inventory, grid.AllAddons);
+            Assert.Empty(grid.FilteredAddons);
+            Assert.Empty(bravo.AssetMemberships);
+            await WaitForAsync(() => !HasSubscribeLink());
+            Assert.Equal("(Available 0 / Subscribed 0)", grid.AddonCountDisplay);
+            Assert.Equal(0, subscribe.AddonCount);
+            Assert.Equal(L.Format("AddonGrid.UnorganizedOnly", 0), grid.UnorganizedFilterText);
+
+            grid.SelectedAddon = alpha;
+            PresentSubscriptions(grid, manager, alpha.AddonId);
+            Assert.Same(alpha, Assert.Single(grid.FilteredAddons));
+            Assert.Equal("(Available 1 / Subscribed 1)", grid.AddonCountDisplay);
+            Assert.Equal(1, subscribe.AddonCount);
+            await WaitForAsync(HasSubscribeLink);
+            Assert.Equal(0, launches);
+        }, initializeInventory: true);
 
     [AvaloniaFact]
     public Task UnorganizedIntersectsOtherFiltersAndTracksCommittedManualMembershipOnly() =>
@@ -293,6 +396,19 @@ public sealed class AddonOrganizationTests : IDisposable
                 return button;
             }
             var link = FindLink(excluded.Id);
+            Assert.Contains(window.GetVisualDescendants().OfType<Button>(),
+                button => button.Name == "CloseDetailsButton" && button.IsFocused);
+            void Tab(RawInputModifiers modifiers = RawInputModifiers.None)
+            {
+                window.KeyPressQwerty(PhysicalKey.Tab, modifiers);
+                window.KeyReleaseQwerty(PhysicalKey.Tab, modifiers);
+            }
+            for (var step = 0; step < 5 && !link.IsFocused; step++) Tab();
+            Assert.True(link.IsFocused);
+            Tab();
+            Assert.True(FindLink(addon.AssetMemberships[1].AssetId).IsFocused);
+            Tab(RawInputModifiers.Shift);
+            Assert.True(link.IsFocused);
             Assert.Contains(link.GetVisualDescendants().OfType<TextBlock>(), text => text.Text == excludedLabel);
             Assert.Contains(link.GetVisualDescendants().OfType<TextBlock>(), text => text.Text == excluded.Name);
             Assert.InRange(link.Bounds.Width, 1, 400);
@@ -328,7 +444,7 @@ public sealed class AddonOrganizationTests : IDisposable
         grid.RefreshAfterMembershipChange(new AddonGridViewModel.RuntimeStatePresentation(resolved, actual, false), ids);
     }
 
-    private AddonManager CreateManager()
+    private AddonManager CreateManager(UIErrorHandler? errorHandler = null)
     {
         var workshop = Directory.CreateDirectory(Path.Combine(root, "workshop", "content", "4000"));
         var gmod = Path.Combine(root, "gmod");
@@ -337,6 +453,7 @@ public sealed class AddonOrganizationTests : IDisposable
         File.WriteAllText(manifest, """ "AppWorkshop" { "WorkshopItemDetails" {} "WorkshopItemsInstalled" {} } """);
         return new AddonManager(new AddonManagerOptions
         {
+            ErrorHandler = errorHandler,
             CustomWorkshopPath = workshop.FullName,
             CustomGmodInstallPath = gmod,
             CustomAppDataPath = Path.Combine(root, "profile"),
@@ -347,9 +464,9 @@ public sealed class AddonOrganizationTests : IDisposable
     }
 
     private async Task WithWindowAsync(Func<MainWindow, MainWindowViewModel, AddonManager, Task> check,
-        bool initializeInventory = false)
+        bool initializeInventory = false, UIErrorHandler? errorHandler = null)
     {
-        using var manager = CreateManager();
+        using var manager = CreateManager(errorHandler);
         await manager.InitializeAsync();
         using var watcher = new GmodProcessWatcher();
         var pending = new PendingChangeManager(manager, manager.GetManagerPath());
@@ -376,6 +493,8 @@ public sealed class AddonOrganizationTests : IDisposable
         // Attach after opening to skip the real startup scan and update check.
         window.Show();
         window.DataContext = main;
+        var previousHandler = ViewModelLocator.ErrorHandler;
+        ViewModelLocator.ErrorHandler = errorHandler;
         try
         {
             await Task.Delay(350);
@@ -385,6 +504,7 @@ public sealed class AddonOrganizationTests : IDisposable
         finally
         {
             window.Close();
+            ViewModelLocator.ErrorHandler = previousHandler;
             ViewModelLocator.AssetListViewModel = previousList;
             ViewModelLocator.AddonGridViewModel = previousGrid;
             LocalizationManager.Instance.ChangeLanguage(previousLanguage);

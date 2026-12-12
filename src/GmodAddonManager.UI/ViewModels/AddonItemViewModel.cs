@@ -1561,16 +1561,20 @@ public sealed class AddonItemViewModel : ViewModelBase, IDisposable
         }
         catch (Exception ex)
         {
-            // Keep UI/model state consistent when persistence fails.
+            // Persistence errors are already reported by AddonManager. Only the
+            // missing-metadata failure originates here, before any save attempt.
             IsFavorite = previousFavorite;
             addon.IsFavorite = previousFavorite;
             if (metadata != null)
             {
                 metadata.IsFavorite = previousSavedFavorite;
             }
+            else
+            {
+                (ViewModelLocator.ErrorHandler as UIErrorHandler)?.HandleError(ex, "AddonItemViewModel.ToggleFavoriteAsync");
+            }
 
             SafeFileLogger.TryLogException($"AddonItemViewModel.ToggleFavoriteAsync(AddonId={AddonId})", ex);
-            (ViewModelLocator.ErrorHandler as UIErrorHandler)?.HandleError(ex, "AddonItemViewModel.ToggleFavoriteAsync");
             return;
         }
 

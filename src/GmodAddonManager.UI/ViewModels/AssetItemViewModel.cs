@@ -841,6 +841,14 @@ public class AssetItemViewModel : ViewModelBase, IDisposable
 
 
 
+    internal void RefreshSubscriptionCount(int count)
+    {
+        if (IsSubscribeAsset && AddonCount != count)
+        {
+            AddonCount = count;
+        }
+    }
+
     private void UpdateAddonCount()
 
     {
