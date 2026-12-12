@@ -138,6 +138,54 @@ public sealed class EnvironmentDialogTests : IDisposable
     }
 
     [AvaloniaFact]
+    public async Task LocalRestoreShowsBothDirectionsAndSupportsReturningToTheSavedBackup()
+    {
+        using var manager = await CreateManager();
+        var history = new EnvironmentHistory(manager.GetManagerPath());
+        var first = history.Save("Scene", manager.ReadAddonEnvironment());
+        Assert.Equal(["200"], first.Disabled);
+        var store = new GmodAddonStateStore(manager.GmodInstallPath!);
+        store.WriteDisabledIds(["100", "999"]);
+        var dialog = new EnvironmentDialog(manager);
+        dialog.Show();
+        try
+        {
+            await Ready(dialog);
+            Click(dialog, "RequestRestore");
+            await Ready(dialog);
+            var rows = dialog.FindControl<ListBox>("Results")!.Items.Cast<EnvironmentRow>().ToArray();
+            Assert.Contains(rows, row => row.Id == "100" && row.Kind == EnvironmentDifference.RestoreOn);
+            Assert.Contains(rows, row => row.Id == "200" && row.Kind == EnvironmentDifference.RestoreOff);
+            Click(dialog, "CancelRestore");
+            await Ready(dialog);
+            Assert.Single(history.List(out _));
+            Assert.Equal(["100", "999"], store.GetDisabledIds().Order());
+            Click(dialog, "RequestRestore");
+            await Ready(dialog);
+            Click(dialog, "ConfirmRestore");
+            await Ready(dialog);
+            Assert.True(dialog.RuntimeChanged);
+            Assert.Equal(["200", "999"], store.GetDisabledIds().Order());
+            var backup = Assert.Single(history.List(out _), r => r.Id != first.Id);
+            Assert.Equal(["100"], backup.Disabled);
+            Assert.Equal(["200"], backup.Enabled.Keys);
+        }
+        finally { dialog.Close(); }
+        dialog = new EnvironmentDialog(manager);
+        dialog.Show();
+        try
+        {
+            await Ready(dialog);
+            Click(dialog, "RequestRestore");
+            await Ready(dialog);
+            Click(dialog, "ConfirmRestore");
+            await Ready(dialog);
+            Assert.Equal(["100", "999"], store.GetDisabledIds().Order());
+        }
+        finally { dialog.Close(); }
+    }
+
+    [AvaloniaFact]
     public async Task MissingCurrentStateDoesNotReportZeroDifferences()
     {
         using var manager = await CreateManager();
@@ -208,6 +256,7 @@ public sealed class EnvironmentDialogTests : IDisposable
             Assert.Contains(rows, row => row.Id == "200" && row.Kind == EnvironmentDifference.Extra);
             Assert.False(dialog.FindControl<Button>("DeleteRecord")!.IsEnabled);
             Assert.False(dialog.FindControl<Button>("Extract")!.IsEnabled);
+            Assert.False(dialog.FindControl<Button>("RequestRestore")!.IsVisible);
             Assert.Empty(new EnvironmentHistory(folder).List(out _));
             Assert.Equal(original, File.ReadAllBytes(store.NoMountFilePath));
         }
@@ -243,7 +292,8 @@ public sealed class EnvironmentDialogTests : IDisposable
         Assert.True(button.IsEffectivelyVisible && button.IsEffectivelyEnabled, name);
         var point = button.TranslatePoint(new Point(button.Bounds.Width / 2, button.Bounds.Height / 2), dialog)!.Value;
         var hit = dialog.InputHitTest(point) as Visual;
-        Assert.True(hit == button || hit?.GetVisualAncestors().Contains(button) == true, name);
+        Assert.True(hit == button || hit?.GetVisualAncestors().Contains(button) == true,
+            $"{name} at {point} in {dialog.Bounds}, hit {hit} ({button.Bounds})");
         dialog.MouseDown(point, MouseButton.Left, RawInputModifiers.LeftMouseButton);
         dialog.MouseUp(point, MouseButton.Left, RawInputModifiers.None);
     }

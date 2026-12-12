@@ -1066,7 +1066,7 @@ namespace GmodAddonManager.Core.Services
         {
             // Keep the last real observation until the temporary overlay is gone.
             if (HasActiveTrial)
-                return null;
+                return (null, "addon_trial_active");
 
             var workshopSnapshot = GetWorkshopSnapshotFromCache();
             PendingDownloadCount = workshopSnapshot.SubscribedIds
