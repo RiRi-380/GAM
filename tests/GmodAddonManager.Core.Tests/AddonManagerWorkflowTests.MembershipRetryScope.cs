@@ -25,6 +25,50 @@ public sealed partial class AddonManagerWorkflowTests
         Assert.Null(persisted.PendingGamRuntimeWrite);
     }
 
+    [Theory]
+    [InlineData("smart")]
+    [InlineData("undo")]
+    [InlineData("subscription")]
+    public async Task MembershipRetryScope_InterruptedReplaceRetainsOnlyItsOriginalIds(string change)
+    {
+        var subscription = change == "subscription";
+        var store = new GmodAddonStateStore(gmodRootPath);
+        using (var manager = subscription
+            ? CreateScopedManager() : await SaveMembershipChangeWithInvalidStoreAsync(change))
+        {
+            if (subscription) await SaveNewSubscriptionWithInvalidStoreAsync(manager);
+            var pending = new PendingChangeManager(manager, appDataPath);
+            var field = typeof(AddonManager).GetField("gmodAddonStateStore",
+                System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!;
+            var internalStore = (GmodAddonStateStore)field.GetValue(manager)!;
+            bool interrupted = false;
+            internalStore.BeforeMergeCommitForTesting = () =>
+            {
+                interrupted = true;
+                throw new IOException("interrupted before file replace");
+            };
+            store.WriteDisabledIds(subscription ? ["999"] : ["100", "200", "999"]);
+            if (subscription) await manager.ScanWorkshopFolderAsync();
+            else await manager.ReconcileSmartAssetsAsync();
+            Assert.True(interrupted);
+            Assert.False(pending.HasPendingChanges());
+            var config = ReadPendingRuntimeConfiguration();
+            Assert.True(config.PendingGamRuntimeWrite?.IsOneTimeApply);
+            if (!subscription) Assert.NotNull(config.PathState.PendingMembershipApply);
+        }
+        using var recovered = CreateScopedManager();
+        var writes = ObserveRuntimeWrites(recovered);
+        await recovered.InitializeAsync();
+        var queue = new PendingChangeManager(recovered, appDataPath);
+        await recovered.ScanWorkshopFolderAsync();
+        Assert.False(queue.HasPendingChanges());
+        Assert.Equal(new KeyValuePair<string, bool>(subscription ? "300" : "100", !subscription),
+            Assert.Single(Assert.Single(writes)));
+        Assert.Equal(subscription ? new[] { "300", "999" } : ["200", "999"], store.GetDisabledIds().Order());
+        Assert.Null(ReadPendingRuntimeConfiguration().PathState.PendingMembershipApply);
+        Assert.Null(ReadPendingRuntimeConfiguration().PathState.PendingNewSubscriptionPaths);
+    }
+
     [Fact]
     public async Task MembershipRetryScope_NewSubscriptionWaitsForOriginalInstall()
     {

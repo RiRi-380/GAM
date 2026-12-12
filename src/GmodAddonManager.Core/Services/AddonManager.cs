@@ -1318,8 +1318,10 @@ namespace GmodAddonManager.Core.Services
 
                 if (changedTargets.Count > 0)
                 {
-                    var lastApplied = configuration.LastGamAppliedRuntimeAtUtc;
-                    var result = await UpdateAddonStatesCoreAsync(
+                    // Persist the scoped retry before attempting the replace. Successful
+                    // writes retire just their own IDs in RecordSuccessfulGamWrite.
+                    await SetMembershipRetryAsync(changedTargets);
+                    await UpdateAddonStatesCoreAsync(
                         logEvents: true,
                         parentOperationId: null,
                         progress: null,
@@ -1327,12 +1329,6 @@ namespace GmodAddonManager.Core.Services
                         allowConflictSupersede: false,
                         runtimeScope: pendingIds,
                         allowDeferral: hasFreshChanges);
-                    // A second read can fail before the journal is created.
-                    // Never broaden that failure to a full apply. Once a write
-                    // was journaled or acknowledged, attribution owns recovery.
-                    var unapplied = !result.Succeeded && configuration.PendingGamRuntimeWrite == null &&
-                        configuration.LastGamAppliedRuntimeAtUtc == lastApplied;
-                    await SetMembershipRetryAsync(unapplied ? changedTargets : null);
                     return;
                 }
 
@@ -1343,12 +1339,8 @@ namespace GmodAddonManager.Core.Services
                     return;
                 }
 
-                // Before a journal exists the subscription is still pending
-                // for this install. A retry must never queue a full apply.
-                if (configuration.PendingGamRuntimeWrite != null)
-                {
-                    await TryQueueRecoveredRuntimeApplyAsync(operationName);
-                }
+                // The destination saved with the subscription owns the retry.
+                // A failed file replacement never authorizes a full-profile apply.
             }
             finally
             {
@@ -1359,7 +1351,7 @@ namespace GmodAddonManager.Core.Services
         private bool ApplyNewSubscriptionStates(ISet<string> pendingIds, bool allowDeferral)
         {
             var targetStates = BuildExpectedStatesForAssets(configuration.Assets, pendingIds);
-            if (!ApplyAddonStateStoreBulk(targetStates, allowConflictSupersede: false, out _, allowDeferral))
+            if (!ApplyAddonStateStoreBulk(targetStates, allowConflictSupersede: false, out _, allowDeferral, scoped: true))
             {
                 return false;
             }
@@ -11375,7 +11367,8 @@ namespace GmodAddonManager.Core.Services
             Dictionary<string, bool> expectedStates,
             bool allowConflictSupersede,
             out string? failureCode,
-            bool allowDeferral = true)
+            bool allowDeferral = true,
+            bool scoped = false)
         {
             failureCode = null;
             if (expectedStates == null || expectedStates.Count == 0)
@@ -11409,7 +11402,7 @@ namespace GmodAddonManager.Core.Services
                 filteredStates,
                 () => gmodAddonStateStore.SetEnabledBulk(filteredStates),
                 "UpdateAddonStates",
-                out failureCode, oneTime: !allowDeferral);
+                out failureCode, oneTime: scoped || !allowDeferral);
         }
 
         private bool TryPersistSingleAddonRuntimeState(string addonId, bool enabled, string operationName)
@@ -11829,7 +11822,7 @@ namespace GmodAddonManager.Core.Services
                     runtimeWriteSucceeded = ApplyAddonStateStoreBulk(
                         statesToApply,
                         allowConflictSupersede,
-                        out runtimeWriteFailureCode, allowDeferral);
+                        out runtimeWriteFailureCode, allowDeferral, scoped: runtimeScope != null);
                     bulkStateUpdateDepth.Value--;
                     InvalidateWorkshopScanCache();
                 }
