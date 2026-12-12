@@ -11762,7 +11762,7 @@ namespace GmodAddonManager.Core.Services
                         expectedHashScope: matchResult.ExpectedSnapshot.Source);
                 }
 
-                matchResult.AppliedFullConfiguration = approvedImportImpact == null &&
+                matchResult.AppliedFullConfiguration = runtimeScope == null && approvedImportImpact == null &&
                     ReferenceEquals(statesToApply, expectedStates);
                 matchResult.RecoveredMarkerGeneration = recoveredMarkerGeneration;
 
