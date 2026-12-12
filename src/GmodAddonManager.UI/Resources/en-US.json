@@ -497,7 +497,6 @@
   "GamAssetFile.ImportPickerTitle": "Choose a .gam File",
   "GamAssetFile.ImportPreviewDescription": "Review the contents, then import them as a new Asset. Existing Assets are not overwritten.",
   "GamAssetFile.ImportPreviewTitle": "Review .gam Import",
-  "AddonGrid.HiddenSelectionCount": "Selected outside the filter: {0}",
   "GamAssetFile.ImportRuntimeTitle": "Review GMod changes",
   "GamAssetFile.ImportRuntimeChanges": "This import will change GMod state (enable {0}, disable {1}). Import and apply? If GMod is running, GAM applies the latest configuration after it exits.",
   "GamAssetFile.ImportRuntimeEnable": "Enable {0}",
