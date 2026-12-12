@@ -3,6 +3,7 @@ using Avalonia.Controls;
 using Avalonia.Headless;
 using Avalonia.Headless.XUnit;
 using Avalonia.Input;
+using Avalonia.Input.Platform;
 using Avalonia.VisualTree;
 using GmodAddonManager.Core.Models;
 using GmodAddonManager.Core.Services;
@@ -239,6 +240,54 @@ public sealed class EnvironmentDialogTests : IDisposable
             await ClickAsync(dialog, "ConfirmRestore");
             await Ready(dialog);
             Assert.Equal(["100", "999"], store.GetDisabledIds().Order());
+        }
+        finally { dialog.Close(); }
+    }
+
+    [AvaloniaFact]
+    public async Task RestoreCopiesOnlyMissingEnabledSubscriptionsAndKeepsTheirRecordedDates()
+    {
+        using var manager = await CreateManager();
+        var manifest = Path.Combine(root, "appworkshop_4000.acf");
+        File.WriteAllText(manifest, """
+            "AppWorkshop" {
+                "WorkshopItemDetails" { "100" { "subscribedby" "1" } "200" { "subscribedby" "1" } "300" { "subscribedby" "1" } }
+                "WorkshopItemsInstalled" { "100" { "size" "1" } "200" { "size" "1" } "300" { "size" "1" } }
+            }
+            """);
+        var date = new DateTime(2026, 10, 3, 8, 24, 0, DateTimeKind.Utc);
+        manager.GetConfiguration().AddonMetadata["100"] = new WorkshopAddon { Id = "100", WorkshopUpdatedAtUtc = date };
+        var record = new EnvironmentHistory(manager.GetManagerPath()).Save("Scene", manager.ReadAddonEnvironment());
+        Assert.Equal(date, record.Enabled["100"]);
+        Assert.Equal(["200"], record.Disabled);
+
+        File.WriteAllText(manifest, """
+            "AppWorkshop" {
+                "WorkshopItemDetails" { "300" { "subscribedby" "1" } }
+                "WorkshopItemsInstalled" { "300" { "size" "1" } }
+            }
+            """);
+        new GmodAddonStateStore(manager.GmodInstallPath!).WriteDisabledIds(["300", "999"]);
+        var dialog = new EnvironmentDialog(manager);
+        dialog.Show();
+        try
+        {
+            await Ready(dialog);
+            EnvironmentRow Missing() => Assert.Single(dialog.FindControl<ListBox>("Results")!.Items
+                .Cast<EnvironmentRow>(), row => row.Kind == EnvironmentDifference.NotSubscribed);
+            var before = Missing();
+            Assert.Equal("100", before.Id);
+            Assert.Contains(date.ToLocalTime().ToString("yyyy-MM-dd HH:mm:ss", System.Globalization.CultureInfo.CurrentCulture), before.Detail);
+            var export = dialog.FindControl<Button>("ExportComparison")!;
+            Assert.Contains(dialog.FindControl<Border>("RecordPanel")!, export.GetVisualAncestors());
+            await ClickAsync(dialog, "RequestRestore");
+            await Ready(dialog);
+            Assert.True(dialog.FindControl<Button>("ConfirmRestore")!.IsEffectivelyVisible);
+            Assert.False(export.IsEffectivelyVisible);
+            Assert.Equal(before, Missing());
+            await ClickAsync(dialog, "CopyMissing");
+            await Ready(dialog);
+            Assert.Equal("100", await dialog.Clipboard!.TryGetTextAsync());
         }
         finally { dialog.Close(); }
     }

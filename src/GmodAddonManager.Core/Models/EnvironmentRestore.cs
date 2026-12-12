@@ -21,7 +21,9 @@ public sealed class EnvironmentRestore
         Changes = new ReadOnlyDictionary<string, bool>(recorded
             .Where(p => current.Items.TryGetValue(p.Key, out var addon) && p.Value != addon.Enabled)
             .ToDictionary(p => p.Key, p => p.Value, StringComparer.Ordinal));
-        Missing = recorded.Keys.Where(id => !current.Items.ContainsKey(id)).ToList().AsReadOnly();
+        // Missing IDs are offered for resubscription. Only previously enabled addons are needed.
+        Missing = recorded.Where(p => p.Value && !current.Items.ContainsKey(p.Key))
+            .Select(p => p.Key).ToList().AsReadOnly();
         Added = current.Items.Keys.Where(id => !recorded.ContainsKey(id)).ToList().AsReadOnly();
     }
 }

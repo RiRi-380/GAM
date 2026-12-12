@@ -14,7 +14,9 @@ public sealed partial class AddonManagerWorkflowTests
         store.WriteDisabledIds(["100", "300", "999"]);
         await manager.RefreshGmodDisabledAddonsFromRuntimeAsync();
         var actual = manager.ReadAddonEnvironment();
-        var plan = new EnvironmentRestore(actual, ["100", "500"], ["200"]);
+        // Missing downloads only matter for previously enabled addons. A removed
+        // subscription that was already off must not enter the resubscribe list.
+        var plan = new EnvironmentRestore(actual, ["100", "500"], ["200", "600"]);
         Assert.Equal(["500"], plan.Missing);
         Assert.Equal(["300", "400"], plan.Added.Order());
         var system = manager.GetConfiguration().Assets.Single(a => a.Id == SystemAssetDefinitions.GmodDisabledId);

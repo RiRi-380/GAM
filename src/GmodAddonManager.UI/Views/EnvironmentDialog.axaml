@@ -20,20 +20,18 @@
             <Button x:Name="RefreshButton" Grid.Column="1" Content="{loc:Localize Environment.Refresh}" Click="OnRefresh"/>
         </Grid>
         <Border Name="RecordPanel" Grid.Row="1" Padding="12" CornerRadius="8" Background="#192D40">
-            <Grid ColumnDefinitions="*,Auto" RowDefinitions="Auto,Auto" RowSpacing="7" ColumnSpacing="8">
-                <TextBlock Grid.ColumnSpan="2" Text="{loc:Localize Environment.Description}" TextWrapping="Wrap"/>
+            <Grid ColumnDefinitions="*,Auto,Auto" RowDefinitions="Auto,Auto" RowSpacing="7" ColumnSpacing="8">
+                <TextBlock Grid.ColumnSpan="3" Text="{loc:Localize Environment.Description}" TextWrapping="Wrap"/>
                 <TextBox Name="RecordName" Grid.Row="1" MaxLength="100" Watermark="{loc:Localize Environment.Name}"
                          AutomationProperties.Name="{loc:Localize Environment.Name}" TextChanged="OnNameChanged"/>
                 <Button Grid.Row="1" Grid.Column="1" Name="SaveRecord" Classes="accent"
                         Content="{loc:Localize Environment.Save}" Click="OnSave"/>
+                <Button Grid.Row="1" Grid.Column="2" Name="ExportComparison" Click="OnExport"
+                        Content="{loc:Localize Environment.Export}" ToolTip.Tip="{loc:Localize Environment.ExportHint}"/>
             </Grid>
         </Border>
         <StackPanel Name="ReferencePanel" Grid.Row="2" Spacing="6">
-            <WrapPanel>
-                <Button Name="OpenComparison" Margin="0,0,8,4" Click="OnCompareFile" Content="{loc:Localize Environment.OpenFile}"/>
-                <Button Name="ExportComparison" Margin="0,0,0,4" Click="OnExport" Content="{loc:Localize Environment.Export}"
-                        ToolTip.Tip="{loc:Localize Environment.ExportHint}"/>
-            </WrapPanel>
+            <Button Name="OpenComparison" HorizontalAlignment="Left" Click="OnCompareFile" Content="{loc:Localize Environment.OpenFile}"/>
             <Grid ColumnDefinitions="Auto,*,Auto,Auto" ColumnSpacing="8">
                 <TextBlock VerticalAlignment="Center" Text="{loc:Localize Environment.Reference}"/>
                 <ComboBox Grid.Column="1" Name="References" HorizontalAlignment="Stretch"

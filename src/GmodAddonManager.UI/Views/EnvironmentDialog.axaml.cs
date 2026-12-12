@@ -72,7 +72,7 @@ public partial class EnvironmentDialog : Window
         await RefreshCurrentAsync();
         using var file = await StorageProvider.SaveFilePickerAsync(new FilePickerSaveOptions
         {
-            Title = L.Get("Environment.ExportHint"),
+            Title = L.Get("Environment.Export"),
             SuggestedFileName = "GAM-enabled.gamset",
             DefaultExtension = "gamset",
             FileTypeChoices = [FileType],
@@ -270,7 +270,8 @@ public partial class EnvironmentDialog : Window
                 .Select(p => MakeRow(p.Key, p.Value ? EnvironmentDifference.RestoreOn :
                     EnvironmentDifference.RestoreOff, reference!.Enabled.GetValueOrDefault(p.Key)))
                 .Concat(restore.Added.Select(id => MakeRow(id, EnvironmentDifference.AddedLater, null)))
-                .Concat(restore.Missing.Select(id => MakeRow(id, EnvironmentDifference.NotSubscribed, null)))
+                .Concat(restore.Missing.Select(id => MakeRow(id, EnvironmentDifference.NotSubscribed,
+                    reference!.Enabled[id])))
                 .ToArray();
         }
         else if (reference == null)
