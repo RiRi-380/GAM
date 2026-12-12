@@ -222,6 +222,11 @@ namespace GmodAddonManager.Core.Models
 
     public class PathState
     {
+        // A failed read has no before-image and must never be treated as
+        // either a journaled write or a request to apply the entire profile.
+        [JsonProperty("pendingMembershipApply", NullValueHandling = NullValueHandling.Ignore)]
+        internal PendingMembershipApply? PendingMembershipApply { get; set; }
+
         [JsonProperty("lastKnownGoodSnapshot")]
         public PathSnapshot? LastKnownGoodSnapshot { get; set; }
 
@@ -250,6 +255,18 @@ namespace GmodAddonManager.Core.Models
         {
             Changes = new List<PathChangeRecord>();
         }
+    }
+
+    internal sealed class PendingMembershipApply
+    {
+        [JsonProperty("stateStorePath")]
+        public string StateStorePath { get; set; } = string.Empty;
+
+        [JsonProperty("lastGamAppliedRuntimeAtUtc")]
+        public DateTime? LastGamAppliedRuntimeAtUtc { get; set; }
+
+        [JsonProperty("targetStates")]
+        public Dictionary<string, bool> TargetStates { get; set; } = new Dictionary<string, bool>();
     }
 
     public class PathChangeRecord

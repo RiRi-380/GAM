@@ -1234,6 +1234,7 @@ namespace GmodAddonManager.Core.Services
                 StringComparer.Ordinal);
             if (smartChanges?.MembershipChanged != true &&
                 removedAssets == null &&
+                configuration.PathState.PendingMembershipApply == null &&
                 (observation == null || GetPendingNewSubscriptionIds(
                     subscribedIds, observation.NewlySubscribedIds).Count == 0))
             {
@@ -1249,6 +1250,9 @@ namespace GmodAddonManager.Core.Services
 
                 // Compare both configurations against the same GMod-side
                 // observation. An interrupted write cannot be superseded here.
+                var priorObservation = string.Equals(configuration.LastObservedGmodStateStorePath,
+                    RuntimeStateStorePath, StringComparison.OrdinalIgnoreCase)
+                    ? configuration.LastObservedGmodAddonStates : null;
                 var reconciliation =
                     await TryReconcileGmodDisabledAddonsFromRuntimeAsync(
                         operationName + ".ReconcileGmodState",
@@ -1257,30 +1261,40 @@ namespace GmodAddonManager.Core.Services
                     reconciliation?.PendingRecovery is PendingGamRuntimeWriteRecovery.NotApplied
                         or PendingGamRuntimeWriteRecovery.Conflicted)
                 {
+                    await SetMembershipRetryAsync(null);
                     return;
                 }
 
-                var pendingIds = GetChangedMembershipTargetIds(
+                var changedTargets = GetChangedMembershipTargets(
                     subscribedIds, smartChanges, removedAssets);
-                var hasDesiredChanges = pendingIds.Count > 0;
+                MergeUnappliedMembershipTargets(subscribedIds, changedTargets, priorObservation, out var hasFreshChanges);
+                if (changedTargets.Count == 0)
+                    await SetMembershipRetryAsync(null);
+
                 if (reconciliation == null)
                 {
                     // Never write without a valid observation. A running game
                     // still needs its normal exit-time reconcile for a confirmed
                     // desired change, provided no unresolved journal exists.
-                    if (hasDesiredChanges && IsGmodCurrentlyRunning())
+                    if (hasFreshChanges && IsGmodCurrentlyRunning())
                     {
                         QueueRuntimeApplyOrRemember(operationName);
+                    }
+                    else if (changedTargets.Count > 0)
+                    {
+                        await SetMembershipRetryAsync(changedTargets);
                     }
                     return;
                 }
 
+                var pendingIds = new HashSet<string>(changedTargets.Keys, StringComparer.Ordinal);
                 if (observation != null)
                 {
                     // A new subscription needs an initial application even when
                     // its Smart membership is neutral. Apply overlapping IDs once.
-                    pendingIds.UnionWith(GetPendingNewSubscriptionIds(
-                        subscribedIds, observation.NewlySubscribedIds));
+                    var newIds = GetPendingNewSubscriptionIds(subscribedIds, observation.NewlySubscribedIds);
+                    hasFreshChanges |= newIds.Count > 0;
+                    pendingIds.UnionWith(newIds);
                 }
                 if (pendingIds.Count == 0)
                 {
@@ -1289,12 +1303,16 @@ namespace GmodAddonManager.Core.Services
 
                 if (IsGmodCurrentlyRunning())
                 {
-                    QueueRuntimeApplyOrRemember(operationName);
+                    if (hasFreshChanges)
+                        QueueRuntimeApplyOrRemember(operationName);
+                    else
+                        await SetMembershipRetryAsync(changedTargets);
                     return;
                 }
 
-                if (hasDesiredChanges)
+                if (changedTargets.Count > 0)
                 {
+                    var lastApplied = configuration.LastGamAppliedRuntimeAtUtc;
                     var result = await UpdateAddonStatesCoreAsync(
                         logEvents: true,
                         parentOperationId: null,
@@ -1302,12 +1320,12 @@ namespace GmodAddonManager.Core.Services
                         observeExternalChanges: false,
                         allowConflictSupersede: false,
                         runtimeScope: pendingIds);
-                    if (!result.Succeeded && result.FailureCode != "subscription_state_unavailable")
-                    {
-                        // The journal may represent a completed write whose
-                        // attribution failed. Let the next observation decide.
-                        QueueRuntimeApplyOrRemember(operationName);
-                    }
+                    // A second read can fail before the journal is created.
+                    // Never broaden that failure to a full apply. Once a write
+                    // was journaled or acknowledged, attribution owns recovery.
+                    var unapplied = !result.Succeeded && configuration.PendingGamRuntimeWrite == null &&
+                        configuration.LastGamAppliedRuntimeAtUtc == lastApplied;
+                    await SetMembershipRetryAsync(unapplied ? changedTargets : null);
                     return;
                 }
 
@@ -8921,7 +8939,7 @@ namespace GmodAddonManager.Core.Services
                     AssetId = asset.Id,
                     AssetName = asset.Name
                 };
-                RecordImportUndoScope(undoAction, new[] { asset }, snapshot, impact);
+                RecordImportUndoScope(undoAction, new[] { asset }, rollbackConfiguration.Assets, snapshot, impact);
                 undoManager.RecordAction(undoAction);
                 await SaveConfigurationImmediatelyAsync();
             }
@@ -9120,7 +9138,7 @@ namespace GmodAddonManager.Core.Services
                             ? previousMaxNestedDepth
                             : null
                 };
-                RecordImportUndoScope(undoAction, importedAssets, snapshot, impact);
+                RecordImportUndoScope(undoAction, importedAssets, rollbackConfiguration.Assets, snapshot, impact);
                 undoManager.RecordAction(undoAction);
                 await SaveConfigurationImmediatelyAsync();
             }

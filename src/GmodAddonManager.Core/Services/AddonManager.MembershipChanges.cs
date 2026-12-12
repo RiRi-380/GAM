@@ -8,20 +8,32 @@ namespace GmodAddonManager.Core.Services
 {
     public partial class AddonManager
     {
-        private static void RecordImportUndoScope(
+        private void RecordImportUndoScope(
             UndoAction action,
             IEnumerable<Asset> assets,
+            IReadOnlyList<Asset> previousAssets,
             SteamWorkshopSnapshot snapshot,
             GamImportRuntimeImpact impact)
         {
-            // A desired change can have zero runtime impact, e.g. an exclusion
-            // of an already manually disabled ID. Preserve those external choices.
             var members = new HashSet<string>(assets.SelectMany(asset => asset.Addons), StringComparer.Ordinal);
             if (snapshot.IsAuthoritative)
                 members.IntersectWith(snapshot.SubscribedIds);
 
             action.PreviousMembership = members.ToList();
-            action.AffectedAddonIds = impact.Changes.Keys.Where(members.Contains).ToList();
+            // A desired change with no actual change can be a manual OFF.
+            // An unchanged desired state can instead mean an overlapping Smart
+            // rule. Recheck its contribution at Undo, even for a zero-impact
+            // import. Unknown or skipped runtime impacts remain config-only.
+            if (impact.IsKnown)
+            {
+                var changed = GetChangedDesiredStates(previousAssets, members);
+                members.RemoveWhere(id => changed.ContainsKey(id) && !impact.Changes.ContainsKey(id));
+            }
+            else
+            {
+                members.Clear();
+            }
+            action.AffectedAddonIds = members.ToList();
         }
 
         private static IReadOnlyList<Asset> GetUndoRuntimeAssets(
@@ -54,7 +66,7 @@ namespace GmodAddonManager.Core.Services
 
         // Evaluate just the changed memberships, using the same subscription set
         // and current GMod Disabled Addons on both sides of the comparison.
-        private HashSet<string> GetChangedMembershipTargetIds(
+        private Dictionary<string, bool> GetChangedMembershipTargets(
             ISet<string> subscribedIds,
             SmartAssetReconciliationResult? smartChanges,
             IReadOnlyList<Asset>? removedAssets)
@@ -88,18 +100,109 @@ namespace GmodAddonManager.Core.Services
             }
             else
             {
-                return candidates;
+                return new Dictionary<string, bool>(StringComparer.Ordinal);
             }
 
             candidates.IntersectWith(subscribedIds);
-            if (candidates.Count == 0)
-                return candidates;
+            return GetChangedDesiredStates(previous, candidates);
+        }
 
+        private Dictionary<string, bool> GetChangedDesiredStates(
+            IReadOnlyList<Asset> previous, ISet<string> candidates)
+        {
+            if (candidates.Count == 0)
+                return new Dictionary<string, bool>(StringComparer.Ordinal);
             var before = BuildExpectedStatesForAssets(previous, candidates);
             var after = BuildExpectedStatesForAssets(configuration.Assets, candidates);
-            candidates.RemoveWhere(id => !before.TryGetValue(id, out var oldValue) ||
-                !after.TryGetValue(id, out var newValue) || oldValue == newValue);
-            return candidates;
+            return after.Where(pair => before.TryGetValue(pair.Key, out var oldValue) &&
+                    oldValue != pair.Value)
+                .ToDictionary(pair => pair.Key, pair => pair.Value, StringComparer.Ordinal);
+        }
+
+        private void MergeUnappliedMembershipTargets(
+            ISet<string> subscribedIds,
+            Dictionary<string, bool> targets,
+            IReadOnlyDictionary<string, bool>? priorObservation,
+            out bool hasFreshChanges)
+        {
+            hasFreshChanges = targets.Count > 0;
+            var retry = configuration.PathState.PendingMembershipApply;
+            if (retry?.TargetStates == null ||
+                string.IsNullOrWhiteSpace(retry.StateStorePath) ||
+                !string.Equals(retry.StateStorePath, RuntimeStateStorePath, StringComparison.OrdinalIgnoreCase) ||
+                retry.LastGamAppliedRuntimeAtUtc != configuration.LastGamAppliedRuntimeAtUtc)
+                return;
+
+            // Only the current desired state may be written. A newer explicit
+            // apply, a reversed delta, an unsubscribe, or an already satisfied
+            // target must not replay the old request over a later manual edit.
+            var candidates = new HashSet<string>(StringComparer.Ordinal);
+            var sameObservationPath = string.Equals(retry.StateStorePath,
+                configuration.LastObservedGmodStateStorePath, StringComparison.OrdinalIgnoreCase);
+            foreach (var pair in retry.TargetStates)
+            {
+                var id = pair.Key;
+                // A read-only refresh may have observed success immediately
+                // before this observation picked up a subsequent manual edit.
+                if (!subscribedIds.Contains(id) ||
+                    (priorObservation != null && priorObservation.TryGetValue(id, out var prior) && prior == pair.Value))
+                    continue;
+
+                if (targets.TryGetValue(id, out var fresh) && fresh != pair.Value)
+                {
+                    // Two opposite membership changes before either was applied
+                    // have zero net contribution.
+                    targets.Remove(id);
+                    continue;
+                }
+                if (sameObservationPath &&
+                    configuration.LastObservedGmodAddonStates.TryGetValue(id, out var actual) &&
+                    actual == pair.Value)
+                    continue;
+
+                candidates.Add(id);
+            }
+
+            // Only a new, uncancelled delta can request the usual exit-time
+            // full apply. Outstanding IDs alone always keep their narrow scope.
+            hasFreshChanges = targets.Count > 0;
+            if (candidates.Count == 0)
+                return;
+
+            foreach (var pair in BuildExpectedStatesForAssets(configuration.Assets, candidates))
+            {
+                if (pair.Value == retry.TargetStates[pair.Key])
+                    targets[pair.Key] = pair.Value;
+            }
+        }
+
+        private async Task SetMembershipRetryAsync(Dictionary<string, bool>? targets)
+        {
+            var prior = configuration.PathState.PendingMembershipApply;
+            var path = RuntimeStateStorePath;
+            if (targets == null || targets.Count == 0 || string.IsNullOrWhiteSpace(path))
+            {
+                if (prior == null)
+                    return;
+                configuration.PathState.PendingMembershipApply = null;
+            }
+            else
+            {
+                if (prior?.TargetStates != null &&
+                    string.Equals(prior.StateStorePath, path, StringComparison.OrdinalIgnoreCase) &&
+                    prior.LastGamAppliedRuntimeAtUtc == configuration.LastGamAppliedRuntimeAtUtc &&
+                    prior.TargetStates.Count == targets.Count &&
+                    targets.All(pair => prior.TargetStates.TryGetValue(pair.Key, out var value) && value == pair.Value))
+                    return;
+
+                configuration.PathState.PendingMembershipApply = new PendingMembershipApply
+                {
+                    StateStorePath = path,
+                    LastGamAppliedRuntimeAtUtc = configuration.LastGamAppliedRuntimeAtUtc,
+                    TargetStates = targets
+                };
+            }
+            await SaveConfigurationImmediatelyAsync();
         }
 
         private async Task ApplySavedSmartChangesAsync(
@@ -107,7 +210,7 @@ namespace GmodAddonManager.Core.Services
             SmartAssetReconciliationResult? changes,
             string operationName)
         {
-            if (changes?.MembershipChanged != true)
+            if (changes?.MembershipChanged != true && configuration.PathState.PendingMembershipApply == null)
                 return;
 
             try
