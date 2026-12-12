@@ -1002,6 +1002,11 @@ public sealed class MainWindowViewModel : ViewModelBase, IDisposable
             }
             AddonGridViewModel.ReloadSettings(updatedSettings);
 
+            if (dialog.TrialsRequested)
+            {
+                await new AddonTrialsDialog(addonManager).ShowDialog(mainWindow);
+                await RefreshActualStateFromRuntimeAsync();
+            }
             if (dialog.WasSaved)
             {
                 await RefreshAddonsAsync(showProgress: false);

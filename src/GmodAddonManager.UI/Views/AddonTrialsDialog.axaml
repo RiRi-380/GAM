@@ -1,0 +1,42 @@
+<Window xmlns="https://github.com/avaloniaui"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        xmlns:loc="using:GmodAddonManager.UI.Localization"
+        x:Class="GmodAddonManager.UI.Views.AddonTrialsDialog"
+        Title="{loc:Localize Trials.Title}" WindowStartupLocation="CenterOwner"
+        Width="720" Height="580" MinWidth="550" MinHeight="460" ShowInTaskbar="False">
+    <Grid Name="LayoutRoot" RowDefinitions="Auto,Auto,*,Auto,Auto" Margin="20" RowSpacing="12">
+        <Grid ColumnDefinitions="*,Auto">
+            <TextBlock Name="Heading" FontWeight="SemiBold" FontSize="19" TextWrapping="Wrap"/>
+            <TextBlock Grid.Column="1" Name="GameState" Opacity="0.8" VerticalAlignment="Center"/>
+        </Grid>
+        <Border Grid.Row="1" Background="#192D40" CornerRadius="8" Padding="14">
+            <StackPanel Spacing="7">
+                <TextBlock Name="Instruction" TextWrapping="Wrap"/>
+                <TextBlock Name="Scope" TextWrapping="Wrap" FontWeight="SemiBold"/>
+            </StackPanel>
+        </Border>
+        <ListBox Name="Addons" Grid.Row="2" ScrollViewer.HorizontalScrollBarVisibility="Disabled"
+                 AutomationProperties.Name="{loc:Localize Trials.List}">
+            <ListBox.ItemTemplate>
+                <DataTemplate>
+                    <TextBlock Text="{Binding}" TextTrimming="CharacterEllipsis" ToolTip.Tip="{Binding}"/>
+                </DataTemplate>
+            </ListBox.ItemTemplate>
+        </ListBox>
+        <StackPanel Grid.Row="3" Spacing="4">
+            <TextBlock Text="{loc:Localize Trials.Caveat}" Opacity="0.75" FontSize="12" TextWrapping="Wrap"/>
+            <TextBlock Name="Notice" Foreground="#FFCB7C" TextWrapping="Wrap"/>
+        </StackPanel>
+        <DockPanel Grid.Row="4" LastChildFill="False">
+            <Button DockPanel.Dock="Right" Name="Stop" Content="{loc:Localize Dialog.Close}" Click="OnStop"/>
+            <WrapPanel>
+                <Button Name="Start" Classes="accent" Click="OnStart" Content="{loc:Localize Trials.Start}" IsVisible="False"/>
+                <Button Name="Reproduced" Click="OnReproduced" Content="{loc:Localize Trials.Reproduced}"
+                        IsVisible="False" Margin="0,0,6,0"/>
+                <Button Name="Resolved" Click="OnResolved" Content="{loc:Localize Trials.Resolved}"
+                        IsVisible="False" Margin="0,0,6,0"/>
+                <Button Name="BackStep" Click="OnBack" Content="{loc:Localize Trials.Back}" IsVisible="False"/>
+            </WrapPanel>
+        </DockPanel>
+    </Grid>
+</Window>

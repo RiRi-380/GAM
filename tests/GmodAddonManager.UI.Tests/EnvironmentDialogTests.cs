@@ -40,6 +40,51 @@ public sealed class EnvironmentDialogTests : IDisposable
     }
 
     [AvaloniaFact]
+    public async Task TrialButtonsProtectRunningGameAndRestoreOnCompletionBackAndClose()
+    {
+        using var manager = await CreateManager();
+        bool running = false;
+        manager.GmodRunningProvider = () => running;
+        var store = new GmodAddonStateStore(manager.GmodInstallPath!);
+        store.WriteDisabledIds(["999"]);
+        await manager.RefreshGmodDisabledAddonsFromRuntimeAsync();
+        var dialog = new AddonTrialsDialog(manager);
+        dialog.Show();
+        try
+        {
+            await Ready(dialog);
+            Click(dialog, "Start");
+            await Ready(dialog);
+            Assert.True(manager.HasActiveTrial);
+            Assert.Equal(["100", "999"], store.GetDisabledIds().Order());
+            running = true;
+            await Task.Delay(1200);
+            Assert.False(dialog.FindControl<Button>("Resolved")!.IsEffectivelyEnabled);
+            dialog.Close();
+            Assert.True(dialog.IsVisible);
+            Assert.True(manager.HasActiveTrial);
+            running = false;
+            await Task.Delay(1200);
+            Click(dialog, "Resolved");
+            await Ready(dialog);
+            Assert.False(manager.HasActiveTrial);
+            Assert.Equal(["999"], store.GetDisabledIds());
+            Assert.Equal("100", Assert.Single(dialog.FindControl<ListBox>("Addons")!.Items));
+            Click(dialog, "BackStep");
+            await Ready(dialog);
+            Assert.True(manager.HasActiveTrial);
+            Click(dialog, "Stop");
+            for (int i = 0; i < 100 && dialog.IsVisible; i++) await Task.Delay(20);
+            Assert.False(dialog.IsVisible);
+            Assert.False(manager.HasActiveTrial);
+            Assert.Equal(["999"], store.GetDisabledIds());
+            Assert.Empty(manager.GetConfiguration().Assets.Single(a =>
+                a.Id == SystemAssetDefinitions.GmodDisabledId).Addons);
+        }
+        finally { running = false; dialog.Close(); }
+    }
+
+    [AvaloniaFact]
     public async Task HistorySurvivesReopenAndComparesFileChangesWithoutApplying()
     {
         using var manager = await CreateManager();

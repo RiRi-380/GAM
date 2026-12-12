@@ -227,6 +227,10 @@
                                 Content="{loc:Localize Diagnostics.Open}"/>
                         <TextBlock Text="{loc:Localize Diagnostics.Description}" FontSize="12"
                                    Opacity="0.7" TextWrapping="Wrap"/>
+                        <Button Name="TrialsButton" Click="OnTrials" HorizontalAlignment="Left"
+                                Content="{loc:Localize Trials.Open}"/>
+                        <TextBlock Text="{loc:Localize Trials.Hint}" FontSize="12"
+                                   Opacity="0.7" TextWrapping="Wrap"/>
                     </StackPanel>
                 </Border>
                 

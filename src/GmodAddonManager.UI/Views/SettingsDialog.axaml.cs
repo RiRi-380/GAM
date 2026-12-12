@@ -29,6 +29,13 @@ public partial class SettingsDialog : Window
     public event EventHandler? PathRecoveryRequested;
 
     public bool WasSaved { get; private set; }
+    public bool TrialsRequested { get; private set; }
+
+    private void OnTrials(object? sender, RoutedEventArgs e)
+    {
+        TrialsRequested = true;
+        Close();
+    }
 
     public bool RetainMissingAssetReferences { get; private set; }
 
