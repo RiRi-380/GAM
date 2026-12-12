@@ -395,11 +395,36 @@ namespace GmodAddonManager.Core.Services
                 configuration.LastObservedGmodAddonStates.Clear();
             }
 
+            // Advance the checkpoint only for an intact retry. Older profiles
+            // may already contain a stale checkpoint from a superseding write.
+            // A successful single-ID write retires just that ID at this path.
+            var paths = configuration.PathState;
+            var retry = paths?.PendingMembershipApply;
+            if (retry?.TargetStates != null &&
+                retry.LastGamAppliedRuntimeAtUtc == configuration.LastGamAppliedRuntimeAtUtc)
+            {
+                if (PendingChangeManager.TargetsInstall(retry.StateStorePath, normalizedStateStorePath))
+                {
+                    foreach (var id in normalized.Keys)
+                        retry.TargetStates.Remove(id);
+                }
+                retry.LastGamAppliedRuntimeAtUtc = timestamp;
+                if (retry.TargetStates.Count == 0)
+                    paths!.PendingMembershipApply = null;
+            }
+
+            var subscriptions = paths?.PendingNewSubscriptionPaths;
             foreach (var entry in normalized)
             {
+                if (subscriptions != null && subscriptions.TryGetValue(entry.Key, out var target) &&
+                    PendingChangeManager.TargetsInstall(target, normalizedStateStorePath))
+                    subscriptions.Remove(entry.Key);
+
                 configuration.LastGamAppliedAddonStates[entry.Key] = entry.Value;
                 configuration.LastObservedGmodAddonStates[entry.Key] = entry.Value;
             }
+            if (subscriptions?.Count == 0)
+                paths!.PendingNewSubscriptionPaths = null;
 
             configuration.GamAppliedRuntimeBaselineInitialized = true;
             configuration.GmodObservationBaselineInitialized = true;

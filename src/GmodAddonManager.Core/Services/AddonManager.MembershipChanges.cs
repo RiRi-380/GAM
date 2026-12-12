@@ -8,6 +8,36 @@ namespace GmodAddonManager.Core.Services
 {
     public partial class AddonManager
     {
+        private SubscriptionObservationResult ObserveSubscriptions(
+            Configuration config, SteamWorkshopSnapshot snapshot)
+        {
+            var observation = subscriptionObservationService.Observe(config, snapshot);
+            if (!observation.IsAuthoritative || !observation.Changed)
+                return observation;
+
+            // Save the destination in the same transaction as first-seen
+            // history, before an invalid read, trial or restart can intervene.
+            // First-seen history alone never authorizes a runtime write.
+            var pending = config.PathState.PendingNewSubscriptionPaths;
+            if (pending != null)
+            {
+                foreach (var id in pending.Keys.ToList())
+                {
+                    if (!config.SubscriptionFirstSeenAtUtc.ContainsKey(id))
+                        pending.Remove(id);
+                }
+            }
+            var path = RuntimeStateStorePath;
+            if (!string.IsNullOrWhiteSpace(path) && observation.NewlySubscribedIds.Count > 0)
+            {
+                pending ??= new Dictionary<string, string>(StringComparer.Ordinal);
+                foreach (var id in observation.NewlySubscribedIds)
+                    pending[id] = path;
+            }
+            config.PathState.PendingNewSubscriptionPaths = pending?.Count > 0 ? pending : null;
+            return observation;
+        }
+
         private void RecordImportUndoScope(
             UndoAction action,
             IEnumerable<Asset> assets,
@@ -128,8 +158,7 @@ namespace GmodAddonManager.Core.Services
             hasFreshChanges = targets.Count > 0;
             var retry = configuration.PathState.PendingMembershipApply;
             if (retry?.TargetStates == null ||
-                string.IsNullOrWhiteSpace(retry.StateStorePath) ||
-                !string.Equals(retry.StateStorePath, RuntimeStateStorePath, StringComparison.OrdinalIgnoreCase) ||
+                !PendingChangeManager.TargetsInstall(retry.StateStorePath, RuntimeStateStorePath) ||
                 retry.LastGamAppliedRuntimeAtUtc != configuration.LastGamAppliedRuntimeAtUtc)
                 return;
 
@@ -180,6 +209,9 @@ namespace GmodAddonManager.Core.Services
         {
             var prior = configuration.PathState.PendingMembershipApply;
             var path = RuntimeStateStorePath;
+            if (prior != null && !PendingChangeManager.TargetsInstall(prior.StateStorePath, path))
+                return;
+
             if (targets == null || targets.Count == 0 || string.IsNullOrWhiteSpace(path))
             {
                 if (prior == null)
@@ -189,7 +221,6 @@ namespace GmodAddonManager.Core.Services
             else
             {
                 if (prior?.TargetStates != null &&
-                    string.Equals(prior.StateStorePath, path, StringComparison.OrdinalIgnoreCase) &&
                     prior.LastGamAppliedRuntimeAtUtc == configuration.LastGamAppliedRuntimeAtUtc &&
                     prior.TargetStates.Count == targets.Count &&
                     targets.All(pair => prior.TargetStates.TryGetValue(pair.Key, out var value) && value == pair.Value))

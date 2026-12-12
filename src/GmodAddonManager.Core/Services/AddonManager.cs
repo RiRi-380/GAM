@@ -973,7 +973,7 @@ namespace GmodAddonManager.Core.Services
             subscribeAsset.AddonStates.Clear();
 
             var snapshot = GetWorkshopSnapshotFromCache();
-            var observation = subscriptionObservationService.Observe(configuration, snapshot);
+            var observation = ObserveSubscriptions(configuration, snapshot);
             PendingDownloadCount = observation.PendingDownloadCount;
             needsSave |= observation.Changed;
 
@@ -1242,8 +1242,7 @@ namespace GmodAddonManager.Core.Services
             if (smartChanges?.MembershipChanged != true &&
                 removedAssets == null &&
                 configuration.PathState.PendingMembershipApply == null &&
-                (observation == null || GetPendingNewSubscriptionIds(
-                    subscribedIds, observation.NewlySubscribedIds).Count == 0))
+                (observation == null || GetPendingNewSubscriptionIds(subscribedIds).Count == 0))
             {
                 return;
             }
@@ -1299,8 +1298,8 @@ namespace GmodAddonManager.Core.Services
                 {
                     // A new subscription needs an initial application even when
                     // its Smart membership is neutral. Apply overlapping IDs once.
-                    var newIds = GetPendingNewSubscriptionIds(subscribedIds, observation.NewlySubscribedIds);
-                    hasFreshChanges |= newIds.Count > 0;
+                    var newIds = GetPendingNewSubscriptionIds(subscribedIds);
+                    hasFreshChanges |= observation.NewlySubscribedIds.Any(newIds.Contains);
                     pendingIds.UnionWith(newIds);
                 }
                 if (pendingIds.Count == 0)
@@ -1326,7 +1325,8 @@ namespace GmodAddonManager.Core.Services
                         progress: null,
                         observeExternalChanges: false,
                         allowConflictSupersede: false,
-                        runtimeScope: pendingIds);
+                        runtimeScope: pendingIds,
+                        allowDeferral: hasFreshChanges);
                     // A second read can fail before the journal is created.
                     // Never broaden that failure to a full apply. Once a write
                     // was journaled or acknowledged, attribution owns recovery.
@@ -1336,20 +1336,18 @@ namespace GmodAddonManager.Core.Services
                     return;
                 }
 
-                if (ApplyNewSubscriptionStates(pendingIds))
+                if (ApplyNewSubscriptionStates(pendingIds, allowDeferral: hasFreshChanges))
                 {
                     // Persist the metadata cache after the durable runtime journal.
                     await SaveConfigurationImmediatelyAsync();
                     return;
                 }
 
+                // Before a journal exists the subscription is still pending
+                // for this install. A retry must never queue a full apply.
                 if (configuration.PendingGamRuntimeWrite != null)
                 {
                     await TryQueueRecoveredRuntimeApplyAsync(operationName);
-                }
-                else
-                {
-                    QueueRuntimeApplyOrRemember(operationName);
                 }
             }
             finally
@@ -1358,10 +1356,10 @@ namespace GmodAddonManager.Core.Services
             }
         }
 
-        private bool ApplyNewSubscriptionStates(ISet<string> pendingIds)
+        private bool ApplyNewSubscriptionStates(ISet<string> pendingIds, bool allowDeferral)
         {
             var targetStates = BuildExpectedStatesForAssets(configuration.Assets, pendingIds);
-            if (!ApplyAddonStateStoreBulk(targetStates, allowConflictSupersede: false, out _))
+            if (!ApplyAddonStateStoreBulk(targetStates, allowConflictSupersede: false, out _, allowDeferral))
             {
                 return false;
             }
@@ -1376,28 +1374,14 @@ namespace GmodAddonManager.Core.Services
             return true;
         }
 
-        private HashSet<string> GetPendingNewSubscriptionIds(
-            ISet<string> subscribedIds,
-            IEnumerable<string> newlyObservedIds)
+        private HashSet<string> GetPendingNewSubscriptionIds(ISet<string> subscribedIds)
         {
-            var pendingIds = new HashSet<string>(
-                newlyObservedIds ?? Enumerable.Empty<string>(),
-                StringComparer.Ordinal);
-            var appliedStates = configuration.LastGamAppliedAddonStates ??
-                new Dictionary<string, bool>(StringComparer.Ordinal);
-            foreach (var addonId in
-                     (configuration.SubscriptionFirstSeenAtUtc ??
-                      new Dictionary<string, DateTime>()).Keys)
-            {
-                if (subscribedIds.Contains(addonId) &&
-                    !appliedStates.ContainsKey(addonId))
-                {
-                    pendingIds.Add(addonId);
-                }
-            }
-
-            pendingIds.IntersectWith(subscribedIds);
-            return pendingIds;
+            var pending = configuration.PathState.PendingNewSubscriptionPaths;
+            return pending == null
+                ? new HashSet<string>(StringComparer.Ordinal)
+                : pending.Where(pair => subscribedIds.Contains(pair.Key) &&
+                        PendingChangeManager.TargetsInstall(pair.Value, RuntimeStateStorePath))
+                    .Select(pair => pair.Key).ToHashSet(StringComparer.Ordinal);
         }
 
         internal async Task<bool> FinalizeRuntimeAttributionConflictAsync(
@@ -1965,7 +1949,7 @@ namespace GmodAddonManager.Core.Services
             List<WorkshopAddon> scannedAddons)
         {
             var snapshot = GetWorkshopSnapshotFromCache();
-            var observation = subscriptionObservationService.Observe(configuration, snapshot);
+            var observation = ObserveSubscriptions(configuration, snapshot);
             var changed = observation.Changed;
 
             if (!snapshot.IsAuthoritative)
@@ -3735,7 +3719,7 @@ namespace GmodAddonManager.Core.Services
             var cachedAddonIds = new HashSet<string>(
                 workshopSnapshot.SubscribedIds,
                 StringComparer.Ordinal);
-            var observation = subscriptionObservationService.Observe(config, workshopSnapshot);
+            var observation = ObserveSubscriptions(config, workshopSnapshot);
             PendingDownloadCount = observation.PendingDownloadCount;
             if (subscriptionTruthAvailable && cachedAddonIds.Count > 0)
             {

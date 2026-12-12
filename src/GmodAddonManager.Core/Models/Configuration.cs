@@ -227,6 +227,11 @@ namespace GmodAddonManager.Core.Models
         [JsonProperty("pendingMembershipApply", NullValueHandling = NullValueHandling.Ignore)]
         internal PendingMembershipApply? PendingMembershipApply { get; set; }
 
+        // First applications have no previous desired state to compare. Keep
+        // their destination until that ID is applied there or unsubscribed.
+        [JsonProperty("pendingNewSubscriptionPaths", NullValueHandling = NullValueHandling.Ignore)]
+        internal Dictionary<string, string>? PendingNewSubscriptionPaths { get; set; }
+
         [JsonProperty("lastKnownGoodSnapshot")]
         public PathSnapshot? LastKnownGoodSnapshot { get; set; }
 
