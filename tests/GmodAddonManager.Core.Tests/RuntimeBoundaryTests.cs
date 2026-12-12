@@ -5,6 +5,24 @@ namespace GmodAddonManager.Core.Tests;
 
 public sealed partial class AddonManagerWorkflowTests
 {
+    [Fact]
+    public async Task SwitchSetWithNoAssetChangesPreviewsManualOverridesAndRejectsStaleApproval()
+    {
+        using var manager = await CreateInitializedManager();
+        var set = await manager.SaveSwitchSetAsync("Filming");
+        var store = new GmodAddonStateStore(gmodRootPath);
+        store.WriteDisabledIds(["100", "999"]);
+        var preview = manager.PreviewSwitchSetRuntime(set.Id);
+        Assert.True(preview.IsKnown);
+        Assert.True(Assert.Single(preview.Changes).Value);
+        Assert.True(preview.Changes.ContainsKey("100"));
+        store.WriteDisabledIds(["200", "999"]);
+        Assert.False(await manager.TryApplySwitchSetAsync(set.Id, preview));
+        Assert.Contains("200", store.GetDisabledIds());
+        Assert.True(await manager.TryApplySwitchSetAsync(set.Id, manager.PreviewSwitchSetRuntime(set.Id)));
+        Assert.Equal(["999"], store.GetDisabledIds());
+    }
+
     [Theory]
     [InlineData(false)]
     [InlineData(true)]

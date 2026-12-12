@@ -1,4 +1,7 @@
 {
+  "SwitchSets.UnknownRuntime": "No assets will change. The difference from GMod settings is unknown. Reapplying may overwrite manual changes.",
+  "SwitchSets.RuntimeOnly": "No assets will change. GMod settings will turn {0} on and {1} off. Undo cannot restore manual changes.",
+  "SwitchSets.Reapply": "Reapply to GMod",
   "StartupPathRecovery.LaterHint.Manual": "Later keeps the locations already in use for this session and leaves your settings for the next launch unchanged.",
   "StartupPathRecovery.LaterHint.Incomplete": "GAM could not verify both locations. Later tries to start this session with your existing settings. Some add-ons or state changes may be unavailable. At the next launch, GAM checks again using your saved settings.",
   "StartupPathRecovery.LaterHint.AfterBrowse": "Later uses the original detected locations for this session (GMod: {0}, Workshop: {1}). At the next launch, GAM checks again using your saved settings.",

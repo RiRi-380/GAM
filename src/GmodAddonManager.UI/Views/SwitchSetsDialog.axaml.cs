@@ -33,6 +33,9 @@ public partial class SwitchSetsDialog : Window
     private SwitchSet? renaming;
     private SwitchSet? deleting;
     private bool busy;
+    private bool closeRequested;
+    private SwitchSet? applying;
+    private GamImportRuntimeImpact? approval;
     public bool ApplyAttempted { get; private set; }
 
     public SwitchSetsDialog()
@@ -102,11 +105,57 @@ public partial class SwitchSetsDialog : Window
     private void OnApply(object? sender, RoutedEventArgs args)
     {
         if (manager == null || sender is not Button { DataContext: SwitchSetRow row }) return;
-        RunInteraction(async () =>
+        RunInteraction(() => RequestApplyAsync(row.Set));
+    }
+
+    private async Task RequestApplyAsync(SwitchSet set)
+    {
+        if (manager == null) return;
+        var diff = manager.GetSwitchSetChanges(set);
+        var impact = manager.PreviewSwitchSetRuntime(set.Id);
+        if (diff.Enabled + diff.Disabled + diff.Excluded > 0 ||
+            (impact.IsKnown && impact.Changes.Count == 0))
         {
-            ApplyAttempted = true;
-            await manager.ApplySwitchSetAsync(row.Set.Id);
-        }, closeOnSuccess: true);
+            await ApplyAsync(set, impact);
+            return;
+        }
+
+        applying = set;
+        approval = impact;
+        Rows.IsEnabled = Editor.IsVisible = false;
+        ApplyPrompt.IsVisible = true;
+        ApplyMessage.Text = impact.IsKnown
+            ? L.Format("SwitchSets.RuntimeOnly", impact.Changes.Values.Count(value => value),
+                impact.Changes.Values.Count(value => !value))
+            : L.Get("SwitchSets.UnknownRuntime");
+    }
+
+    private void OnCancelApply(object? sender, RoutedEventArgs args) => ResetApply();
+
+    private void ResetApply()
+    {
+        applying = null;
+        approval = null;
+        Rows.IsEnabled = Editor.IsVisible = true;
+        ApplyPrompt.IsVisible = false;
+    }
+
+    private void OnConfirmApply(object? sender, RoutedEventArgs args)
+    {
+        if (applying != null && approval != null) RunInteraction(() => ApplyAsync(applying, approval));
+    }
+
+    private async Task ApplyAsync(SwitchSet target, GamImportRuntimeImpact expected)
+    {
+        ApplyAttempted = true;
+        if (!await manager!.TryApplySwitchSetAsync(target.Id, expected))
+        {
+            ResetApply();
+            Reload();
+            Feedback.Text = L.Get("Bulk.Changed");
+            return;
+        }
+        closeRequested = true;
     }
 
     private void SetDeleteTarget(SwitchSet? set)
@@ -138,7 +187,7 @@ public partial class SwitchSetsDialog : Window
         });
     }
 
-    private async void RunInteraction(Func<Task> operation, bool closeOnSuccess = false)
+    private async void RunInteraction(Func<Task> operation)
     {
         if (busy) return;
         try
@@ -155,7 +204,7 @@ public partial class SwitchSetsDialog : Window
                 IsEnabled = true;
             }
 
-            if (closeOnSuccess) Close();
+            if (closeRequested) Close();
         }
         catch (Exception ex)
         {

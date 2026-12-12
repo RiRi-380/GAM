@@ -1,4 +1,7 @@
 {
+  "SwitchSets.UnknownRuntime": "アセットの変更はありません。現在のGMod設定との差を確認できません。再適用すると手動変更が上書きされる場合があります。",
+  "SwitchSets.RuntimeOnly": "アセットの変更はありません。現在のGMod設定は有効へ{0}件、無効へ{1}件変わります。手動変更はUndoで復元できません。",
+  "SwitchSets.Reapply": "GModに再適用",
   "StartupPathRecovery.LaterHint.Manual": "「あとで」を選ぶと、今回は現在使用中の場所で続行します。次回起動時の設定もそのままです。",
   "StartupPathRecovery.LaterHint.Incomplete": "必要な場所をすべて確認できていません。「あとで」を選ぶと、今回は現在の設定で起動を試みます。アドオンの一覧や状態の反映を利用できない場合があります。次回起動時は、現在の設定でもう一度場所を確認します。",
   "StartupPathRecovery.LaterHint.AfterBrowse": "「あとで」を選ぶと、今回は最初に検出した場所（GMod：{0}、Workshop：{1}）を使います。次回起動時は、現在の設定でもう一度場所を確認します。",

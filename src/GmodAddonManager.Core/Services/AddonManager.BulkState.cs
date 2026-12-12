@@ -40,15 +40,20 @@ namespace GmodAddonManager.Core.Services
             if (changed.Keys.All(asset => asset.Id != SubscribeSystemAssetId))
                 subscriptions.IntersectWith(changed.Keys.SelectMany(asset => asset.Addons));
 
-            // The resolver needs only identity, current membership and whole-asset state.
-            var projected = configuration.Assets.Select(asset => changed.TryGetValue(asset, out var target)
-                ? new Asset { Id = asset.Id, Name = asset.Name, IsSystem = asset.IsSystem, Addons = asset.Addons, State = target }
-                : asset).ToList();
+            var projected = ProjectStates(changed);
             var before = BuildExpectedStatesForAssets(configuration.Assets, subscriptions);
             var after = BuildExpectedStatesForAssets(projected, subscriptions);
             return new AssetStateChangePreview(assetChanges, groups,
                 after.Where(pair => pair.Value && !before[pair.Key]).Select(pair => pair.Key),
                 after.Where(pair => !pair.Value && before[pair.Key]).Select(pair => pair.Key));
+        }
+
+        private List<Asset> ProjectStates(Dictionary<Asset, AddonState> targets)
+        {
+            // The resolver needs only identity, current membership and whole-asset state.
+            return configuration.Assets.Select(asset => targets.TryGetValue(asset, out var target)
+                ? new Asset { Id = asset.Id, Name = asset.Name, IsSystem = asset.IsSystem, Addons = asset.Addons, State = target }
+                : asset).ToList();
         }
 
         private Dictionary<Asset, AddonState> GetBatchTargets(IReadOnlyDictionary<string, AddonState> states, bool allOff = false)
@@ -86,13 +91,15 @@ namespace GmodAddonManager.Core.Services
             Func<IReadOnlyDictionary<string, AddonState>> getStates,
             AssetStateChangePreview? expected,
             UndoActionType actionType,
-            bool reconcileUnchanged)
+            bool reconcileUnchanged,
+            GamImportRuntimeImpact? expectedRuntime = null)
         {
             await assetStatesGate.WaitAsync();
             try
             {
                 var targets = GetBatchTargets(getStates(), allOff: actionType == UndoActionType.AllOff);
                 if (expected != null && !expected.Matches(BuildStateChangePreview(targets))) return false;
+                if (expectedRuntime != null && !expectedRuntime.Matches(PreviewBatchRuntime(targets))) return false;
 
                 var changed = targets.Where(pair => pair.Key.State != pair.Value).ToList();
                 if (changed.Count == 0)

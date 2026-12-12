@@ -48,13 +48,30 @@ namespace GmodAddonManager.Core.Services
             });
         }
 
-        public Task ApplySwitchSetAsync(string id)
+        public Task ApplySwitchSetAsync(string id) => TryApplySwitchSetAsync(id, expected: null);
+
+        public Task<bool> TryApplySwitchSetAsync(string id, GamImportRuntimeImpact? expected)
         {
             return ApplyBatchAsync(
                 () => configuration.SwitchSets[FindSwitchSetIndex(configuration.SwitchSets, id)].AssetStates,
                 expected: null,
                 UndoActionType.AssetStatesChanged,
-                reconcileUnchanged: true);
+                reconcileUnchanged: true,
+                expectedRuntime: expected);
+        }
+
+        public GamImportRuntimeImpact PreviewSwitchSetRuntime(string id)
+        {
+            var set = configuration.SwitchSets[FindSwitchSetIndex(configuration.SwitchSets, id)];
+            return PreviewBatchRuntime(GetBatchTargets(set.AssetStates));
+        }
+
+        private GamImportRuntimeImpact PreviewBatchRuntime(Dictionary<Asset, AddonState> targets)
+        {
+            if (!TryGetSubscribedAddonIdSet("PreviewSwitchSet", out var subscriptions))
+                return new GamImportRuntimeImpact(false, new Dictionary<string, bool>());
+            var desired = BuildExpectedStatesForAssets(ProjectStates(targets), subscriptions);
+            return ReadGamImportRuntimeImpact(desired);
         }
 
         public (int Enabled, int Disabled, int Excluded, int NewAssets, int RemovedAssets) GetSwitchSetChanges(SwitchSet set)
