@@ -117,6 +117,15 @@
                         <PathIcon Data="{StaticResource SaveIcon}" Width="16" Height="16"/>
                     </Button>
 
+                    <Button Command="{Binding OpenEnvironmentCommand}"
+                            IsEnabled="{Binding AssetListViewModel.IsAssetMutationEnabled}"
+                            ToolTip.Tip="{loc:Localize Environment.Title}"
+                            AutomationProperties.Name="{loc:Localize Environment.Title}"
+                            Width="32" Height="32">
+                        <PathIcon Data="M2 3H10V21H2Z M4 5V19H8V5Z M14 3H22V21H14Z M16 5V19H20V5Z M5 8H7V10H5Z M5 12H7V14H5Z M17 8H19V10H17Z M17 15H19V17H17Z"
+                                  Width="16" Height="16"/>
+                    </Button>
+
                     <Button Command="{Binding AllOffCommand}"
                             IsEnabled="{Binding AssetListViewModel.IsAssetMutationEnabled}"
                             ToolTip.Tip="{loc:Localize MainWindow.AllOffTooltip}"

@@ -1,0 +1,125 @@
+using Avalonia;
+using Avalonia.Controls;
+using Avalonia.Headless;
+using Avalonia.Headless.XUnit;
+using Avalonia.Input;
+using Avalonia.VisualTree;
+using GmodAddonManager.Core.Models;
+using GmodAddonManager.Core.Services;
+using GmodAddonManager.UI.Services;
+using GmodAddonManager.UI.Views;
+
+namespace GmodAddonManager.UI.Tests;
+
+public sealed class EnvironmentDialogTests : IDisposable
+{
+    private readonly string root = Path.Combine(Path.GetTempPath(), "gam-environment-" + Guid.NewGuid().ToString("N"));
+
+    private async Task<AddonManager> CreateManager()
+    {
+        var manifest = Path.Combine(root, "appworkshop_4000.acf");
+        var workshop = Path.Combine(root, "workshop");
+        var gmod = Path.Combine(root, "gmod");
+        Directory.CreateDirectory(workshop);
+        Directory.CreateDirectory(Path.Combine(gmod, "garrysmod", "cfg"));
+        File.WriteAllText(manifest, """
+            "AppWorkshop" {
+                "WorkshopItemDetails" { "100" { "subscribedby" "1" } "200" { "subscribedby" "1" } }
+                "WorkshopItemsInstalled" { "100" { "size" "1" } "200" { "size" "1" } }
+            }
+            """);
+        new GmodAddonStateStore(gmod).WriteDisabledIds(["200", "999"]);
+        var manager = new AddonManager(new AddonManagerOptions
+        {
+            CustomWorkshopCacheFilePaths = [manifest], CustomWorkshopPath = workshop,
+            CustomGmodInstallPath = gmod, CustomAppDataPath = Path.Combine(root, "profile"),
+            DisableCacheScan = true, DisableMode = DisableMode.Soft
+        });
+        await manager.InitializeAsync();
+        return manager;
+    }
+
+    [AvaloniaFact]
+    public async Task HistorySurvivesReopenAndComparesFileChangesWithoutApplying()
+    {
+        using var manager = await CreateManager();
+        var store = new GmodAddonStateStore(manager.GmodInstallPath!);
+        var dialog = new EnvironmentDialog(manager) { Width = 600, Height = 500 };
+        dialog.Show();
+        try
+        {
+            await Ready(dialog);
+            var rows = dialog.FindControl<ListBox>("Results")!;
+            Assert.Single(rows.Items);
+            dialog.FindControl<TextBox>("RecordName")!.Text = "Hallway";
+            await Task.Delay(50);
+            Click(dialog, "SaveRecord");
+            await Ready(dialog);
+            var history = new EnvironmentHistory(manager.GetManagerPath());
+            var record = Assert.Single(history.List(out var damaged));
+            Assert.Equal(0, damaged);
+            Assert.Equal("Hallway", record.Name);
+            Assert.Equal(["100"], record.Enabled.Keys);
+        }
+        finally { dialog.Close(); }
+
+        store.WriteDisabledIds(["100", "999"]);
+        var bytes = File.ReadAllBytes(store.NoMountFilePath);
+        dialog = new EnvironmentDialog(manager);
+        dialog.Show();
+        try
+        {
+            await Ready(dialog);
+            var result = dialog.FindControl<ListBox>("Results")!.Items.Cast<EnvironmentRow>().ToArray();
+            Assert.Contains(result, row => row.Id == "100" && row.Kind == EnvironmentDifference.Disabled);
+            Assert.Contains(result, row => row.Id == "200" && row.Kind == EnvironmentDifference.Extra);
+            Click(dialog, "DeleteRecord");
+            await Ready(dialog);
+            Click(dialog, "ConfirmDelete");
+            await Ready(dialog);
+            Assert.Empty(new EnvironmentHistory(manager.GetManagerPath()).List(out _));
+            Assert.Equal(bytes, File.ReadAllBytes(store.NoMountFilePath));
+        }
+        finally { dialog.Close(); }
+    }
+
+    [AvaloniaFact]
+    public async Task OneDamagedHistoryFileCannotHideOtherRecordsOrLoadPathsFromNames()
+    {
+        using var manager = await CreateManager();
+        var history = new EnvironmentHistory(manager.GetManagerPath());
+        var saved = history.Save("../scene", manager.ReadAddonEnvironment());
+        var folder = Path.Combine(manager.GetManagerPath(), "environment-history");
+        File.WriteAllText(Path.Combine(folder, Guid.NewGuid().ToString("N") + ".json"), "{bad");
+        var record = Assert.Single(history.List(out var damaged));
+        Assert.Equal(1, damaged);
+        Assert.Equal(saved.Id, record.Id);
+        Assert.Equal("../scene", record.Name);
+        Assert.False(File.Exists(Path.Combine(manager.GetManagerPath(), "scene.json")));
+    }
+
+    internal static async Task Ready(Window dialog)
+    {
+        await Task.Delay(80);
+        for (var i = 0; i < 200 && !dialog.FindControl<Grid>("LayoutRoot")!.IsEnabled; i++)
+            await Task.Delay(20);
+        Assert.True(dialog.FindControl<Grid>("LayoutRoot")!.IsEnabled);
+        dialog.UpdateLayout();
+    }
+
+    internal static void Click(Window dialog, string name)
+    {
+        var button = dialog.FindControl<Button>(name)!;
+        Assert.True(button.IsEffectivelyVisible && button.IsEffectivelyEnabled, name);
+        var point = button.TranslatePoint(new Point(button.Bounds.Width / 2, button.Bounds.Height / 2), dialog)!.Value;
+        var hit = dialog.InputHitTest(point) as Visual;
+        Assert.True(hit == button || hit?.GetVisualAncestors().Contains(button) == true, name);
+        dialog.MouseDown(point, MouseButton.Left, RawInputModifiers.LeftMouseButton);
+        dialog.MouseUp(point, MouseButton.Left, RawInputModifiers.None);
+    }
+
+    public void Dispose()
+    {
+        if (Directory.Exists(root)) Directory.Delete(root, true);
+    }
+}

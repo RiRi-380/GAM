@@ -1,0 +1,217 @@
+using System;
+using System.Collections.Generic;
+using System.Linq;
+using System.Threading.Tasks;
+using Avalonia.Controls;
+using Avalonia.Interactivity;
+using GmodAddonManager.Core.Models;
+using GmodAddonManager.Core.Services;
+using GmodAddonManager.UI.Services;
+
+namespace GmodAddonManager.UI.Views;
+
+public sealed record EnvironmentRow(string Id, EnvironmentDifference? Kind, string Label, string Name, string Detail);
+
+public partial class EnvironmentDialog : Window
+{
+    private readonly AddonManager? manager;
+    private readonly EnvironmentHistory? history;
+    private AddonEnvironment? current;
+    private EnvironmentRecord? deleting;
+    private IReadOnlyList<EnvironmentRow> rows = [];
+    private bool busy;
+
+    public EnvironmentDialog()
+    {
+        InitializeComponent();
+        Closing += (_, e) => e.Cancel = busy;
+    }
+
+    public EnvironmentDialog(AddonManager manager) : this()
+    {
+        this.manager = manager;
+        history = new EnvironmentHistory(manager.GetManagerPath());
+        Opened += (_, _) => RefreshRecords();
+    }
+
+    private void RefreshRecords(Guid? select = null)
+    {
+        Run(async () =>
+        {
+            var selected = select ?? (References.SelectedItem as EnvironmentRecord)?.Id;
+            current = null;
+            CurrentSummary.Text = L.Get("Environment.Loading");
+            ResetDelete();
+            await ReloadHistoryAsync(selected);
+            await RefreshCurrentAsync();
+        });
+    }
+
+    private async Task RefreshCurrentAsync()
+    {
+        current = null;
+        Render();
+        current = await Task.Run(manager!.ReadAddonEnvironment);
+        CurrentSummary.Text = L.Format("Environment.Summary", current.Enabled.Count, current.Items.Count,
+            current.MismatchCount, current.ObservedUtc.ToLocalTime().ToString("HH:mm:ss"));
+        Render();
+    }
+
+    private void OnRefresh(object? sender, RoutedEventArgs args) => RefreshRecords();
+
+    private void OnNameChanged(object? sender, TextChangedEventArgs args) => UpdateButtons();
+
+    private void UpdateButtons()
+    {
+        if (SaveRecord == null || References == null || DeleteRecord == null) return;
+        SaveRecord.IsEnabled = current != null && !string.IsNullOrWhiteSpace(RecordName.Text) && deleting == null;
+        DeleteRecord.IsEnabled = deleting == null && References.SelectedItem != null;
+    }
+
+    private void OnSave(object? sender, RoutedEventArgs args)
+    {
+        if (current == null || string.IsNullOrWhiteSpace(RecordName.Text)) return;
+        var name = RecordName.Text.Trim();
+        Run(async () =>
+        {
+            await RefreshCurrentAsync();
+            var saved = await Task.Run(() => history!.Save(name, current!));
+            RecordName.Clear();
+            await ReloadHistoryAsync(saved.Id);
+            Status.Text = L.Get("Environment.Saved");
+        });
+    }
+
+    private void OnRequestDelete(object? sender, RoutedEventArgs args)
+    {
+        if (References.SelectedItem is not EnvironmentRecord record) return;
+        deleting = record;
+        DeleteQuestion.Text = L.Format("Environment.Delete", record.Name);
+        DeletePrompt.IsVisible = true;
+        References.IsEnabled = false;
+        UpdateButtons();
+    }
+
+    private void ResetDelete()
+    {
+        deleting = null;
+        DeletePrompt.IsVisible = false;
+        References.IsEnabled = true;
+        UpdateButtons();
+    }
+
+    private void OnCancelDelete(object? sender, RoutedEventArgs args) => ResetDelete();
+
+    private void OnDelete(object? sender, RoutedEventArgs args)
+    {
+        if (deleting == null) return;
+        var target = deleting;
+        Run(async () =>
+        {
+            await Task.Run(() => history!.Delete(target.Id));
+            ResetDelete();
+            await ReloadHistoryAsync(null);
+        });
+    }
+
+    private async Task ReloadHistoryAsync(Guid? id)
+    {
+        var (items, damaged) = await Task.Run(() =>
+        {
+            var records = history!.List(out var count);
+            return (records, count);
+        });
+        Notice.Text = damaged > 0 ? L.Format("Environment.Damaged", damaged) : string.Empty;
+        References.ItemsSource = items;
+        References.SelectedItem = items.FirstOrDefault(r => r.Id == id) ?? (items.Count > 0 ? items[0] : null);
+        Render();
+    }
+
+    private void OnReferenceChanged(object? sender, SelectionChangedEventArgs args)
+    {
+        if (manager != null && !busy) Render();
+    }
+
+    private void Render()
+    {
+        UpdateButtons();
+        var reference = References.SelectedItem as EnvironmentRecord;
+        if (current == null)
+        {
+            CurrentSummary.Text = L.Get("Environment.Unavailable");
+            rows = [];
+        }
+        else if (reference == null)
+        {
+            rows = current.Enabled.Select(pair => MakeRow(pair.Key, null, null)).ToArray();
+        }
+        else
+        {
+            rows = current.Compare(reference.Enabled)
+                .OrderBy(item => item.Difference).ThenBy(item => item.Id, StringComparer.Ordinal)
+                .Select(item => MakeRow(item.Id, item.Difference, reference.Enabled.GetValueOrDefault(item.Id)))
+                .ToArray();
+        }
+
+        var filters = new List<RowFilter> { new(null, L.Format("Environment.All", rows.Count)) };
+        foreach (var group in rows.Where(row => row.Kind != null).GroupBy(row => row.Kind))
+            filters.Add(new RowFilter(group.Key, $"{group.First().Label}  ({group.Count()})"));
+        Filter.ItemsSource = filters;
+        Filter.SelectedIndex = 0;
+        Results.ItemsSource = rows;
+        CopyMissing.Content = L.Get("GamAssetFile.CopyMissingIds");
+        CopyMissing.SetIds(rows.Where(r => r.Kind == EnvironmentDifference.NotSubscribed).Select(r => r.Id).ToArray());
+        Status.Text = reference == null ? L.Get("Environment.CurrentOnly") :
+            L.Format("Environment.Compared", rows.Count(r => r.Kind is not (EnvironmentDifference.Same or
+                EnvironmentDifference.DateUnknown)), rows.Count(r => r.Kind == EnvironmentDifference.DateUnknown));
+    }
+
+    private EnvironmentRow MakeRow(string id, EnvironmentDifference? kind, DateTime? referenceDate)
+    {
+        current!.Items.TryGetValue(id, out var item);
+        var label = kind == null ? L.Get("Environment.Current") : L.Get("Environment." + kind);
+        var name = string.IsNullOrWhiteSpace(item?.Title) ? id : item.Title;
+        var detail = kind == null
+            ? L.Format("Environment.OneDate", id, DateLabel(item?.WorkshopUpdatedUtc))
+            : L.Format("Environment.Dates", id, DateLabel(referenceDate), DateLabel(item?.WorkshopUpdatedUtc));
+        return new EnvironmentRow(id, kind, label, name, detail);
+    }
+
+    private static string DateLabel(DateTime? value) => value?.ToLocalTime().ToString("yyyy-MM-dd HH:mm:ss") ?? "—";
+
+    private sealed record RowFilter(EnvironmentDifference? Kind, string Label)
+    {
+        public override string ToString() => Label;
+    }
+
+    private void OnFilterChanged(object? sender, SelectionChangedEventArgs args)
+    {
+        if (Results == null) return;
+        var kind = (Filter.SelectedItem as RowFilter)?.Kind;
+        Results.ItemsSource = kind == null ? rows : rows.Where(row => row.Kind == kind).ToArray();
+    }
+
+    private async void Run(Func<Task> work)
+    {
+        if (busy) return;
+        busy = true;
+        LayoutRoot.IsEnabled = false;
+        try
+        {
+            await work();
+        }
+        catch (Exception ex)
+        {
+            SafeFileLogger.TryLogException("EnvironmentDialog", ex);
+            Notice.Text = L.Get("Environment.Failed");
+        }
+        finally
+        {
+            LayoutRoot.IsEnabled = true;
+            busy = false;
+            UpdateButtons();
+        }
+    }
+
+    private void OnClose(object? sender, RoutedEventArgs args) => Close();
+}

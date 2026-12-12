@@ -80,6 +80,7 @@ public sealed class MainWindowViewModel : ViewModelBase, IDisposable
         UndoCommand = ReactiveCommand.CreateFromTask(UndoLastActionAsync);
         AllOffCommand = ReactiveCommand.CreateFromTask(AllOffAsync);
         OpenSettingsCommand = ReactiveCommand.CreateFromTask(OpenSettingsAsync);
+        OpenEnvironmentCommand = ReactiveCommand.CreateFromTask(OpenEnvironmentAsync);
         OpenSwitchSetsCommand = ReactiveCommand.CreateFromTask(OpenSwitchSetsAsync);
         ResetManagerCommand = ReactiveCommand.CreateFromTask(ResetManagerAsync);
 
@@ -307,6 +308,7 @@ public sealed class MainWindowViewModel : ViewModelBase, IDisposable
     public ReactiveCommand<Unit, Unit> UndoCommand { get; }
     public ReactiveCommand<Unit, Unit> AllOffCommand { get; }
     public ReactiveCommand<Unit, Unit> OpenSettingsCommand { get; }
+    public ReactiveCommand<Unit, Unit> OpenEnvironmentCommand { get; }
     public ReactiveCommand<Unit, Unit> OpenSwitchSetsCommand { get; }
     public ReactiveCommand<Unit, Unit> ResetManagerCommand { get; }
     
@@ -895,6 +897,15 @@ public sealed class MainWindowViewModel : ViewModelBase, IDisposable
             AddonState.Excluded => L.Get("AssetList.Excluded") ?? "Excluded",
             _ => state.ToString()
         };
+    }
+
+    private async Task OpenEnvironmentAsync()
+    {
+        if (!isInitialized || IsBusy || !AssetListViewModel.IsAssetMutationEnabled ||
+            Avalonia.Application.Current?.ApplicationLifetime is not
+                Avalonia.Controls.ApplicationLifetimes.IClassicDesktopStyleApplicationLifetime { MainWindow: { } owner })
+            return;
+        await new EnvironmentDialog(addonManager).ShowDialog(owner);
     }
 
     private async Task OpenSwitchSetsAsync()
