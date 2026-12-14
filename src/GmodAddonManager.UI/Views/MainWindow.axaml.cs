@@ -25,6 +25,7 @@ public partial class MainWindow : Window, IDisposable
     private int _resourcesDisposed;
     private int _startupStarted;
     private bool _isClosed;
+    private bool _windowPointerHandlerAttached;
     private ResponsiveLayoutKind? _responsiveLayoutKind;
     
     public MainWindow()
@@ -93,11 +94,96 @@ public partial class MainWindow : Window, IDisposable
     protected override void OnKeyDown(KeyEventArgs e)
     {
         base.OnKeyDown(e);
-        if (!e.Handled && e.Key == Key.Escape && AssetPaneScrim.IsVisible)
+        if (e.Handled)
         {
-            AssetSplitView.IsPaneOpen = false;
-            AssetPaneToggleButton.Focus();
+            return;
+        }
+
+        if (e.Key == Key.Escape)
+        {
+            if (AssetPaneScrim.IsVisible)
+            {
+                AssetSplitView.IsPaneOpen = false;
+                AssetPaneToggleButton.Focus();
+                e.Handled = true;
+                return;
+            }
+
+            if (_searchTextBox is { IsFocused: true } &&
+                !string.IsNullOrEmpty(_searchTextBox.Text))
+            {
+                _searchTextBox.Text = string.Empty;
+                e.Handled = true;
+                return;
+            }
+        }
+
+        if (DataContext is not MainWindowViewModel viewModel ||
+            viewModel.TrialRecoveryRequired ||
+            viewModel.IsBusy)
+        {
+            return;
+        }
+
+        var isTextInputFocused = IsTextInputFocused();
+        if (e.Key == Key.F && e.KeyModifiers == KeyModifiers.Control)
+        {
+            var searchBox = _searchTextBox ??= this.FindControl<TextBox>("SearchTextBox");
+            if (searchBox is { IsEnabled: true, IsEffectivelyVisible: true })
+            {
+                searchBox.Focus();
+                searchBox.SelectAll();
+                e.Handled = true;
+            }
+            return;
+        }
+
+        if (isTextInputFocused)
+        {
+            return;
+        }
+
+        if (e.Key == Key.Z && e.KeyModifiers == KeyModifiers.Control &&
+            viewModel.CanUndo &&
+            viewModel.AssetListViewModel.IsAssetMutationEnabled)
+        {
+            _ = ExecuteCommandSafeAsync(viewModel.UndoCommand, "MainWindow.ShortcutUndo");
             e.Handled = true;
+            return;
+        }
+
+        if ((e.Key == Key.F5 && e.KeyModifiers == KeyModifiers.None ||
+             e.Key == Key.R && e.KeyModifiers == KeyModifiers.Control) &&
+            viewModel.AssetListViewModel.IsAssetMutationEnabled)
+        {
+            _ = ExecuteCommandSafeAsync(viewModel.RefreshCommand, "MainWindow.ShortcutRefresh");
+            e.Handled = true;
+        }
+    }
+
+    private bool IsTextInputFocused()
+    {
+        var focused = FocusManager?.GetFocusedElement() as Visual;
+        return focused != null &&
+               (focused is TextBox || focused.FindAncestorOfType<TextBox>() != null);
+    }
+
+    private static async Task ExecuteCommandSafeAsync(
+        ReactiveUI.ReactiveCommand<System.Reactive.Unit, System.Reactive.Unit> command,
+        string context)
+    {
+        try
+        {
+            var tcs = new TaskCompletionSource<object?>(TaskCreationOptions.RunContinuationsAsynchronously);
+            command.Execute().Subscribe(
+                _ => { },
+                ex => tcs.TrySetException(ex),
+                () => tcs.TrySetResult(null));
+            await tcs.Task;
+        }
+        catch (Exception ex)
+        {
+            SafeFileLogger.TryLogException(context, ex);
         }
     }
 
@@ -292,16 +378,6 @@ public partial class MainWindow : Window, IDisposable
             
             // 検索ボックスの参照を取得
             _searchTextBox = this.FindControl<TextBox>("SearchTextBox");
-            
-            // 検索ボックスのLostFocusイベントをハンドリング
-            if (_searchTextBox != null)
-            {
-                _searchTextBox.LostFocus += (s, args) =>
-                {
-                    // フォーカスが失われた時の処理
-                    // 特に何もしなくても、自動的に青枠とカーソルが消える
-                };
-            }
         }
         catch (OperationCanceledException) when (_isClosed)
         {
@@ -316,24 +392,49 @@ public partial class MainWindow : Window, IDisposable
     protected override void OnAttachedToVisualTree(VisualTreeAttachmentEventArgs e)
     {
         base.OnAttachedToVisualTree(e);
-        
-        // Windowのどこかをクリックした時の処理
-        this.AddHandler(PointerPressedEvent, (sender, args) =>
+        _searchTextBox ??= this.FindControl<TextBox>("SearchTextBox");
+
+        if (!_windowPointerHandlerAttached)
         {
-            // クリックされた要素を取得
-            var source = args.Source as Control;
-            
-            // 検索ボックスがフォーカスを持っていて、クリックされた要素が検索ボックスでない場合
-            if (_searchTextBox != null && _searchTextBox.IsFocused && source != _searchTextBox)
-            {
-                // DockPanelにフォーカスを移す（これで検索ボックスのフォーカスが外れる）
-                var dockPanel = this.FindControl<DockPanel>("MainDockPanel");
-                if (dockPanel != null)
-                {
-                    dockPanel.Focus();
-                }
-            }
-        }, RoutingStrategies.Tunnel);
+            AddHandler(PointerPressedEvent, OnWindowPointerPressed, RoutingStrategies.Tunnel);
+            _windowPointerHandlerAttached = true;
+        }
+    }
+
+    protected override void OnDetachedFromVisualTree(VisualTreeAttachmentEventArgs e)
+    {
+        DetachWindowPointerHandler();
+        base.OnDetachedFromVisualTree(e);
+    }
+
+    private void OnWindowPointerPressed(object? sender, PointerPressedEventArgs args)
+    {
+        var searchBox = _searchTextBox ??= this.FindControl<TextBox>("SearchTextBox");
+        if (searchBox == null || !searchBox.IsFocused)
+        {
+            return;
+        }
+
+        var source = args.Source as Visual;
+        if (source != null &&
+            (ReferenceEquals(source, searchBox) || searchBox.IsVisualAncestorOf(source)))
+        {
+            return;
+        }
+
+        var dockPanel = this.FindControl<DockPanel>("MainDockPanel");
+        dockPanel?.Focus();
+    }
+
+    private void DetachWindowPointerHandler()
+    {
+        if (!_windowPointerHandlerAttached)
+        {
+            return;
+        }
+
+        RemoveHandler(PointerPressedEvent, OnWindowPointerPressed);
+        _windowPointerHandlerAttached = false;
     }
 
     protected override void OnClosing(WindowClosingEventArgs e)
@@ -371,6 +472,7 @@ public partial class MainWindow : Window, IDisposable
         ClearAddonDrag();
         _addonDragTimer.Tick -= OnAddonDragTick;
         RemoveHandler(KeyDownEvent, OnAddonDragKeyDown);
+        DetachWindowPointerHandler();
         Deactivated -= OnAddonDragWindowDeactivated;
         GC.SuppressFinalize(this);
     }

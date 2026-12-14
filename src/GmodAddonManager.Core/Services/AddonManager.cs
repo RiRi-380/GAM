@@ -12312,6 +12312,7 @@ namespace GmodAddonManager.Core.Services
             await assetStatesGate.WaitAsync();
             try
             {
+                RequireNoActiveTrial();
                 // A batch records its Undo only after its first durable save. A dialog
                 // can also have confirmed a different action while waiting for that save.
                 if (expectedAction != null && !ReferenceEquals(undoManager.PeekLastAction(), expectedAction))

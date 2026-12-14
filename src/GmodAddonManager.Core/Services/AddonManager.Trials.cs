@@ -81,37 +81,55 @@ public partial class AddonManager
 
     public async Task KeepCurrentTrialSettingsAsync()
     {
-        await _runtimeReconcileGate.WaitAsync();
+        await assetStatesGate.WaitAsync();
         try
         {
-            await Task.Run(() => ExecuteWithConfigurationPathMutex(() =>
+            await _runtimeReconcileGate.WaitAsync();
+            try
             {
-                if (!trialActive) return;
-                if (TrialGameRunning)
-                    throw new InvalidOperationException("Close GMod before accepting the current settings.");
-                // Explicit opt-out leaves GMod untouched and retains the original recovery evidence.
-                File.Move(TrialPath, TrialPath + "." + Guid.NewGuid().ToString("N") + ".archived");
-                trialActive = recoverTrialOnRefresh = false;
-            }));
+                await Task.Run(() => ExecuteWithConfigurationPathMutex(() =>
+                {
+                    if (!trialActive) return;
+                    if (TrialGameRunning)
+                        throw new InvalidOperationException("Close GMod before accepting the current settings.");
+                    // Explicit opt-out leaves GMod untouched and retains the original recovery evidence.
+                    File.Move(TrialPath, TrialPath + "." + Guid.NewGuid().ToString("N") + ".archived");
+                    trialActive = recoverTrialOnRefresh = false;
+                }));
+            }
+            finally
+            {
+                _runtimeReconcileGate.Release();
+            }
         }
         finally
         {
-            _runtimeReconcileGate.Release();
+            assetStatesGate.Release();
         }
     }
 
     private async Task ChangeTrialAsync(HashSet<string>? original, HashSet<string> next)
     {
-        if (!_initializationCompleted || !await _runtimeReconcileGate.WaitAsync(0))
+        if (!_initializationCompleted || !await assetStatesGate.WaitAsync(0))
             throw new InvalidOperationException("Addon state is not ready or another operation is running.");
 
+        var runtimeGateAcquired = false;
         try
         {
+            if (!await _runtimeReconcileGate.WaitAsync(0))
+                throw new InvalidOperationException("Addon state is not ready or another operation is running.");
+            runtimeGateAcquired = true;
+
             await Task.Run(() => ExecuteWithConfigurationPathMutex(() => ChangeTrial(original, next)));
         }
         finally
         {
-            _runtimeReconcileGate.Release();
+            if (runtimeGateAcquired)
+            {
+                _runtimeReconcileGate.Release();
+            }
+
+            assetStatesGate.Release();
         }
     }
 

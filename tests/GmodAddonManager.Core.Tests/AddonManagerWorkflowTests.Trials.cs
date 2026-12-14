@@ -409,6 +409,100 @@ public sealed partial class AddonManagerWorkflowTests
         Assert.Equal(["999"], new GmodAddonStateStore(gmodRootPath).ReadSnapshot().DisabledIds);
     }
 
+    [Fact]
+    public async Task TrialStartIsRejectedWhileBatchStateGateIsHeld()
+    {
+        using var manager = await CreateInitializedManager();
+        var asset = AddAsset(manager, "BatchTarget", AddonState.Disabled, "100");
+        await manager.SaveConfigurationImmediatelyAsync();
+        var saveGate = (SemaphoreSlim)typeof(AddonManager)
+            .GetField("_configurationSaveGate", BindingFlags.Instance | BindingFlags.NonPublic)!
+            .GetValue(manager)!;
+        var mountBefore = File.ReadAllBytes(noMountPath);
+
+        await saveGate.WaitAsync();
+        Task batchTask;
+        try
+        {
+            batchTask = manager.ApplyAssetStatesAsync(new Dictionary<string, AddonState>
+            {
+                [asset.Id] = AddonState.Enabled
+            });
+            await Assert.ThrowsAsync<InvalidOperationException>(() =>
+                manager.ApplyTrialAsync(["100", "200"], ["100"]));
+            Assert.False(manager.HasActiveTrial);
+            Assert.False(File.Exists(TrialJournalPath));
+            Assert.Equal(mountBefore, File.ReadAllBytes(noMountPath));
+        }
+        finally
+        {
+            saveGate.Release();
+        }
+
+        await batchTask.WaitAsync(TimeSpan.FromSeconds(10));
+        Assert.Equal(AddonState.Enabled, asset.GetWholeState());
+
+        await manager.ApplyTrialAsync(["100", "200"], ["100"]);
+        Assert.True(manager.HasActiveTrial);
+        await manager.RestoreTrialAsync();
+        Assert.False(manager.HasActiveTrial);
+    }
+
+    [Fact]
+    public async Task QueuedBatchGroupAndUndoRecheckTrialGuardAfterAcquiringStateGate()
+    {
+        using var manager = await CreateInitializedManager();
+        var asset = await manager.CreateAssetAsync("Target");
+        asset.AddAddon("100");
+        var group = await manager.CreateAssetGroupAsync("Group", [asset.Id]);
+        await manager.SaveConfigurationImmediatelyAsync();
+        var lastUndo = manager.GetUndoManager().PeekLastAction();
+        Assert.NotNull(lastUndo);
+        var configBefore = File.ReadAllBytes(Path.Combine(appDataPath, "config.json"));
+        var mountBefore = File.ReadAllBytes(noMountPath);
+
+        var statesGate = (SemaphoreSlim)typeof(AddonManager)
+            .GetField("assetStatesGate", BindingFlags.Instance | BindingFlags.NonPublic)!
+            .GetValue(manager)!;
+        var trialField = typeof(AddonManager)
+            .GetField("trialActive", BindingFlags.Instance | BindingFlags.NonPublic)!;
+
+        await statesGate.WaitAsync();
+        Task batchTask;
+        Task<bool> groupTask;
+        Task<bool> undoTask;
+        try
+        {
+            batchTask = manager.ApplyAssetStatesAsync(new Dictionary<string, AddonState>
+            {
+                [asset.Id] = AddonState.Excluded
+            });
+            groupTask = manager.TryApplyAssetGroupStateAsync(group.Id, AddonState.Excluded, expected: null);
+            undoTask = manager.UndoLastActionAsync();
+            trialField.SetValue(manager, true);
+        }
+        finally
+        {
+            statesGate.Release();
+        }
+
+        await Assert.ThrowsAsync<InvalidOperationException>(() => batchTask.WaitAsync(TimeSpan.FromSeconds(10)));
+        await Assert.ThrowsAsync<InvalidOperationException>(() => groupTask.WaitAsync(TimeSpan.FromSeconds(10)));
+        await Assert.ThrowsAsync<InvalidOperationException>(() => undoTask.WaitAsync(TimeSpan.FromSeconds(10)));
+
+        Assert.Equal(AddonState.Enabled, asset.GetWholeState());
+        Assert.Same(lastUndo, manager.GetUndoManager().PeekLastAction());
+        Assert.Equal(configBefore, File.ReadAllBytes(Path.Combine(appDataPath, "config.json")));
+        Assert.Equal(mountBefore, File.ReadAllBytes(noMountPath));
+
+        trialField.SetValue(manager, false);
+        await manager.ApplyAssetStatesAsync(new Dictionary<string, AddonState>
+        {
+            [asset.Id] = AddonState.Excluded
+        });
+        Assert.Equal(AddonState.Excluded, asset.GetWholeState());
+    }
+
     private AddonManager NewTrialManager(string installPath) => new(new AddonManagerOptions
     {
         CustomWorkshopPath = workshopPath,

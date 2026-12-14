@@ -43,7 +43,7 @@
                                   FontSize="16" 
                                   FontWeight="Bold"/>
                         
-                        <Grid RowDefinitions="Auto,8,Auto,8,Auto,8,Auto" 
+                        <Grid RowDefinitions="Auto,8,Auto,8,Auto,8,Auto,8,Auto,8,Auto" 
                               ColumnDefinitions="Auto,*,Auto">
                             
                             <PathIcon Grid.Row="0" Grid.Column="0" 
@@ -79,16 +79,33 @@
                                       Text="{Binding DisabledAddons}" 
                                       FontWeight="Bold"
                                       Foreground="#FF9800"/>
-                            
+
                             <PathIcon Grid.Row="6" Grid.Column="0" 
-                                     Data="{StaticResource HardDriveIcon}" 
+                                     Data="{StaticResource InfoIcon}" 
                                      Width="16" Height="16"
                                      Margin="0,0,8,0"/>
                             <TextBlock Grid.Row="6" Grid.Column="1" 
-                                      Text="{loc:Localize Dashboard.TotalSize}"/>
+                                      Text="{loc:Localize Dashboard.ActualState}"/>
                             <TextBlock Grid.Row="6" Grid.Column="2" 
+                                      Text="{Binding ActualStateSummary}" 
+                                      FontWeight="SemiBold"/>
+                            
+                            <PathIcon Grid.Row="8" Grid.Column="0" 
+                                     Data="{StaticResource HardDriveIcon}" 
+                                     Width="16" Height="16"
+                                     Margin="0,0,8,0"/>
+                            <TextBlock Grid.Row="8" Grid.Column="1" 
+                                      Text="{loc:Localize Dashboard.TotalSize}"/>
+                            <TextBlock Grid.Row="8" Grid.Column="2" 
                                       Text="{Binding TotalSize}" 
                                       FontWeight="Bold"/>
+
+                            <TextBlock Grid.Row="10" Grid.Column="0" Grid.ColumnSpan="3"
+                                      Text="{Binding PendingChangesText}"
+                                      Foreground="#FFCB7C"
+                                      FontSize="12"
+                                      TextWrapping="Wrap"
+                                      IsVisible="{Binding HasPendingChanges}"/>
                         </Grid>
                     </StackPanel>
                 </Border>

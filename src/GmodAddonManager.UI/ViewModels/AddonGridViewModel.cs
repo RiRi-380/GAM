@@ -1097,6 +1097,16 @@ public sealed class AddonGridViewModel : ViewModelBase, IDisposable
         }
     }
 
+    internal void RefreshDashboardIfCreated()
+    {
+        dashboardViewModel?.Refresh();
+    }
+
+    internal void RefreshDashboardRecentActivitiesIfCreated()
+    {
+        dashboardViewModel?.RefreshRecentActivitiesIfChanged();
+    }
+
     public int TotalAddonsCount => AllAddons.Count;
     public int FilteredAddonsCount => FilteredAddons.Count;
     

@@ -5,6 +5,7 @@ using System.Linq;
 using System.Reactive;
 using System.Security.Cryptography;
 using ReactiveUI;
+using GmodAddonManager.Core.Models;
 using GmodAddonManager.Core.Services;
 using GmodAddonManager.UI.Services;
 
@@ -17,14 +18,19 @@ namespace GmodAddonManager.UI.ViewModels
         private int _totalAddons;
         private int _enabledAddons;
         private int _disabledAddons;
+        private string _actualStateSummary = "";
+        private string _pendingChangesText = "";
+        private bool _hasPendingChanges;
         private string _totalSize = "0 B";
         private string _currentTip = "";
+        private string? _lastUndoActionId;
+        private int _lastRecentCount = -1;
         
         public DashboardViewModel(AddonManager addonManager)
         {
             _addonManager = addonManager;
             
-            // 繧ｳ繝槭Φ繝峨・蛻晄悄蛹・
+            // コマンドの初期化
             CheckNewAddonsCommand = ReactiveCommand.Create(() =>
             {
                 var mainViewModel = ViewModelLocator.MainWindowViewModel;
@@ -36,8 +42,7 @@ namespace GmodAddonManager.UI.ViewModels
                 }
             });
             
-            UpdateStatistics();
-            LoadRecentActivities();
+            Refresh();
             ShowRandomTip();
         }
         
@@ -60,6 +65,24 @@ namespace GmodAddonManager.UI.ViewModels
             get => _disabledAddons;
             private set => SetAndRaise(ref _disabledAddons, value);
         }
+
+        public string ActualStateSummary
+        {
+            get => _actualStateSummary;
+            private set => SetAndRaise(ref _actualStateSummary, value);
+        }
+
+        public string PendingChangesText
+        {
+            get => _pendingChangesText;
+            private set => SetAndRaise(ref _pendingChangesText, value);
+        }
+
+        public bool HasPendingChanges
+        {
+            get => _hasPendingChanges;
+            private set => SetAndRaise(ref _hasPendingChanges, value);
+        }
         
         public string TotalSize
         {
@@ -78,6 +101,33 @@ namespace GmodAddonManager.UI.ViewModels
         public bool HasRecentActivity => RecentActivities.Count > 0;
         
         public ReactiveCommand<Unit, Unit> CheckNewAddonsCommand { get; }
+
+        public void Refresh()
+        {
+            UpdateStatistics();
+            LoadRecentActivities();
+        }
+
+        public void RefreshRecentActivitiesIfChanged()
+        {
+            try
+            {
+                var undoManager = _addonManager.GetUndoManager();
+                var recent = undoManager.GetHistory(5);
+                var topId = recent.FirstOrDefault()?.Id;
+                if (recent.Count == _lastRecentCount &&
+                    string.Equals(topId, _lastUndoActionId, StringComparison.Ordinal))
+                {
+                    return;
+                }
+
+                ApplyRecentActivities(recent);
+            }
+            catch (Exception ex)
+            {
+                SafeFileLogger.TryLogException("DashboardViewModel.RefreshRecentActivitiesIfChanged", ex);
+            }
+        }
         
         public void UpdateStatistics()
         {
@@ -85,32 +135,131 @@ namespace GmodAddonManager.UI.ViewModels
             {
                 var config = _addonManager.GetConfiguration();
                 var resolvedStates = _addonManager.GetResolvedAddonStates();
-                TotalAddons = resolvedStates.Count;
+                var totalAddons = resolvedStates.Count;
+                TotalAddons = totalAddons;
                 EnabledAddons = resolvedStates.Values.Count(state => state.DesiredEnabled);
-                DisabledAddons = TotalAddons - EnabledAddons;
+                DisabledAddons = totalAddons - EnabledAddons;
+
+                var actualStates = _addonManager.CaptureState().States;
+                var observedEnabled = 0;
+                var observedDisabled = 0;
+                foreach (var addonId in resolvedStates.Keys)
+                {
+                    if (actualStates.TryGetValue(addonId, out var isEnabled))
+                    {
+                        if (isEnabled)
+                        {
+                            observedEnabled++;
+                        }
+                        else
+                        {
+                            observedDisabled++;
+                        }
+                    }
+                }
+
+                var observedUnknown = totalAddons - observedEnabled - observedDisabled;
+                if (totalAddons == 0)
+                {
+                    ActualStateSummary = L.Format("Dashboard.ActualStateCounts", 0, 0);
+                }
+                else if (observedUnknown == totalAddons)
+                {
+                    ActualStateSummary = L.Get("Common.Unknown");
+                }
+                else if (observedUnknown > 0)
+                {
+                    ActualStateSummary = L.Format(
+                        "Dashboard.ActualStateCountsWithUnknown",
+                        observedEnabled,
+                        observedDisabled,
+                        observedUnknown);
+                }
+                else
+                {
+                    ActualStateSummary = L.Format(
+                        "Dashboard.ActualStateCounts",
+                        observedEnabled,
+                        observedDisabled);
+                }
+
+                var pendingCount = _addonManager.PendingChangeCountProvider?.Invoke() ?? 0;
+                HasPendingChanges = pendingCount > 0;
+                PendingChangesText = pendingCount > 0
+                    ? L.Format("Status.PendingChangesCount", pendingCount)
+                    : string.Empty;
                 
-                // 繧ｵ繧､繧ｺ繧定ｨ育ｮ・
-                var totalBytes = resolvedStates.Keys
-                    .Where(config.AddonMetadata.ContainsKey)
-                    .Sum(addonId => config.AddonMetadata[addonId].Size);
-                
-                TotalSize = FormatFileSize(totalBytes);
+                // メタデータ上の既知サイズのみを集計（同期ディスク走査は行わない）
+                long totalBytes = 0;
+                var knownSizeCount = 0;
+                foreach (var addonId in resolvedStates.Keys)
+                {
+                    if (config.AddonMetadata.TryGetValue(addonId, out var metadata) &&
+                        HasKnownSize(metadata))
+                    {
+                        totalBytes += metadata.Size;
+                        knownSizeCount++;
+                    }
+                }
+
+                if (totalAddons == 0)
+                {
+                    TotalSize = "0 B";
+                }
+                else if (knownSizeCount == 0)
+                {
+                    TotalSize = L.Get("Common.Unknown");
+                }
+                else if (knownSizeCount < totalAddons)
+                {
+                    TotalSize = L.Format(
+                        "Dashboard.PartialTotalSize",
+                        FormatFileSize(totalBytes),
+                        knownSizeCount,
+                        totalAddons);
+                }
+                else
+                {
+                    TotalSize = FormatFileSize(totalBytes);
+                }
             }
             catch (Exception ex)
             {
                 SafeFileLogger.TryLogException("DashboardViewModel.UpdateStatistics", ex);
             }
         }
+
+        private static bool HasKnownSize(WorkshopAddon? metadata)
+        {
+            if (metadata == null || metadata.Size < 0)
+            {
+                return false;
+            }
+
+            if (metadata.Size > 0)
+            {
+                return true;
+            }
+
+            return metadata.IsAvailable &&
+                   !metadata.IsDownloadPending &&
+                   !string.IsNullOrWhiteSpace(metadata.FolderPath);
+        }
         
         private void LoadRecentActivities()
         {
-            RecentActivities.Clear();
-            
-            // UndoManager縺九ｉ謫堺ｽ懷ｱ･豁ｴ繧貞叙蠕・
+            // UndoManagerから操作履歴を取得
             var undoManager = _addonManager.GetUndoManager();
-            var history = undoManager.GetHistory();
+            ApplyRecentActivities(undoManager.GetHistory(5));
+        }
+
+        private void ApplyRecentActivities(List<UndoAction> history)
+        {
+            RecentActivities.Clear();
+            _lastUndoActionId = history.FirstOrDefault()?.Id;
+            _lastRecentCount = history.Count;
             
-            foreach (var action in history.Take(5))
+            foreach (var action in history)
             {
                 RecentActivities.Add(new RecentActivityItem
                 {
@@ -122,30 +271,30 @@ namespace GmodAddonManager.UI.ViewModels
             this.RaisePropertyChanged(nameof(HasRecentActivity));
         }
         
-    private string GetActionDescription(Core.Models.UndoAction action)
-    {
-        var unknown = L.Get("Common.Unknown");
-        return action.Type switch
+        private string GetActionDescription(Core.Models.UndoAction action)
         {
-            Core.Models.UndoActionType.AddonAddedToAsset => L.Format("Dashboard.Activity.AddedToAsset", action.AffectedAddonIds?.Count ?? 1, action.AssetName ?? unknown),
-            Core.Models.UndoActionType.AddonRemovedFromAsset => L.Format("Dashboard.Activity.RemovedFromAsset", action.AffectedAddonIds?.Count ?? 1),
-            Core.Models.UndoActionType.AssetCreated => L.Format("Dashboard.Activity.CreatedAsset", action.AssetName ?? unknown),
-            Core.Models.UndoActionType.AssetDeleted => L.Format("Dashboard.Activity.DeletedAsset", action.AssetName ?? unknown),
-            Core.Models.UndoActionType.AssetEnabled => L.Format("Dashboard.Activity.AssetEnabled", action.AssetName ?? unknown),
-            Core.Models.UndoActionType.AssetDisabled => L.Format("Dashboard.Activity.AssetDisabled", action.AssetName ?? unknown),
-            Core.Models.UndoActionType.AssetExcluded => L.Format("Dashboard.Activity.AssetExcluded", action.AssetName ?? unknown),
-            Core.Models.UndoActionType.AddonStateChanged => action.AffectedAddonIds != null && action.AffectedAddonIds.Count > 1
-                ? L.Format("Dashboard.Activity.AddonStateChangedBatch", action.AffectedAddonIds.Count)
-                : L.Format("Dashboard.Activity.AddonStateChanged",
-                    !string.IsNullOrWhiteSpace(action.AddonName)
-                        ? action.AddonName
-                        : action.AffectedAddonIds != null && action.AffectedAddonIds.Count == 1
-                            ? action.AffectedAddonIds[0]
-                            : unknown),
-            Core.Models.UndoActionType.AssetMerged => L.Format("Dashboard.Activity.AssetMerged", action.AssetName ?? unknown),
-            _ => action.Description
-        };
-    }
+            var unknown = L.Get("Common.Unknown");
+            return action.Type switch
+            {
+                Core.Models.UndoActionType.AddonAddedToAsset => L.Format("Dashboard.Activity.AddedToAsset", action.AffectedAddonIds?.Count ?? 1, action.AssetName ?? unknown),
+                Core.Models.UndoActionType.AddonRemovedFromAsset => L.Format("Dashboard.Activity.RemovedFromAsset", action.AffectedAddonIds?.Count ?? 1),
+                Core.Models.UndoActionType.AssetCreated => L.Format("Dashboard.Activity.CreatedAsset", action.AssetName ?? unknown),
+                Core.Models.UndoActionType.AssetDeleted => L.Format("Dashboard.Activity.DeletedAsset", action.AssetName ?? unknown),
+                Core.Models.UndoActionType.AssetEnabled => L.Format("Dashboard.Activity.AssetEnabled", action.AssetName ?? unknown),
+                Core.Models.UndoActionType.AssetDisabled => L.Format("Dashboard.Activity.AssetDisabled", action.AssetName ?? unknown),
+                Core.Models.UndoActionType.AssetExcluded => L.Format("Dashboard.Activity.AssetExcluded", action.AssetName ?? unknown),
+                Core.Models.UndoActionType.AddonStateChanged => action.AffectedAddonIds != null && action.AffectedAddonIds.Count > 1
+                    ? L.Format("Dashboard.Activity.AddonStateChangedBatch", action.AffectedAddonIds.Count)
+                    : L.Format("Dashboard.Activity.AddonStateChanged",
+                        !string.IsNullOrWhiteSpace(action.AddonName)
+                            ? action.AddonName
+                            : action.AffectedAddonIds != null && action.AffectedAddonIds.Count == 1
+                                ? action.AffectedAddonIds[0]
+                                : unknown),
+                Core.Models.UndoActionType.AssetMerged => L.Format("Dashboard.Activity.AssetMerged", action.AssetName ?? unknown),
+                _ => action.Description
+            };
+        }
         
         private void ShowRandomTip()
         {

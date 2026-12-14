@@ -266,4 +266,87 @@ public sealed partial class AddonManagerWorkflowTests
         var reset = JObject.Parse(File.ReadAllText(Path.Combine(appDataPath, "config.json")));
         Assert.Empty(Assert.IsType<JArray>(reset["switchSets"]));
     }
+
+    [Fact]
+    public async Task SwitchSets_ChangedStateBranchRetainsApprovedRuntimeImpactWhenMountDriftsDuringSave()
+    {
+        using var manager = await CreateInitializedManager();
+        var pending = new PendingChangeManager(manager, manager.GetManagerPath());
+        var scene = AddAsset(manager, "Scene", AddonState.Excluded, "100");
+        var set = await manager.SaveSwitchSetAsync("Exclude 100");
+        scene.SetWholeState(AddonState.Enabled);
+        await manager.UpdateAddonStatesAsync();
+
+        var expected = manager.PreviewSwitchSetRuntime(set.Id);
+        Assert.True(expected.IsKnown);
+        Assert.Equal(new Dictionary<string, bool> { ["100"] = false }, expected.Changes);
+
+        var saveGate = (SemaphoreSlim)typeof(AddonManager)
+            .GetField("_configurationSaveGate", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!
+            .GetValue(manager)!;
+        var store = new GmodAddonStateStore(gmodRootPath);
+
+        await saveGate.WaitAsync();
+        Task<bool> applyTask;
+        try
+        {
+            applyTask = manager.TryApplySwitchSetAsync(set.Id, expected);
+            Assert.Equal(AddonState.Excluded, scene.GetWholeState());
+            // Drift observed mount state while save is awaited.
+            store.WriteDisabledIds(["200", "999"]);
+        }
+        finally
+        {
+            saveGate.Release();
+        }
+
+        Assert.False(await applyTask.WaitAsync(TimeSpan.FromSeconds(10)));
+        Assert.Equal(["200", "999"], store.ReadSnapshot().DisabledIds);
+        Assert.False(pending.HasPendingChanges());
+
+        var refreshed = manager.PreviewSwitchSetRuntime(set.Id);
+        Assert.True(refreshed.IsKnown);
+        Assert.True(await manager.TryApplySwitchSetAsync(set.Id, refreshed));
+        Assert.Equal(["100", "999"], store.ReadSnapshot().DisabledIds);
+    }
+
+    [Fact]
+    public async Task AllOff_ChangedStateBranchRetainsApprovedRuntimeImpactWhenMountDriftsDuringSave()
+    {
+        using var manager = await CreateInitializedManager();
+        var pending = new PendingChangeManager(manager, manager.GetManagerPath());
+        await manager.UpdateAddonStatesAsync();
+
+        var preview = manager.PreviewAllOff();
+        Assert.Equal(1, preview.Assets);
+        Assert.Equal(2, preview.Off);
+
+        var saveGate = (SemaphoreSlim)typeof(AddonManager)
+            .GetField("_configurationSaveGate", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!
+            .GetValue(manager)!;
+        var store = new GmodAddonStateStore(gmodRootPath);
+
+        await saveGate.WaitAsync();
+        Task<bool> applyTask;
+        try
+        {
+            applyTask = manager.TrySetAllOffAsync(preview);
+            // Drift observed mount state while save is awaited: 100 is already off.
+            store.WriteDisabledIds(["100", "999"]);
+        }
+        finally
+        {
+            saveGate.Release();
+        }
+
+        Assert.False(await applyTask.WaitAsync(TimeSpan.FromSeconds(10)));
+        Assert.Equal(["100", "999"], store.ReadSnapshot().DisabledIds);
+        Assert.False(pending.HasPendingChanges());
+
+        var refreshed = manager.PreviewAllOff();
+        Assert.Equal(0, refreshed.Assets);
+        Assert.Equal(1, refreshed.Off);
+        Assert.True(await manager.TrySetAllOffAsync(refreshed));
+        Assert.Equal(["100", "200", "999"], store.ReadSnapshot().DisabledIds);
+    }
 }

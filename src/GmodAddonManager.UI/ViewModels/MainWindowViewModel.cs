@@ -509,7 +509,7 @@ public sealed class MainWindowViewModel : ViewModelBase, IDisposable
             long totalSize = 0;
             foreach (var addonId in finalStates.Keys)
             {
-                if (config.AddonMetadata.TryGetValue(addonId, out var addon))
+                if (config.AddonMetadata.TryGetValue(addonId, out var addon) && addon.Size > 0)
                 {
                     totalSize += addon.Size;
                 }
@@ -526,6 +526,7 @@ public sealed class MainWindowViewModel : ViewModelBase, IDisposable
             AddonStatistics = addonManager.PendingDownloadCount > 0
                 ? $"{L.Format("Status.SteamDownloadPending", addonManager.PendingDownloadCount)} | {statistics}"
                 : statistics;
+            AddonGridViewModel.RefreshDashboardIfCreated();
         }
         catch (Exception ex)
         {
@@ -629,6 +630,7 @@ public sealed class MainWindowViewModel : ViewModelBase, IDisposable
     private void UpdateUndoState()
     {
         CanUndo = addonManager.GetUndoManager().CanUndo;
+        AddonGridViewModel.RefreshDashboardRecentActivitiesIfCreated();
     }
 
     public IDisposable BeginBusy(string title, string? detail = null)
@@ -959,8 +961,10 @@ public sealed class MainWindowViewModel : ViewModelBase, IDisposable
                 Avalonia.Controls.ApplicationLifetimes.IClassicDesktopStyleApplicationLifetime desktop
                 ? desktop.MainWindow
                 : null;
+            var applyAttempted = false;
             async Task<bool> ApplyAsync(AssetStateChangePreview? preview)
             {
+                applyAttempted = true;
                 using var progressDialog = ProgressDialogService.Show(
                     mainWindow, L.Get("MainWindow.AllOff"), L.Get("Busy.UpdatingAddonStates"));
                 progressDialog?.SetIndeterminate();
@@ -969,6 +973,7 @@ public sealed class MainWindowViewModel : ViewModelBase, IDisposable
 
             var initial = addonManager.PreviewAllOff();
             if (initial.Assets == 0 && initial.Off == 0) return;
+            var completed = false;
             if (initial.Assets == 0)
             {
                 if (!initial.Off.HasValue || !addonManager.CanReapplySwitchSetNow)
@@ -982,17 +987,26 @@ public sealed class MainWindowViewModel : ViewModelBase, IDisposable
                 if (!await ApplyAsync(initial))
                 {
                     await undoDialogs.ShowErrorAsync(L.Get("MainWindow.AllOff"), L.Get("Bulk.Changed"));
-                    return;
+                }
+                else
+                {
+                    completed = true;
                 }
             }
-            else if (!await BulkStateConfirmation.RunAsync(AppSettings.Load().PreviewBulkChanges,
-                L.Get("MainWindow.AllOff"), addonManager.PreviewAllOff,
-                preview => ApplyAsync(preview ?? initial), undoDialogs))
+            else
+            {
+                completed = await BulkStateConfirmation.RunAsync(AppSettings.Load().PreviewBulkChanges,
+                    L.Get("MainWindow.AllOff"), addonManager.PreviewAllOff,
+                    preview => ApplyAsync(preview ?? initial), undoDialogs);
+            }
+
+            if (!completed && !applyAttempted)
             {
                 return;
             }
             AssetListViewModel.LoadAssets();
             await AddonGridViewModel.LoadAddonsAsync();
+            UpdateAddonStatistics();
             UpdateUndoState();
         }
         catch (Exception ex)

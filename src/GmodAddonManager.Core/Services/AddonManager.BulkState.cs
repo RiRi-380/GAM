@@ -110,6 +110,10 @@ namespace GmodAddonManager.Core.Services
             await assetStatesGate.WaitAsync();
             try
             {
+                RequireNoActiveTrial();
+                var hasApprovedRuntimeImpact = actionType == UndoActionType.AllOff
+                    ? expected != null
+                    : expectedRuntime != null;
                 var targets = GetBatchTargets(getStates(), allOff: actionType == UndoActionType.AllOff);
                 if (actionType == UndoActionType.AllOff)
                 {
@@ -149,6 +153,46 @@ namespace GmodAddonManager.Core.Services
 
                 undoManager.RecordAction(new UndoAction(actionType, actionType == UndoActionType.AllOff
                     ? "Turned all addon sources off" : "Changed asset states") { PreviousAssetStates = previous });
+
+                var approvedRuntime = hasApprovedRuntimeImpact && expectedRuntime is { IsKnown: true }
+                    ? expectedRuntime
+                    : null;
+                if (approvedRuntime != null)
+                {
+                    try
+                    {
+                        var result = await UpdateAddonStatesWithResultAsync(
+                            allowConflictSupersede: true,
+                            approvedImportImpact: approvedRuntime,
+                            allowDeferral: true);
+                        if (result.FailureCode == GamImportImpactChangedFailureCode)
+                        {
+                            errorHandler.HandleWarning(
+                                "Asset states were saved, but confirmed runtime changes were skipped because the observed state changed.",
+                                "ApplyAssetStatesAsync");
+                            return false;
+                        }
+
+                        if (!result.Succeeded && result.FailureCode != "gmod_running_deferred")
+                        {
+                            errorHandler.HandleWarning(
+                                "Asset states were saved, but confirmed runtime changes could not be applied.",
+                                "ApplyAssetStatesAsync");
+                            return false;
+                        }
+
+                        return true;
+                    }
+                    catch (Exception ex)
+                    {
+                        errorHandler.HandleError(
+                            ex,
+                            "Asset states were saved, but applying confirmed runtime changes failed.",
+                            ErrorSeverity.Warning);
+                        return false;
+                    }
+                }
+
                 try
                 {
                     await UpdateAddonStatesAsync();
@@ -172,6 +216,7 @@ namespace GmodAddonManager.Core.Services
             await assetStatesGate.WaitAsync();
             try
             {
+                RequireNoActiveTrial();
                 if (expected != null && !expected.Matches(PreviewAssetGroupState(groupId, state))) return false;
                 var rollback = CloneConfiguration(configuration);
                 var action = assetGroupService.ApplyGroupState(configuration, groupId, state);

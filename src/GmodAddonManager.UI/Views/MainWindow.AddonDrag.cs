@@ -233,6 +233,7 @@ public partial class MainWindow
         _draggedAddonIds = null;
         _addonDragTarget = null;
         _lastAddonDragNavigationPosition = null;
+        AssetSplitView.Classes.Remove("addonDragOpening");
         AddonDragBadge.IsVisible = false;
         AddonDropOutline.IsVisible = false;
     }
