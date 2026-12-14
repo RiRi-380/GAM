@@ -303,6 +303,10 @@ public sealed class AuditRegressionUiTests : IDisposable
                     window.UpdateLayout,
                     Avalonia.Threading.DispatcherPriority.Render);
 
+                var statusDot = Assert.IsType<Border>(window.FindControl<Border>("GmodStatusIndicator"));
+                var dotBrush = Assert.IsAssignableFrom<Avalonia.Media.ISolidColorBrush>(statusDot.Background);
+                Assert.Equal(Avalonia.Media.Color.Parse("#4CAF50"), dotBrush.Color);
+
                 var statsText = Assert.IsType<TextBlock>(window.FindControl<TextBlock>("AddonStatisticsText"));
                 Assert.Equal(0, Grid.GetRow(statsText));
                 Assert.True(statsText.MaxWidth >= 800, $"Expected wide MaxWidth >= 800, got {statsText.MaxWidth}");

@@ -197,11 +197,12 @@
                                                       Opacity="0.6"
                                                       FontSize="12"
                                                       MinWidth="40"
-                                                      VerticalAlignment="Center"/>
+                                                      Margin="0,2,0,0"
+                                                      VerticalAlignment="Top"/>
                                             <TextBlock Grid.Column="1"
                                                       Text="{Binding Description}" 
                                                       TextWrapping="Wrap"
-                                                      VerticalAlignment="Center"/>
+                                                      VerticalAlignment="Top"/>
                                         </Grid>
                                     </Border>
                                 </DataTemplate>
