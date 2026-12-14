@@ -68,24 +68,24 @@ class Program
         {
             // Best effort only.
         }
-        // 險ｭ螳壹ｒ隱ｭ縺ｿ霎ｼ繧薙〒繧ｳ繝ｳ繧ｽ繝ｼ繝ｫ陦ｨ遉ｺ繧貞愛譁ｭ
+        // 設定を読み込んでコンソール表示を判断
         if (RuntimeInformation.IsOSPlatform(OSPlatform.Windows))
         {
             var settings = AppSettings.Load();
             if (settings.ShowConsoleOnStartup)
             {
-                // 隕ｪ繝励Ο繧ｻ繧ｹ縺ｮ繧ｳ繝ｳ繧ｽ繝ｼ繝ｫ縺ｫ繧｢繧ｿ繝・メ繧定ｩｦ縺ｿ繧・
+                // 親プロセスのコンソールにアタッチを試みる
                 if (!AttachConsole(-1))
                 {
-                    // 繧｢繧ｿ繝・メ縺ｧ縺阪↑縺・ｴ蜷医・譁ｰ縺励＞繧ｳ繝ｳ繧ｽ繝ｼ繝ｫ繧剃ｽ懈・
+                    // アタッチできない場合は新しいコンソールを作成
                     AllocConsole();
                 }
                 
-                // Windows繧ｳ繝ｳ繧ｽ繝ｼ繝ｫ縺ｮ繝・ヵ繧ｩ繝ｫ繝医お繝ｳ繧ｳ繝ｼ繝・ぅ繝ｳ繧ｰ繧剃ｽｿ逕ｨ
-                // 譌･譛ｬ隱杆indows縺ｧ縺ｯShift-JIS (CP932)縺後ョ繝輔か繝ｫ繝・
-                // UTF-8險ｭ螳壹ｒ蜑企勁縺励√す繧ｹ繝・Β繝・ヵ繧ｩ繝ｫ繝医ｒ菴ｿ逕ｨ
+                // 標準入出力をUTF-8に設定
+                // （旧Shift-JIS環境でも文字化けしないようUTF-8を使用）
+                // コンソール出力エンコーディングを設定
                 
-                // 讓呎ｺ門・蜉帙ｒ繧ｳ繝ｳ繧ｽ繝ｼ繝ｫ縺ｫ繝ｪ繝繧､繝ｬ繧ｯ繝・
+                // 標準入出力をコンソールへ設定
                 Console.OutputEncoding = Encoding.UTF8;
                 Console.InputEncoding = Encoding.UTF8;
                 
@@ -95,7 +95,7 @@ class Program
                 // Console.WriteLine("========================================\n");
             }
         }
-        // 邂｡逅・・ｨｩ髯舌メ繧ｧ繝・け繧剃ｸ譎ら噪縺ｫ辟｡蜉ｹ蛹・
+        // 管理者権限チェックは無効化（通常ユーザー実行前提）
         /*
         if (RuntimeInformation.IsOSPlatform(OSPlatform.Windows))
         {
@@ -118,13 +118,13 @@ class Program
                 }
                 catch (Win32Exception)
                 {
-                    // Avalonia UI縺ｧ縺ｮ繝繧､繧｢繝ｭ繧ｰ陦ｨ遉ｺ
+                    // Avalonia UIでのダイアログ表示
                     BuildAvaloniaApp()
                         .AfterSetup(_ =>
                         {
                             var window = new Window
                             {
-                                Title = "繧ｨ繝ｩ繝ｼ",
+                                Title = "エラー",
                                 Width = 400,
                                 Height = 150,
                                 WindowStartupLocation = WindowStartupLocation.CenterScreen,
@@ -135,7 +135,7 @@ class Program
                                     {
                                         new TextBlock 
                                         { 
-                                            Text = "縺薙・繧｢繝励Μ繧ｱ繝ｼ繧ｷ繝ｧ繝ｳ縺ｯ邂｡逅・・ｨｩ髯舌′蠢・ｦ√〒縺吶・,
+                                            Text = "このアプリケーションは管理者権限が必要です。",
                                             TextWrapping = TextWrapping.Wrap,
                                             Margin = new Thickness(0, 0, 0, 20)
                                         },
@@ -158,16 +158,16 @@ class Program
         }
         */
         
-        // 繧ｰ繝ｭ繝ｼ繝舌Ν萓句､悶ワ繝ｳ繝峨Λ繝ｼ縺ｮ險ｭ螳・
+        // グローバル例外ハンドラーの設定
         SetupGlobalExceptionHandlers();
         
-        // 繧ｰ繝ｬ繝ｼ繧ｹ繝輔Ν繧ｷ繝｣繝・ヨ繝繧ｦ繝ｳ縺ｮ險ｭ螳・
+        // グレースフルシャットダウンの設定
         SetupGracefulShutdown();
         
         try
         {
 #if DEBUG
-            // 襍ｷ蜍輔Ο繧ｰ
+            // 起動ログ
             var startupLogPath = System.IO.Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "startup_log.txt");
             System.IO.File.WriteAllText(startupLogPath, $"Starting at: {DateTime.Now}\nBase Directory: {AppDomain.CurrentDomain.BaseDirectory}\nCurrent Directory: {System.IO.Directory.GetCurrentDirectory()}\n");
 #endif
@@ -187,7 +187,7 @@ class Program
         catch (Exception ex)
         {
 #if DEBUG
-            // 繧ｨ繝ｩ繝ｼ繝ｭ繧ｰ繧偵ヵ繧｡繧､繝ｫ縺ｫ蜃ｺ蜉・
+            // エラーログをファイルに出力
             var errorPath = System.IO.Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "startup_error.log");
             System.IO.File.WriteAllText(errorPath, $"Error at: {DateTime.Now}\n{ex.ToString()}");
             System.IO.File.AppendAllText("app_startup.log", $"Fatal error in Main at: {DateTime.Now}\n{ex.ToString()}\n");
@@ -200,7 +200,7 @@ class Program
 
     private static void SetupGlobalExceptionHandlers()
     {
-        // 譛ｪ蜃ｦ逅・・萓句､悶ｒ繧ｭ繝｣繝・メ
+        // 未処理の例外をキャッチ
         AppDomain.CurrentDomain.UnhandledException += (sender, e) =>
         {
             var exception = e.ExceptionObject as Exception;
@@ -216,18 +216,18 @@ class Program
             }
             else
             {
-                // 繝輔か繝ｼ繝ｫ繝舌ャ繧ｯ: 繝輔ぃ繧､繝ｫ縺ｫ繝ｭ繧ｰ繧定ｨ倬鹸
+                // フォールバック: ファイルにログを記録
                 LogUnhandledException(exception);
             }
             
-            // 繧ｯ繝ｪ繝・ぅ繧ｫ繝ｫ繧ｨ繝ｩ繝ｼ縺ｮ蝣ｴ蜷医√Θ繝ｼ繧ｶ繝ｼ縺ｫ騾夂衍縺励※縺九ｉ邨ゆｺ・
+            // クリティカルエラーの場合、ユーザーに通知してから終了
             if (e.IsTerminating)
             {
                 TryShowCriticalErrorDialog(exception);
             }
         };
         
-        // 髱槫酔譛溘ち繧ｹ繧ｯ縺ｮ譛ｪ蜃ｦ逅・ｾ句､悶ｒ繧ｭ繝｣繝・メ
+        // 非同期タスクの未処理例外をキャッチ
         TaskScheduler.UnobservedTaskException += (sender, e) =>
         {
             var errorHandler = GetErrorHandler();
@@ -245,11 +245,11 @@ class Program
             }
             else
             {
-                // 繝輔か繝ｼ繝ｫ繝舌ャ繧ｯ: 繝輔ぃ繧､繝ｫ縺ｫ繝ｭ繧ｰ繧定ｨ倬鹸
+                // フォールバック: ファイルにログを記録
                 LogUnhandledException(e.Exception);
             }
             
-            e.SetObserved(); // 萓句､悶ｒ蜃ｦ逅・ｸ医∩縺ｨ縺励※繝槭・繧ｯ
+            e.SetObserved(); // 例外を処理済みとしてマーク
         };
     }
     
@@ -257,7 +257,7 @@ class Program
     {
         try
         {
-            // ViewModelLocator縺九ｉErrorHandler繧貞叙蠕・
+            // ViewModelLocatorからErrorHandlerを取得
             return ViewModelLocator.ErrorHandler;
         }
         catch (Exception ex)
@@ -269,10 +269,10 @@ class Program
     
     private static void SetupGracefulShutdown()
     {
-        // Ctrl+C繝上Φ繝峨Λ繝ｼ
+        // Ctrl+Cハンドラー
         Console.CancelKeyPress += (sender, e) =>
         {
-            e.Cancel = true; // 蜊ｳ蠎ｧ縺ｫ邨ゆｺ・＠縺ｪ縺・
+            e.Cancel = true; // 即座に終了しない
             PerformGracefulShutdown();
         };
     }
@@ -286,11 +286,11 @@ class Program
 
         try
         {
-            // 迴ｾ蝨ｨ縺ｮ謫堺ｽ懃憾諷九ｒ菫晏ｭ・
+            // 現在の操作状態を保存
             var errorHandler = GetErrorHandler();
             errorHandler?.HandleInfo("Performing graceful shutdown...", "Shutdown");
             
-            // Avalonia繧｢繝励Μ繧ｱ繝ｼ繧ｷ繝ｧ繝ｳ縺ｮ繧ｷ繝｣繝・ヨ繝繧ｦ繝ｳ
+            // Avaloniaアプリケーションのシャットダウン
             if (Application.Current?.ApplicationLifetime is IClassicDesktopStyleApplicationLifetime desktop)
             {
                 if (Dispatcher.UIThread.CheckAccess())
@@ -371,7 +371,7 @@ class Program
         }
         catch
         {
-            // 繝ｭ繧ｰ譖ｸ縺崎ｾｼ縺ｿ繧ｨ繝ｩ繝ｼ縺ｯ辟｡隕・
+            // ログ書き込みエラーは無視
         }
     }
 

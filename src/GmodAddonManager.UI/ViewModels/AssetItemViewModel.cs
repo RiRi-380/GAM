@@ -34,7 +34,7 @@ namespace GmodAddonManager.UI.ViewModels;
 
 
 
-// 繧｢繧ｻ繝・ヨ縺ｮ迥ｶ諷九ｒ陦ｨ縺吝・謖吝梛
+// アセットの状態を表す列挙型
 
 public enum AssetState
 
@@ -102,7 +102,7 @@ public class AssetItemViewModel : ViewModelBase, IDisposable
 
         this.addonManager = addonManager;
 
-        // 蛻晄悄蛟､險ｭ螳・
+        // 初期値設定
 
         Id = asset.Id;
 
@@ -118,14 +118,14 @@ public class AssetItemViewModel : ViewModelBase, IDisposable
 
         
 
-        // 繧｢繧ｻ繝・ヨ縺ｮ迥ｶ諷九ｒ險ｭ螳夲ｼ・efaultAddonState縺九ｉ・・
+        // アセットの状態を設定（DefaultAddonStateから）
 
         assetState = (AssetState)displayState;
         isFavorite = asset.IsFavorite;
 
 
 
-        // 繧ｳ繝槭Φ繝峨・蛻晄悄蛹・
+        // コマンドの初期化
 
         // Commands
 
@@ -199,7 +199,7 @@ public class AssetItemViewModel : ViewModelBase, IDisposable
 
         {
 
-            // 繧ｷ繧ｹ繝・Β繧｢繧ｻ繝・ヨ縺ｮ蜷榊燕繧呈峩譁ｰ
+            // システムアセットの名前を更新
 
             if (IsSystem)
 
@@ -249,7 +249,7 @@ public class AssetItemViewModel : ViewModelBase, IDisposable
 
         {
 
-            // 繧ｷ繧ｹ繝・Β繧｢繧ｻ繝・ヨ縺ｮ蜷榊燕繧偵Ο繝ｼ繧ｫ繝ｩ繧､繧ｺ
+            // システムアセットの名前をローカライズ
 
             if (IsSystem)
 
@@ -368,7 +368,7 @@ public class AssetItemViewModel : ViewModelBase, IDisposable
 
     
 
-    // 蜑企勁繝懊ち繝ｳ繧定｡ｨ遉ｺ縺吶ｋ縺九←縺・
+    // 削除ボタンを表示するかどうか
 
     public bool CanDelete => !IsSystem;
     public bool CanManageVersions =>
@@ -479,7 +479,7 @@ public class AssetItemViewModel : ViewModelBase, IDisposable
 
     }
 
-    // 繝舌・繧ｸ繝ｧ繝ｳ陦ｨ遉ｺ
+    // バージョン表示
 
     public string VersionDisplay 
 
@@ -510,7 +510,7 @@ public class AssetItemViewModel : ViewModelBase, IDisposable
 
     
 
-    // 迥ｶ諷九・繝ｭ繝代ユ繧｣
+    // 状態プロパティ
 
     public bool IsEnabledState => assetState == AssetState.Enabled;
 
@@ -597,7 +597,7 @@ public class AssetItemViewModel : ViewModelBase, IDisposable
 
     
 
-    // 譫縺ｮ濶ｲ・育樟蝨ｨ縺ｮ繧｢繧ｻ繝・ヨ: 髱偵∝・髢狗憾諷・ 邱・襍､・・
+    // 枠の色（選択中のアセット: 青、状態: 緑/橙/赤など）
 
     public string BorderColor
 
@@ -617,7 +617,7 @@ public class AssetItemViewModel : ViewModelBase, IDisposable
 
     
 
-    // 迥ｶ諷九↓蠢懊§縺溯牡
+    // 状態に応じた色
 
     public string AssetStateColor
 
@@ -631,13 +631,13 @@ public class AssetItemViewModel : ViewModelBase, IDisposable
 
             {
 
-                AssetState.Enabled => "#4CAF50",   // 驍ｱ繝ｻ
+                AssetState.Enabled => "#4CAF50",   // 緑
 
-                AssetState.Disabled => "#FF9800",  // 繧ｪ繝ｬ繝ｳ繧ｸ
+                AssetState.Disabled => "#FF9800",  // オレンジ
 
-                AssetState.Excluded => "#F44336",  // 襍､
+                AssetState.Excluded => "#F44336",  // 赤
 
-                _ => "#9E9E9E"  // 繧ｰ繝ｬ繝ｼ
+                _ => "#9E9E9E"  // グレー
 
             };
 
@@ -815,7 +815,7 @@ public class AssetItemViewModel : ViewModelBase, IDisposable
 
     {
 
-        // ContainsAllAddons 縺ｮ蝣ｴ蜷医・螳滄圀縺ｮ蜈ｨ繧｢繝峨が繝ｳID繧定ｿ斐☆
+        // ContainsAllAddons の場合は実際の全アドオンIDを返す
 
         if (asset.ContainsAllAddons())
 
@@ -831,7 +831,7 @@ public class AssetItemViewModel : ViewModelBase, IDisposable
 
         {
 
-            // *繧帝勁螟悶＠縺ｦ霑斐☆・亥ｿｵ縺ｮ縺溘ａ・・
+            // *を除外して返す（念のため）
 
             return asset.Addons.Where(id => id != "*").ToList();
 
@@ -857,7 +857,7 @@ public class AssetItemViewModel : ViewModelBase, IDisposable
 
         {
 
-            // 蜈ｨ繧｢繝峨が繝ｳ繧貞性繧蝣ｴ蜷・縲∝ｮ滄圀縺ｮ蜈ｨ繧｢繝峨が繝ｳ謨ｰ繧定｡ｨ遉ｺ
+            // 全アドオンを含む場合、実際の全アドオン数を表示
 
             AddonCount = addonManager.GetResolvedAddonStates().Count;
 
@@ -1210,7 +1210,7 @@ public class AssetItemViewModel : ViewModelBase, IDisposable
 
         {
 
-            // MainWindowViewModel繧貞叙蠕励＠縺ｦ繝ｪ繝ｭ繝ｼ繝・
+            // MainWindowViewModelを取得してリロード
 
             if (Avalonia.Application.Current?.ApplicationLifetime is Avalonia.Controls.ApplicationLifetimes.IClassicDesktopStyleApplicationLifetime desktop)
 
@@ -1246,7 +1246,7 @@ public class AssetItemViewModel : ViewModelBase, IDisposable
 
         {
 
-            // AddonGridViewModel縺ｮ繝輔ぅ繝ｫ繧ｿ繧貞・驕ｩ逕ｨ
+            // AddonGridViewModelのフィルタを再適用
 
             var addonGridVm = ViewModelLocator.AddonGridViewModel;
 
@@ -1299,7 +1299,7 @@ public class AssetItemViewModel : ViewModelBase, IDisposable
 
 
 
-                // 繝繧､繧｢繝ｭ繧ｰ繧帝哩縺倥◆蠕後∝､画峩繧貞渚譏
+                // ダイアログを閉じた後、変更を反映
 
                 RefreshFromModel(addonManager.GetConfiguration().Assets.First(a => a.Id == Id));
 
@@ -1365,7 +1365,7 @@ public class AssetItemViewModel : ViewModelBase, IDisposable
 
         {
 
-            // 譛譁ｰ縺ｮ繧｢繧ｻ繝・ヨ迥ｶ諷九ｒ蜿門ｾ暦ｼ医い繝峨が繝ｳ霑ｽ蜉繝ｻ蜑企勁蠕後・迥ｶ諷九ｒ蜿肴丐・・
+            // 最新のアセット状態を取得（アドオン追加・削除後の状態を反映）
 
             var config = addonManager.GetConfiguration();
 
@@ -1375,7 +1375,7 @@ public class AssetItemViewModel : ViewModelBase, IDisposable
 
             {
 
-                asset = latestAsset; // 譛譁ｰ縺ｮ繧｢繧ｻ繝・ヨ諠・ｱ縺ｫ譖ｴ譁ｰ
+                asset = latestAsset; // 最新のアセット情報に更新
 
             }
 
@@ -1395,7 +1395,7 @@ public class AssetItemViewModel : ViewModelBase, IDisposable
 
             
 
-            // 繝繧､繧｢繝ｭ繧ｰ縺碁哩縺倥ｉ繧後◆繧蔚I繧呈峩譁ｰ
+            // ダイアログが閉じられたらUIを更新
 
             this.RaisePropertyChanged(nameof(VersionDisplay));
 

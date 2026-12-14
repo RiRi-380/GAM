@@ -63,7 +63,7 @@ public sealed class MainWindowViewModel : ViewModelBase, IDisposable
             AssetItemViewModel.ApplyGlobalSettings(initialSettings);
         }
 
-        // ViewModel縺ｮ蛻晄悄蛹・
+        // ViewModelの初期化
         assetListViewModel = new AssetListViewModel(
             addonManager, pendingChangeManager, processWatcher, initialSettings);
         addonGridViewModel = new AddonGridViewModel(addonManager, pendingChangeManager, processWatcher);
@@ -71,11 +71,11 @@ public sealed class MainWindowViewModel : ViewModelBase, IDisposable
         statusBarViewModel = new StatusBarViewModel(
             processWatcher, pendingChangeManager);
         
-        // ViewModelLocator縺ｫ險ｭ螳・
+        // ViewModelLocatorに設定
         ViewModelLocator.AssetListViewModel = assetListViewModel;
         ViewModelLocator.AddonGridViewModel = addonGridViewModel;
 
-        // 繧ｳ繝槭Φ繝峨・蛻晄悄蛹・
+        // コマンドの初期化
         RefreshCommand = ReactiveCommand.CreateFromTask(() => RefreshAddonsAsync(showProgress: true));
         UndoCommand = ReactiveCommand.CreateFromTask(UndoLastActionAsync);
         AllOffCommand = ReactiveCommand.CreateFromTask(AllOffAsync);
@@ -87,18 +87,18 @@ public sealed class MainWindowViewModel : ViewModelBase, IDisposable
         OpenSwitchSetsCommand = ReactiveCommand.CreateFromTask(OpenSwitchSetsAsync);
         ResetManagerCommand = ReactiveCommand.CreateFromTask(ResetManagerAsync);
 
-        // 繧｢繧ｻ繝・ヨ驕ｸ謚槭・逶｣隕・
+        // アセット選択の監視
         AssetListViewModel.WhenAnyValue(x => x.SelectedAsset)
             .Subscribe(asset =>
             {
-                // 蛻晄悄蛹紋ｸｭ縺ｯ菴輔ｂ縺励↑縺・
+                // 初期化中は何もしない
                 if (!isInitialized) return;
                 
                 AddonGridViewModel.SetCurrentAsset(asset);
             })
             .DisposeWith(subscriptions);
 
-        // 蛻晄悄繝・・繧ｿ繝ｭ繝ｼ繝峨・MainWindow縺ｮOnOpened繧､繝吶Φ繝医〒陦後ｏ繧後ｋ
+        // 初期データロードはMainWindowのOnOpenedイベントで行われる
         
         // Undo迥ｶ諷九・逶｣隕・
         Observable.Timer(TimeSpan.Zero, TimeSpan.FromSeconds(1))
@@ -106,7 +106,7 @@ public sealed class MainWindowViewModel : ViewModelBase, IDisposable
             .Subscribe(_ => UpdateUndoState())
             .DisposeWith(subscriptions);
             
-        // 菫晉蕗荳ｭ縺ｮ螟画峩縺碁←逕ｨ縺輔ｌ縺滓凾縺ｮ繝ｪ繝輔Ξ繝・す繝･
+        // 保留中の変更が適用された時のリフレッシュ
         statusBarViewModel.PendingChangesApplied += OnPendingChangesApplied;
     }
 
@@ -154,7 +154,7 @@ public sealed class MainWindowViewModel : ViewModelBase, IDisposable
 
     private async Task CheckForUpdatesAfterStartupAsync()
     {
-        // 襍ｷ蜍・遘貞ｾ後↓繧｢繝・・繝・・繝医メ繧ｧ繝・け
+        // 起動5秒後にアップデートチェック
         await Task.Delay(TimeSpan.FromSeconds(5));
         await CheckForUpdatesAsync();
     }
@@ -169,7 +169,7 @@ public sealed class MainWindowViewModel : ViewModelBase, IDisposable
             var updateResult = await updateService.CheckForUpdateAsync(forceCheck: false);
             if (updateResult.Status == UpdateCheckStatus.UpdateAvailable && updateResult.UpdateInfo != null)
             {
-                // 繧｢繝・・繝・・繝医ム繧､繧｢繝ｭ繧ｰ繧定｡ｨ遉ｺ
+                // アップデートダイアログを表示
                 var mainWindow = Avalonia.Application.Current?.ApplicationLifetime is Avalonia.Controls.ApplicationLifetimes.IClassicDesktopStyleApplicationLifetime desktop
                     ? desktop.MainWindow
                     : null;
@@ -182,7 +182,7 @@ public sealed class MainWindowViewModel : ViewModelBase, IDisposable
         }
         catch (Exception ex)
         {
-            // 繧｢繝・・繝・・繝医メ繧ｧ繝・け縺ｮ繧ｨ繝ｩ繝ｼ縺ｯ辟｡隕・
+            // アップデートチェックのエラーは無視
             SafeFileLogger.TryLogException("MainWindowViewModel.CheckForUpdatesAsync", ex);
             // Update check failed: {ex.Message}
         }
@@ -352,29 +352,29 @@ public sealed class MainWindowViewModel : ViewModelBase, IDisposable
             cancellationToken.ThrowIfCancellationRequested();
             SafeFileLogger.TryLogStartupMilestone("InventoryReady");
 
-            // ViewModel繧貞・譛溷喧
+            // ViewModelを初期化
             AssetListViewModel.LoadAssets();
             
-            // 繝・ヵ繧ｩ繝ｫ繝医い繧ｻ繝・ヨ繧帝∈謚橸ｼ・ubscribe Asset繧帝∈謚橸ｼ・
+            // デフォルトアセットを選択（Subscribe Assetを選択）
             var subscribeAsset = AssetListViewModel.Assets.FirstOrDefault(a => a.Id == "subscribe-system-asset");
             if (subscribeAsset != null)
             {
-                // 蛻晄悄蛹悶ヵ繝ｩ繧ｰ繧剃ｸ譎ら噪縺ｫtrue縺ｫ縺励※縲√い繧ｻ繝・ヨ驕ｸ謚槭′蜿肴丐縺輔ｌ繧九ｈ縺・↓縺吶ｋ
+                // 初期化フラグを一時的にtrueにして、アセット選択が反映されるようにする
                 isInitialized = true;
                 AssetListViewModel.SelectedAsset = subscribeAsset;
                 isInitialized = false;
                 
-                // 蠢ｵ縺ｮ縺溘ａ謇句虚縺ｧ繧りｨｭ螳・
+                // 念のため手動でも設定
                 AddonGridViewModel.SetCurrentAsset(subscribeAsset);
             }
             
-            // 邨ｱ險域ュ蝣ｱ繧呈峩譁ｰ
+            // 統計情報を更新
             UpdateAddonStatistics();
             
-            // 蛻晄悄蛹門ｮ御ｺ・ヵ繝ｩ繧ｰ繧定ｨｭ螳・
+            // 初期化完了フラグを設定
             isInitialized = true;
             
-            // 繧｢繝・・繝・・繝医メ繧ｧ繝・け繧帝幕蟋・
+            // アップデートチェックを開始
         
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
@@ -408,7 +408,7 @@ public sealed class MainWindowViewModel : ViewModelBase, IDisposable
         ProgressDialogHandle? progressDialog = null;
         try
         {
-            // 迴ｾ蝨ｨ驕ｸ謚槭＆繧後※縺・ｋ繧｢繧ｻ繝・ヨ縺ｮID繧剃ｿ晏ｭ・
+            // 現在選択されているアセットのIDを保存
             var currentAssetId = AssetListViewModel.SelectedAsset?.Id;
 
             if (showProgress)
@@ -421,10 +421,10 @@ public sealed class MainWindowViewModel : ViewModelBase, IDisposable
                 progressDialog?.SetIndeterminate();
             }
 
-            // UI縺ｨ繧｢繝峨が繝ｳ縺ｮ迥ｶ諷九ｒ蜀崎ｪｭ縺ｿ霎ｼ縺ｿ
+            // UIとアドオンの状態を再読み込み
             AssetListViewModel.LoadAssets();
             
-            // 繧｢繧ｻ繝・ヨ縺悟・隱ｭ縺ｿ霎ｼ縺ｿ縺輔ｌ縺溷ｾ後・∈謚槭ｒ蠕ｩ蜈・＠縲，urrentAsset繧呈峩譁ｰ
+            // アセットが再読み込みされた後、選択を復元し、CurrentAssetを更新
             var appliedSelection = false;
             if (!string.IsNullOrEmpty(currentAssetId))
             {
@@ -505,7 +505,7 @@ public sealed class MainWindowViewModel : ViewModelBase, IDisposable
             var enabledAddons = finalStates.Count(kvp => kvp.Value);
             var disabledAddons = finalStates.Count(kvp => !kvp.Value);
             
-            // 繝輔ぃ繧､繝ｫ繧ｵ繧､繧ｺ繧定ｨ育ｮ・
+            // ファイルサイズを計算
             long totalSize = 0;
             foreach (var addonId in finalStates.Keys)
             {
@@ -515,7 +515,7 @@ public sealed class MainWindowViewModel : ViewModelBase, IDisposable
                 }
             }
             
-            // 繧ｵ繧､繧ｺ繧剃ｺｺ髢薙′隱ｭ縺ｿ繧・☆縺・ｽ｢蠑上↓螟画鋤
+            // サイズを人間が読みやすい形式に変換
             string sizeText = FormatFileSize(totalSize);
             
             var statistics =
@@ -1212,7 +1212,7 @@ public sealed class MainWindowViewModel : ViewModelBase, IDisposable
         {
             var dialogService = new DialogService();
             
-            // 荳谺｡遒ｺ隱・
+            // 一次確認
             var confirmed = await dialogService.ShowConfirmAsync(
                 L.Get("Warning.Title"),
                 L.Get("Warning.ResetManagerSoft"));
@@ -1222,7 +1222,7 @@ public sealed class MainWindowViewModel : ViewModelBase, IDisposable
                 return;
             }
             
-            // 莠梧ｬ｡遒ｺ隱搾ｼ医ｈ繧雁ｼｷ縺・ｭｦ蜻奇ｼ・
+            // 二次確認（より強い警告）
             var confirmed2 = await dialogService.ShowConfirmAsync(
                 L.Get("Confirm.FinalConfirmation"), 
                 L.Get("Confirm.ResetManagerFinal"));
@@ -1244,7 +1244,7 @@ public sealed class MainWindowViewModel : ViewModelBase, IDisposable
             await addonManager.ResetManagerAsync();
             progressDialog?.Close();
 
-            // UI繧貞・隱ｭ縺ｿ霎ｼ縺ｿ
+            // UIを再読み込み
             AssetListViewModel.LoadAssets();
             await AddonGridViewModel.LoadAddonsAsync();
             

@@ -71,7 +71,7 @@ public sealed partial class App : Application, IDisposable
         
         try
         {
-            // 繧ｨ繝ｩ繝ｼ繝ｭ繧ｰ繝輔ぃ繧､繝ｫ縺ｮ繝代せ
+            // エラーログファイルのパス
             var logPath = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "app_init_error.log");
             
             try
@@ -80,7 +80,7 @@ public sealed partial class App : Application, IDisposable
                 File.AppendAllText("app_startup.log", $"Loading AppSettings at: {DateTime.Now}\n");
 #endif
                 
-                // 險隱櫁ｨｭ螳壹・蛻晄悄蛹悶ｒ譛蛻昴↓陦後≧
+                // 言語設定の初期化を最初に行う
                 settings = AppSettings.Load();
                 
 #if DEBUG
@@ -104,7 +104,7 @@ public sealed partial class App : Application, IDisposable
                 File.WriteAllText(logPath, $"AppSettings/Localization Error at: {DateTime.Now}\n{ex.ToString()}");
                 File.AppendAllText("app_startup.log", $"AppSettings/Localization Error at: {DateTime.Now}\n{ex.Message}\n");
 #endif
-                // 繝・ヵ繧ｩ繝ｫ繝郁ｨｭ螳壹ｒ菴ｿ逕ｨ
+                // デフォルト設定を使用
                 settings = new AppSettings();
             }
 
@@ -112,7 +112,7 @@ public sealed partial class App : Application, IDisposable
             File.AppendAllText("app_startup.log", $"Creating DialogService at: {DateTime.Now}\n");
 #endif
             
-            // 繧ｵ繝ｼ繝薙せ縺ｮ蛻晄悄蛹・
+            // サービスの初期化
             var dialogService = new DialogService();
             
 #if DEBUG
@@ -125,7 +125,7 @@ public sealed partial class App : Application, IDisposable
             File.AppendAllText("app_startup.log", $"UIErrorHandler created at: {DateTime.Now}\n");
 #endif
             
-            // 繧｢繝励Μ繧ｱ繝ｼ繧ｷ繝ｧ繝ｳ繝ｭ繝・け縺ｮ蜿門ｾ・
+            // アプリケーションロックの取得
             var appDataPath = Path.Combine(
                 Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData),
                 "GmodAddonManager"
@@ -365,7 +365,7 @@ public sealed partial class App : Application, IDisposable
                 File.AppendAllText("app_startup.log", $"PendingChangeManager created at: {DateTime.Now}\n");
 #endif
 
-                // 襍ｷ蜍墓凾縺ｫ菫晉蕗螟画峩縺後≠繧後・蜿ｯ閭ｽ縺ｪ髯舌ｊ驕ｩ逕ｨ
+                // 起動時に保留変更があれば可能な限り適用
                 if (pendingChangeManager.HasPendingChanges())
                 {
                     try
@@ -380,7 +380,7 @@ public sealed partial class App : Application, IDisposable
                     }
                 }
 
-                // GMod邨ゆｺ・ｾ後↓菫晉蕗螟画峩繧定・蜍暮←逕ｨ
+                // GMod終了後に保留変更を自動適用
                 initializedProcessWatcher.GmodStopped +=
                     (_, __) => _ = ApplyPendingChangesAfterGmodStoppedAsync();
             }
@@ -437,7 +437,7 @@ public sealed partial class App : Application, IDisposable
                 Directory.CreateDirectory(logDir);
                 File.WriteAllText(Path.Combine(logDir, "viewmodel_locator_setup.log"), $"[App] ViewModelLocator setup started at: {DateTime.Now}\n");
                 
-                // ViewModelLocator縺ｮ險ｭ螳・
+                // ViewModelLocatorの設定
                 ViewModelLocator.AddonManager = addonManagerLocal;
                 ViewModelLocator.ProcessWatcher = processWatcherLocal;
                 ViewModelLocator.PendingChangeManager = pendingChangeManagerLocal;
@@ -485,7 +485,7 @@ public sealed partial class App : Application, IDisposable
                     File.AppendAllText("app_startup.log", $"MainWindowViewModel created at: {DateTime.Now}\n");
 #endif
                     
-                    // ViewModelLocator縺ｫ險ｭ螳・
+                    // ViewModelLocatorに設定
                     ViewModelLocator.MainWindowViewModel = mainViewModel;
                     
 #if DEBUG
@@ -499,7 +499,7 @@ public sealed partial class App : Application, IDisposable
                     File.AppendAllText("app_startup.log", $"MainWindow created, calling Show() at: {DateTime.Now}\n");
 #endif
                     
-                    // 繧ｦ繧｣繝ｳ繝峨え繧呈・遉ｺ逧・↓陦ｨ遉ｺ
+                    // ウィンドウを明示的に表示
                     desktop.MainWindow.Show();
                     SafeFileLogger.TryLogStartupMilestone("MainWindowShown");
                     if (originalShutdownMode.HasValue)
@@ -510,7 +510,7 @@ public sealed partial class App : Application, IDisposable
                     File.AppendAllText("app_startup.log", $"MainWindow.Show() called at: {DateTime.Now}\n");
 #endif
                     
-                    // 繧｢繝励Μ繧ｱ繝ｼ繧ｷ繝ｧ繝ｳ邨ゆｺ・凾縺ｮ繧ｯ繝ｪ繝ｼ繝ｳ繧｢繝・・
+                    // アプリケーション終了時のクリーンアップ
                     desktop.Exit += (s, e) =>
                     {
                         mainViewModel.Dispose();
@@ -548,7 +548,7 @@ public sealed partial class App : Application, IDisposable
         }
         catch (Exception ex)
         {
-            // 縺昴・莉悶・繧ｨ繝ｩ繝ｼ
+            // その他のエラー
             var dialogService = new DialogService();
             var errorHandler = new UIErrorHandler(dialogService);
             errorHandler.HandleError(ex, "Application initialization failed", ErrorSeverity.Critical);
