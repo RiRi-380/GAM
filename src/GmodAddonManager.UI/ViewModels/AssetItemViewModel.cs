@@ -40,11 +40,11 @@ public enum AssetState
 
 {
 
-    Enabled,   // 隴帷甥譟・
+    Enabled,   // 有効
 
-    Disabled,  // 辟｡蜉ｹ
+    Disabled,  // 無効
 
-    Excluded   // 髯､螟・
+    Excluded   // 除外
 
 }
 

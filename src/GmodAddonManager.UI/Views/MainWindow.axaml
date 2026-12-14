@@ -182,7 +182,7 @@
         </Border>
         
         <!-- ステータスバー -->
-        <Border DockPanel.Dock="Bottom" MinHeight="36" Padding="0,5"
+        <Border DockPanel.Dock="Bottom" MinHeight="36" Padding="0,6"
                 DataContext="{Binding StatusBarViewModel}">
             <Border.Background>
                 <LinearGradientBrush StartPoint="0,0" EndPoint="0,1">
@@ -233,7 +233,7 @@
                            x:Name="AddonStatisticsText"
                            Text="{Binding DataContext.AddonStatistics, RelativeSource={RelativeSource AncestorType=Window}}"
                            ToolTip.Tip="{Binding Text, RelativeSource={RelativeSource Self}}"
-                           MaxWidth="400"
+                           MaxWidth="700"
                            TextTrimming="CharacterEllipsis"
                            VerticalAlignment="Center"
                            Foreground="#AAAAAA"/>

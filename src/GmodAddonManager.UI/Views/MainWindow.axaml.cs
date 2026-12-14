@@ -59,7 +59,10 @@ public partial class MainWindow : Window, IDisposable
         Grid.SetRow(AddonStatisticsText, stackStatus ? 1 : 0);
         Grid.SetColumn(AddonStatisticsText, stackStatus ? 0 : 2);
         Grid.SetColumnSpan(AddonStatisticsText, stackStatus ? 3 : 1);
-        AddonStatisticsText.MaxWidth = stackStatus ? double.PositiveInfinity : 400;
+        AddonStatisticsText.Margin = stackStatus ? new Thickness(0, 4, 0, 2) : new Thickness(0);
+        AddonStatisticsText.MaxWidth = stackStatus
+            ? double.PositiveInfinity
+            : Math.Max(560, Math.Round(viewportWidth * 0.58));
         AddonGridControl.ApplyResponsiveLayout(layout);
         AddonDetailsPanel.ApplyResponsiveLayout(layout);
 
@@ -99,6 +102,24 @@ public partial class MainWindow : Window, IDisposable
             return;
         }
 
+        var searchBox = _searchTextBox ??= this.FindControl<TextBox>("SearchTextBox");
+        var isSearchBoxFocused = searchBox != null && IsFocusWithin(searchBox);
+        var isTextInputFocused = IsTextInputFocused();
+
+        if (isTextInputFocused)
+        {
+            // Keep all text-editing keys inside the active input; only Escape in
+            // the main search box clears the active filter text.
+            if (e.Key == Key.Escape &&
+                isSearchBoxFocused &&
+                !string.IsNullOrEmpty(searchBox!.Text))
+            {
+                searchBox.Text = string.Empty;
+                e.Handled = true;
+            }
+            return;
+        }
+
         if (e.Key == Key.Escape)
         {
             if (AssetPaneScrim.IsVisible)
@@ -106,16 +127,8 @@ public partial class MainWindow : Window, IDisposable
                 AssetSplitView.IsPaneOpen = false;
                 AssetPaneToggleButton.Focus();
                 e.Handled = true;
-                return;
             }
-
-            if (_searchTextBox is { IsFocused: true } &&
-                !string.IsNullOrEmpty(_searchTextBox.Text))
-            {
-                _searchTextBox.Text = string.Empty;
-                e.Handled = true;
-                return;
-            }
+            return;
         }
 
         if (DataContext is not MainWindowViewModel viewModel ||
@@ -125,21 +138,14 @@ public partial class MainWindow : Window, IDisposable
             return;
         }
 
-        var isTextInputFocused = IsTextInputFocused();
         if (e.Key == Key.F && e.KeyModifiers == KeyModifiers.Control)
         {
-            var searchBox = _searchTextBox ??= this.FindControl<TextBox>("SearchTextBox");
             if (searchBox is { IsEnabled: true, IsEffectivelyVisible: true })
             {
                 searchBox.Focus();
                 searchBox.SelectAll();
                 e.Handled = true;
             }
-            return;
-        }
-
-        if (isTextInputFocused)
-        {
             return;
         }
 
@@ -159,6 +165,13 @@ public partial class MainWindow : Window, IDisposable
             _ = ExecuteCommandSafeAsync(viewModel.RefreshCommand, "MainWindow.ShortcutRefresh");
             e.Handled = true;
         }
+    }
+
+    private bool IsFocusWithin(Visual ancestor)
+    {
+        var focused = FocusManager?.GetFocusedElement() as Visual;
+        return focused != null &&
+               (ReferenceEquals(focused, ancestor) || ancestor.IsVisualAncestorOf(focused));
     }
 
     private bool IsTextInputFocused()

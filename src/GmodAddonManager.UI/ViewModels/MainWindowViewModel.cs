@@ -100,7 +100,7 @@ public sealed class MainWindowViewModel : ViewModelBase, IDisposable
 
         // 初期データロードはMainWindowのOnOpenedイベントで行われる
         
-        // Undo迥ｶ諷九・逶｣隕・
+        // Undo状態の監視
         Observable.Timer(TimeSpan.Zero, TimeSpan.FromSeconds(1))
             .ObserveOn(RxApp.MainThreadScheduler)
             .Subscribe(_ => UpdateUndoState())
@@ -505,24 +505,15 @@ public sealed class MainWindowViewModel : ViewModelBase, IDisposable
             var enabledAddons = finalStates.Count(kvp => kvp.Value);
             var disabledAddons = finalStates.Count(kvp => !kvp.Value);
             
-            // ファイルサイズを計算
-            long totalSize = 0;
-            foreach (var addonId in finalStates.Keys)
-            {
-                if (config.AddonMetadata.TryGetValue(addonId, out var addon) && addon.Size > 0)
-                {
-                    totalSize += addon.Size;
-                }
-            }
+            // メタデータ上の既知サイズのみを集計（Dashboardと同一基準）
+            string sizeText = DashboardViewModel.FormatTotalSizeSummary(finalStates.Keys, config.AddonMetadata);
             
-            // サイズを人間が読みやすい形式に変換
-            string sizeText = FormatFileSize(totalSize);
-            
-            var statistics =
-                $"{L.Get("Status.TotalAddons")}: {totalAddons} | " +
-                $"{L.Get("Status.DesiredEnabled")}: {enabledAddons} | " +
-                $"{L.Get("Status.DesiredDisabled")}: {disabledAddons} | " +
-                $"{L.Get("Status.TotalSize")}: {sizeText}";
+            var statistics = L.Format(
+                "Status.ConfigurationSummary",
+                totalAddons,
+                enabledAddons,
+                disabledAddons,
+                sizeText);
             AddonStatistics = addonManager.PendingDownloadCount > 0
                 ? $"{L.Format("Status.SteamDownloadPending", addonManager.PendingDownloadCount)} | {statistics}"
                 : statistics;
@@ -533,19 +524,6 @@ public sealed class MainWindowViewModel : ViewModelBase, IDisposable
             SafeFileLogger.TryLogException("MainWindowViewModel.UpdateAddonStatistics", ex);
             AddonStatistics = "";
         }
-    }
-    
-    private string FormatFileSize(long bytes)
-    {
-        string[] sizes = { "B", "KB", "MB", "GB", "TB" };
-        double len = bytes;
-        int order = 0;
-        while (len >= 1024 && order < sizes.Length - 1)
-        {
-            order++;
-            len = len / 1024;
-        }
-        return $"{len:0.##} {sizes[order]}";
     }
 
     private void OnSubscriptionCountRefreshed(int count) =>
@@ -1240,7 +1218,7 @@ public sealed class MainWindowViewModel : ViewModelBase, IDisposable
                 L.Get("Busy.ResettingManager"));
             progressDialog?.SetIndeterminate();
 
-            // Reset蜃ｦ逅・ｒ螳溯｡・
+            // Reset処理を実行
             await addonManager.ResetManagerAsync();
             progressDialog?.Close();
 

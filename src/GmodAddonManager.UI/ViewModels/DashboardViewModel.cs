@@ -108,6 +108,14 @@ namespace GmodAddonManager.UI.ViewModels
             LoadRecentActivities();
         }
 
+        internal void Refresh(
+            IReadOnlyDictionary<string, ResolvedAddonState> resolvedStates,
+            IReadOnlyDictionary<string, bool> actualStates)
+        {
+            UpdateStatisticsCore(resolvedStates, actualStates);
+            LoadRecentActivities();
+        }
+
         public void RefreshRecentActivitiesIfChanged()
         {
             try
@@ -133,14 +141,28 @@ namespace GmodAddonManager.UI.ViewModels
         {
             try
             {
-                var config = _addonManager.GetConfiguration();
                 var resolvedStates = _addonManager.GetResolvedAddonStates();
+                var actualStates = _addonManager.CaptureState().States;
+                UpdateStatisticsCore(resolvedStates, actualStates);
+            }
+            catch (Exception ex)
+            {
+                SafeFileLogger.TryLogException("DashboardViewModel.UpdateStatistics", ex);
+            }
+        }
+
+        private void UpdateStatisticsCore(
+            IReadOnlyDictionary<string, ResolvedAddonState> resolvedStates,
+            IReadOnlyDictionary<string, bool> actualStates)
+        {
+            try
+            {
+                var config = _addonManager.GetConfiguration();
                 var totalAddons = resolvedStates.Count;
                 TotalAddons = totalAddons;
                 EnabledAddons = resolvedStates.Values.Count(state => state.DesiredEnabled);
                 DisabledAddons = totalAddons - EnabledAddons;
 
-                var actualStates = _addonManager.CaptureState().States;
                 var observedEnabled = 0;
                 var observedDisabled = 0;
                 foreach (var addonId in resolvedStates.Keys)
@@ -186,47 +208,56 @@ namespace GmodAddonManager.UI.ViewModels
                 var pendingCount = _addonManager.PendingChangeCountProvider?.Invoke() ?? 0;
                 HasPendingChanges = pendingCount > 0;
                 PendingChangesText = pendingCount > 0
-                    ? L.Format("Status.PendingChangesCount", pendingCount)
+                    ? L.Format("Status.PendingChanges", pendingCount)
                     : string.Empty;
                 
                 // メタデータ上の既知サイズのみを集計（同期ディスク走査は行わない）
-                long totalBytes = 0;
-                var knownSizeCount = 0;
-                foreach (var addonId in resolvedStates.Keys)
-                {
-                    if (config.AddonMetadata.TryGetValue(addonId, out var metadata) &&
-                        HasKnownSize(metadata))
-                    {
-                        totalBytes += metadata.Size;
-                        knownSizeCount++;
-                    }
-                }
-
-                if (totalAddons == 0)
-                {
-                    TotalSize = "0 B";
-                }
-                else if (knownSizeCount == 0)
-                {
-                    TotalSize = L.Get("Common.Unknown");
-                }
-                else if (knownSizeCount < totalAddons)
-                {
-                    TotalSize = L.Format(
-                        "Dashboard.PartialTotalSize",
-                        FormatFileSize(totalBytes),
-                        knownSizeCount,
-                        totalAddons);
-                }
-                else
-                {
-                    TotalSize = FormatFileSize(totalBytes);
-                }
+                TotalSize = FormatTotalSizeSummary(resolvedStates.Keys, config.AddonMetadata);
             }
             catch (Exception ex)
             {
                 SafeFileLogger.TryLogException("DashboardViewModel.UpdateStatistics", ex);
             }
+        }
+
+        internal static string FormatTotalSizeSummary(
+            IEnumerable<string> addonIds,
+            IReadOnlyDictionary<string, WorkshopAddon> addonMetadata)
+        {
+            var totalAddons = 0;
+            long totalBytes = 0;
+            var knownSizeCount = 0;
+            foreach (var addonId in addonIds)
+            {
+                totalAddons++;
+                if (addonMetadata.TryGetValue(addonId, out var metadata) &&
+                    HasKnownSize(metadata))
+                {
+                    totalBytes += metadata.Size;
+                    knownSizeCount++;
+                }
+            }
+
+            if (totalAddons == 0)
+            {
+                return "0 B";
+            }
+
+            if (knownSizeCount == 0)
+            {
+                return L.Get("Common.Unknown");
+            }
+
+            if (knownSizeCount < totalAddons)
+            {
+                return L.Format(
+                    "Dashboard.PartialTotalSize",
+                    FormatFileSize(totalBytes),
+                    knownSizeCount,
+                    totalAddons);
+            }
+
+            return FormatFileSize(totalBytes);
         }
 
         private static bool HasKnownSize(WorkshopAddon? metadata)
@@ -311,7 +342,7 @@ namespace GmodAddonManager.UI.ViewModels
             CurrentTip = tips[RandomNumberGenerator.GetInt32(tips.Count)];
         }
         
-        private string FormatFileSize(long bytes)
+        internal static string FormatFileSize(long bytes)
         {
             string[] sizes = { "B", "KB", "MB", "GB", "TB" };
             double len = bytes;

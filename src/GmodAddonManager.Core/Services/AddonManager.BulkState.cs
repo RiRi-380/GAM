@@ -124,7 +124,9 @@ namespace GmodAddonManager.Core.Services
                 else
                 {
                     if (expected != null && !expected.Matches(BuildStateChangePreview(targets))) return false;
-                    if (expectedRuntime != null && !expectedRuntime.Matches(PreviewBatchRuntime(targets))) return false;
+                    if (expectedRuntime != null &&
+                        (!expectedRuntime.IsKnown || !expectedRuntime.Matches(PreviewBatchRuntime(targets))))
+                        return false;
                 }
 
                 var changed = targets.Where(pair => pair.Key.State != pair.Value).ToList();

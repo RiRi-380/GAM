@@ -2685,6 +2685,8 @@ public sealed class AddonGridViewModel : ViewModelBase, IDisposable
                 hasActualState ? actualEnabled : null,
                 snapshot.HasQueuedRuntimeApply);
         }
+
+        dashboardViewModel?.Refresh(snapshot.Resolved, snapshot.Actual);
     }
 
     private static bool ShouldAddRetainedMissingAddon(

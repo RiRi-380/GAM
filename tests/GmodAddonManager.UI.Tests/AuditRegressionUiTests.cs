@@ -71,6 +71,106 @@ public sealed class AuditRegressionUiTests : IDisposable
             Assert.False(search.IsFocused);
         });
 
+    [AvaloniaFact]
+    public Task GlobalShortcutsDoNotStealFocusOrFireWhenAnotherTextBoxIsFocused() =>
+        WithWindowAsync(async (window, main, manager) =>
+        {
+            window.Width = 1200;
+            await Avalonia.Threading.Dispatcher.UIThread.InvokeAsync(
+                window.UpdateLayout,
+                Avalonia.Threading.DispatcherPriority.Render);
+
+            await manager.CreateAssetAsync("KeepMe");
+            Assert.True(manager.GetUndoManager().CanUndo);
+
+            var search = Assert.IsType<TextBox>(window.FindControl<TextBox>("SearchTextBox"));
+            var dock = Assert.IsType<DockPanel>(window.FindControl<DockPanel>("MainDockPanel"));
+            var otherInput = new TextBox { Name = "SecondaryInput", Text = "keep text" };
+            dock.Children.Add(otherInput);
+            await Avalonia.Threading.Dispatcher.UIThread.InvokeAsync(
+                window.UpdateLayout,
+                Avalonia.Threading.DispatcherPriority.Render);
+
+            otherInput.Focus();
+            Assert.True(otherInput.IsFocused);
+            Assert.False(search.IsFocused);
+
+            var undoCountBefore = manager.GetUndoManager().GetHistory(10).Count;
+            window.KeyPressQwerty(PhysicalKey.F, RawInputModifiers.Control);
+            window.KeyPressQwerty(PhysicalKey.F5, RawInputModifiers.None);
+            window.KeyPressQwerty(PhysicalKey.R, RawInputModifiers.Control);
+            window.KeyPressQwerty(PhysicalKey.Escape, RawInputModifiers.None);
+            await Task.Delay(50);
+
+            Assert.True(otherInput.IsFocused);
+            Assert.False(search.IsFocused);
+            Assert.Equal("keep text", otherInput.Text);
+
+            // Ctrl+Z belongs to the focused TextBox, not MainWindow's global Undo command.
+            window.KeyPressQwerty(PhysicalKey.Z, RawInputModifiers.Control);
+            await Task.Delay(50);
+
+            Assert.True(otherInput.IsFocused);
+            Assert.False(search.IsFocused);
+            Assert.Equal(undoCountBefore, manager.GetUndoManager().GetHistory(10).Count);
+            Assert.Contains(manager.GetConfiguration().Assets, a => a.Name == "KeepMe");
+            _ = main;
+        });
+
+    [AvaloniaFact]
+    public async Task DashboardUpdatesLiveThroughMainWindowViewModelOnStateChangeAndUndo()
+    {
+        var previousLanguage = LocalizationManager.Instance.CurrentLanguage;
+        var previousList = ViewModelLocator.AssetListViewModel;
+        var previousGrid = ViewModelLocator.AddonGridViewModel;
+        LocalizationManager.Instance.ChangeLanguage("en-US");
+        try
+        {
+            using var manager = CreateManager(out var gmodPath, "100", "200");
+            await manager.InitializeAsync();
+            var running = false;
+            manager.GmodRunningProvider = () => running;
+            var pending = new PendingChangeManager(manager, manager.GetManagerPath());
+            using var watcher = new GmodProcessWatcher();
+            using var main = new MainWindowViewModel(manager, watcher, pending,
+                initialSettings: new AppSettings { CollapseGmodDisabledAddons = true });
+            await main.InitializeAsync();
+
+            // Instantiate Dashboard once BEFORE any state mutations, then never call dashboard.Refresh() directly.
+            var dashboard = Assert.IsType<DashboardViewModel>(main.AddonGridViewModel.DashboardViewModel);
+            Assert.Equal(2, dashboard.TotalAddons);
+            Assert.Equal(2, dashboard.EnabledAddons);
+            Assert.Equal(0, dashboard.DisabledAddons);
+            Assert.False(dashboard.HasRecentActivity);
+
+            var store = new GmodAddonStateStore(gmodPath);
+            store.WriteDisabledIds(["100"]);
+            running = true;
+            await manager.ApplyAssetStatesAsync(new Dictionary<string, AddonState>
+            {
+                [SystemAssetDefinitions.SubscribeId] = AddonState.Disabled
+            });
+
+            // Trigger the real MainWindowViewModel runtime refresh & undo-sync path.
+            await main.RefreshActualStateFromRuntimeAsync();
+            await WaitForAsync(() => dashboard.HasRecentActivity && dashboard.DisabledAddons == 2);
+
+            Assert.Equal(0, dashboard.EnabledAddons);
+            Assert.Equal(2, dashboard.DisabledAddons);
+            Assert.Equal(L.Format("Dashboard.ActualStateCounts", 1, 1), dashboard.ActualStateSummary);
+            Assert.True(dashboard.HasPendingChanges);
+            Assert.Equal(L.Format("Status.PendingChanges", 1), dashboard.PendingChangesText);
+            Assert.DoesNotContain("1 items", dashboard.PendingChangesText, StringComparison.OrdinalIgnoreCase);
+            Assert.True(dashboard.HasRecentActivity);
+        }
+        finally
+        {
+            ViewModelLocator.AssetListViewModel = previousList;
+            ViewModelLocator.AddonGridViewModel = previousGrid;
+            LocalizationManager.Instance.ChangeLanguage(previousLanguage);
+        }
+    }
+
     [Fact]
     public async Task DashboardDistinguishesPlannedAndObservedCountsAndRefreshesLive()
     {
@@ -166,6 +266,69 @@ public sealed class AuditRegressionUiTests : IDisposable
             LocalizationManager.Instance.ChangeLanguage(previousLanguage);
         }
     }
+
+    [AvaloniaTheory]
+    [InlineData("en-US")]
+    [InlineData("ja-JP")]
+    public Task StatusBarStatisticsMatchDashboardSizeSummaryAndDoNotClipAtWideViewport(string language) =>
+        WithWindowAsync(async (window, main, manager) =>
+        {
+            var previousLanguage = LocalizationManager.Instance.CurrentLanguage;
+            LocalizationManager.Instance.ChangeLanguage(language);
+            try
+            {
+                await main.InitializeAsync();
+                var metadata = manager.GetConfiguration().AddonMetadata;
+                metadata.Clear();
+                metadata["100"] = new WorkshopAddon
+                {
+                    Id = "100",
+                    Size = 64L * 1024 * 1024,
+                    IsAvailable = true,
+                    FolderPath = @"C:\dummy\100"
+                };
+
+                await main.RefreshActualStateFromRuntimeAsync();
+                var dashboard = Assert.IsType<DashboardViewModel>(main.AddonGridViewModel.DashboardViewModel);
+                var expectedPartial = L.Format("Dashboard.PartialTotalSize", "64 MB", 1, 2);
+                Assert.Contains(expectedPartial, main.AddonStatistics);
+                Assert.Equal(expectedPartial, dashboard.TotalSize);
+
+                window.Width = 1400;
+                window.Height = 800;
+                await Avalonia.Threading.Dispatcher.UIThread.InvokeAsync(
+                    window.UpdateLayout,
+                    Avalonia.Threading.DispatcherPriority.Render);
+                await Avalonia.Threading.Dispatcher.UIThread.InvokeAsync(
+                    window.UpdateLayout,
+                    Avalonia.Threading.DispatcherPriority.Render);
+
+                var statsText = Assert.IsType<TextBlock>(window.FindControl<TextBlock>("AddonStatisticsText"));
+                Assert.Equal(0, Grid.GetRow(statsText));
+                Assert.True(statsText.MaxWidth >= 800, $"Expected wide MaxWidth >= 800, got {statsText.MaxWidth}");
+                Assert.False(statsText.TextLayout.TextLines.Any(line => line.HasCollapsed),
+                    $"Status bar statistics clipped at 1400px ({language}, bounds={statsText.Bounds.Width:0.##}, max={statsText.MaxWidth:0.##}, layout={statsText.TextLayout.Width:0.##}): {statsText.Text}");
+
+                window.Width = 640;
+                window.Height = 480;
+                await Avalonia.Threading.Dispatcher.UIThread.InvokeAsync(
+                    window.UpdateLayout,
+                    Avalonia.Threading.DispatcherPriority.Render);
+                await Avalonia.Threading.Dispatcher.UIThread.InvokeAsync(
+                    window.UpdateLayout,
+                    Avalonia.Threading.DispatcherPriority.Render);
+
+                Assert.Equal(1, Grid.GetRow(statsText));
+                Assert.True(double.IsPositiveInfinity(statsText.MaxWidth));
+                Assert.True(statsText.Margin.Top > 0 && statsText.Margin.Bottom > 0);
+                Assert.False(statsText.TextLayout.TextLines.Any(line => line.HasCollapsed),
+                    $"Status bar statistics clipped at 640px ({language}, bounds={statsText.Bounds.Width:0.##}, max={statsText.MaxWidth:0.##}, layout={statsText.TextLayout.Width:0.##}): {statsText.Text}");
+            }
+            finally
+            {
+                LocalizationManager.Instance.ChangeLanguage(previousLanguage);
+            }
+        });
 
     private AddonManager CreateManager(out string gmodPath, params string[] subscribedIds)
     {

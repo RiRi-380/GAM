@@ -44,61 +44,107 @@
                                   FontWeight="Bold"/>
                         
                         <Grid RowDefinitions="Auto,8,Auto,8,Auto,8,Auto,8,Auto,8,Auto" 
-                              ColumnDefinitions="Auto,*,Auto">
+                              ColumnDefinitions="Auto,Auto,*"
+                              ColumnSpacing="8">
                             
                             <PathIcon Grid.Row="0" Grid.Column="0" 
                                      Data="{StaticResource FolderIcon}" 
                                      Width="16" Height="16"
-                                     Margin="0,0,8,0"/>
+                                     VerticalAlignment="Top"
+                                     Margin="0,2,0,0"/>
                             <TextBlock Grid.Row="0" Grid.Column="1" 
-                                      Text="{loc:Localize Dashboard.TotalAddons}"/>
+                                      Text="{loc:Localize Dashboard.TotalAddons}"
+                                      MaxWidth="150"
+                                      Margin="0,0,4,0"
+                                      TextWrapping="Wrap"
+                                      VerticalAlignment="Top"/>
                             <TextBlock Grid.Row="0" Grid.Column="2" 
                                       Text="{Binding TotalAddons}" 
-                                      FontWeight="Bold"/>
+                                      FontWeight="Bold"
+                                      HorizontalAlignment="Right"
+                                      TextAlignment="Right"
+                                      TextWrapping="Wrap"
+                                      VerticalAlignment="Top"/>
                             
                             <PathIcon Grid.Row="2" Grid.Column="0" 
                                      Data="{StaticResource CheckIcon}" 
                                      Width="16" Height="16"
                                      Foreground="#4CAF50"
-                                     Margin="0,0,8,0"/>
+                                     VerticalAlignment="Top"
+                                     Margin="0,2,0,0"/>
                             <TextBlock Grid.Row="2" Grid.Column="1" 
-                                      Text="{loc:Localize Dashboard.EnabledAddons}"/>
+                                      Text="{loc:Localize Dashboard.EnabledAddons}"
+                                      MaxWidth="150"
+                                      Margin="0,0,4,0"
+                                      TextWrapping="Wrap"
+                                      VerticalAlignment="Top"/>
                             <TextBlock Grid.Row="2" Grid.Column="2" 
                                       Text="{Binding EnabledAddons}" 
                                       FontWeight="Bold"
-                                      Foreground="#4CAF50"/>
+                                      Foreground="#4CAF50"
+                                      HorizontalAlignment="Right"
+                                      TextAlignment="Right"
+                                      TextWrapping="Wrap"
+                                      VerticalAlignment="Top"/>
                             
                             <PathIcon Grid.Row="4" Grid.Column="0" 
                                      Data="{StaticResource CloseIcon}" 
                                      Width="16" Height="16"
                                      Foreground="#FF9800"
-                                     Margin="0,0,8,0"/>
+                                     VerticalAlignment="Top"
+                                     Margin="0,2,0,0"/>
                             <TextBlock Grid.Row="4" Grid.Column="1" 
-                                      Text="{loc:Localize Dashboard.DisabledAddons}"/>
+                                      Text="{loc:Localize Dashboard.DisabledAddons}"
+                                      MaxWidth="150"
+                                      Margin="0,0,4,0"
+                                      TextWrapping="Wrap"
+                                      VerticalAlignment="Top"/>
                             <TextBlock Grid.Row="4" Grid.Column="2" 
                                       Text="{Binding DisabledAddons}" 
                                       FontWeight="Bold"
-                                      Foreground="#FF9800"/>
+                                      Foreground="#FF9800"
+                                      HorizontalAlignment="Right"
+                                      TextAlignment="Right"
+                                      TextWrapping="Wrap"
+                                      VerticalAlignment="Top"/>
 
                             <PathIcon Grid.Row="6" Grid.Column="0" 
                                      Data="{StaticResource InfoIcon}" 
                                      Width="16" Height="16"
-                                     Margin="0,0,8,0"/>
+                                     VerticalAlignment="Top"
+                                     Margin="0,2,0,0"/>
                             <TextBlock Grid.Row="6" Grid.Column="1" 
-                                      Text="{loc:Localize Dashboard.ActualState}"/>
+                                      Text="{loc:Localize Dashboard.ActualState}"
+                                      MaxWidth="150"
+                                      Margin="0,0,4,0"
+                                      TextWrapping="Wrap"
+                                      VerticalAlignment="Top"/>
                             <TextBlock Grid.Row="6" Grid.Column="2" 
                                       Text="{Binding ActualStateSummary}" 
-                                      FontWeight="SemiBold"/>
+                                      FontWeight="SemiBold"
+                                      HorizontalAlignment="Right"
+                                      TextAlignment="Right"
+                                      TextWrapping="Wrap"
+                                      VerticalAlignment="Top"/>
                             
                             <PathIcon Grid.Row="8" Grid.Column="0" 
                                      Data="{StaticResource HardDriveIcon}" 
                                      Width="16" Height="16"
-                                     Margin="0,0,8,0"/>
+                                     VerticalAlignment="Top"
+                                     Margin="0,2,0,0"/>
                             <TextBlock Grid.Row="8" Grid.Column="1" 
-                                      Text="{loc:Localize Dashboard.TotalSize}"/>
+                                      Text="{loc:Localize Dashboard.TotalSize}"
+                                      MaxWidth="150"
+                                      Margin="0,0,4,0"
+                                      TextWrapping="Wrap"
+                                      VerticalAlignment="Top"/>
                             <TextBlock Grid.Row="8" Grid.Column="2" 
                                       Text="{Binding TotalSize}" 
-                                      FontWeight="Bold"/>
+                                      FontWeight="Bold"
+                                      HorizontalAlignment="Right"
+                                      TextAlignment="Right"
+                                      TextWrapping="Wrap"
+                                      VerticalAlignment="Top"/>
 
                             <TextBlock Grid.Row="10" Grid.Column="0" Grid.ColumnSpan="3"
                                       Text="{Binding PendingChangesText}"
@@ -145,14 +191,18 @@
                                 <DataTemplate>
                                     <Border Padding="8,4"
                                            Background="Transparent">
-                                        <StackPanel Orientation="Horizontal" Spacing="8">
-                                            <TextBlock Text="{Binding Time}" 
+                                        <Grid ColumnDefinitions="Auto,*" ColumnSpacing="10">
+                                            <TextBlock Grid.Column="0"
+                                                      Text="{Binding Time}" 
                                                       Opacity="0.6"
-                                                      FontSize="11"
-                                                      Width="50"/>
-                                            <TextBlock Text="{Binding Description}" 
-                                                      TextWrapping="Wrap"/>
-                                        </StackPanel>
+                                                      FontSize="12"
+                                                      MinWidth="40"
+                                                      VerticalAlignment="Center"/>
+                                            <TextBlock Grid.Column="1"
+                                                      Text="{Binding Description}" 
+                                                      TextWrapping="Wrap"
+                                                      VerticalAlignment="Center"/>
+                                        </Grid>
                                     </Border>
                                 </DataTemplate>
                             </ItemsControl.ItemTemplate>

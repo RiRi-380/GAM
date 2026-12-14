@@ -349,4 +349,51 @@ public sealed partial class AddonManagerWorkflowTests
         Assert.True(await manager.TrySetAllOffAsync(refreshed));
         Assert.Equal(["100", "200", "999"], store.ReadSnapshot().DisabledIds);
     }
+
+    [Fact]
+    public async Task SwitchSets_UnknownRuntimeApprovalFailsClosedBeforeSavingOrWriting()
+    {
+        using var manager = await CreateInitializedManager();
+        var pending = new PendingChangeManager(manager, manager.GetManagerPath());
+        var scene = AddAsset(manager, "Scene", AddonState.Excluded, "100");
+        var set = await manager.SaveSwitchSetAsync("Exclude 100");
+        scene.SetWholeState(AddonState.Enabled);
+        await manager.UpdateAddonStatesAsync();
+        manager.GetUndoManager().Clear();
+        var configBefore = File.ReadAllBytes(Path.Combine(appDataPath, "config.json"));
+        var mountBefore = File.ReadAllBytes(noMountPath);
+
+        var unknownApproval = new GamImportRuntimeImpact(false, new Dictionary<string, bool>());
+        Assert.False(await manager.TryApplySwitchSetAsync(set.Id, unknownApproval));
+        Assert.Equal(AddonState.Enabled, scene.GetWholeState());
+        Assert.False(manager.GetUndoManager().CanUndo);
+        Assert.False(pending.HasPendingChanges());
+        Assert.Equal(configBefore, File.ReadAllBytes(Path.Combine(appDataPath, "config.json")));
+        Assert.Equal(mountBefore, File.ReadAllBytes(noMountPath));
+    }
+
+    [Fact]
+    public async Task AllOff_ConfirmedPreviewDefersCleanlyWhileGmodIsRunningAndAppliesOnExit()
+    {
+        using var manager = await CreateInitializedManager();
+        var running = false;
+        manager.GmodRunningProvider = () => running;
+        var pending = new PendingChangeManager(manager, manager.GetManagerPath());
+        await manager.UpdateAddonStatesAsync();
+
+        var preview = manager.PreviewAllOff();
+        Assert.Equal(1, preview.Assets);
+        Assert.Equal(2, preview.Off);
+
+        running = true;
+        var mountBefore = File.ReadAllBytes(noMountPath);
+        Assert.True(await manager.TrySetAllOffAsync(preview));
+        Assert.Equal(mountBefore, File.ReadAllBytes(noMountPath));
+        Assert.Equal(1, pending.GetPendingChangeCount());
+
+        running = false;
+        await pending.ApplyPendingChangesAsync();
+        Assert.False(pending.HasPendingChanges());
+        Assert.Equal(["100", "200", "999"], new GmodAddonStateStore(gmodRootPath).ReadSnapshot().DisabledIds);
+    }
 }
