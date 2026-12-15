@@ -10,7 +10,7 @@ namespace GmodAddonManager.Core.Services
         bool RequiresAdmin { get; }
 
         Task InitializeAsync(AddonManager manager);
-        Task<List<WorkshopAddon>> ScanWorkshopFolderAsync(AddonManager manager);
+        Task<DetachedWorkshopScanResult> ScanWorkshopFolderAsync(AddonManager manager);
         Task MigrateExistingAddonsAsync(AddonManager manager, HashSet<string>? addonIdsToProcess);
         void EnableAddon(AddonManager manager, string addonId);
         void DisableAddon(AddonManager manager, string addonId);

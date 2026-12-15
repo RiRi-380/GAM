@@ -122,7 +122,7 @@ namespace GmodAddonManager.Core.Services
         {
             return TryGetSubscribedAddonIdSet("ImportGamFile", out var subscribed) &&
                 approval.Matches(ReadGamImportRuntimeImpact(
-                    BuildExpectedStatesForAssets(configuration.Assets, subscribed)));
+                    BuildExpectedStatesForAssets(GetCommittedAssetsSnapshotForRuntime(), subscribed)));
         }
 
         private async Task<bool> ApplyGamImportRuntimeImpactAsync(GamImportRuntimeImpact impact)

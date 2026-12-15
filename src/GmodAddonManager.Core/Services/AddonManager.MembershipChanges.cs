@@ -18,23 +18,26 @@ namespace GmodAddonManager.Core.Services
             // Save the destination in the same transaction as first-seen
             // history, before an invalid read, trial or restart can intervene.
             // First-seen history alone never authorizes a runtime write.
-            var pending = config.PathState.PendingNewSubscriptionPaths;
-            if (pending != null)
+            lock (_saveLock)
             {
-                foreach (var id in pending.Keys.ToList())
+                var pending = config.PathState.PendingNewSubscriptionPaths;
+                if (pending != null)
                 {
-                    if (!config.SubscriptionFirstSeenAtUtc.ContainsKey(id))
-                        pending.Remove(id);
+                    foreach (var id in pending.Keys.ToList())
+                    {
+                        if (!config.SubscriptionFirstSeenAtUtc.ContainsKey(id))
+                            pending.Remove(id);
+                    }
                 }
+                var path = RuntimeStateStorePath;
+                if (!string.IsNullOrWhiteSpace(path) && observation.NewlySubscribedIds.Count > 0)
+                {
+                    pending ??= new Dictionary<string, string>(StringComparer.Ordinal);
+                    foreach (var id in observation.NewlySubscribedIds)
+                        pending[id] = path;
+                }
+                config.PathState.PendingNewSubscriptionPaths = pending?.Count > 0 ? pending : null;
             }
-            var path = RuntimeStateStorePath;
-            if (!string.IsNullOrWhiteSpace(path) && observation.NewlySubscribedIds.Count > 0)
-            {
-                pending ??= new Dictionary<string, string>(StringComparer.Ordinal);
-                foreach (var id in observation.NewlySubscribedIds)
-                    pending[id] = path;
-            }
-            config.PathState.PendingNewSubscriptionPaths = pending?.Count > 0 ? pending : null;
             return observation;
         }
 
@@ -198,7 +201,7 @@ namespace GmodAddonManager.Core.Services
             if (candidates.Count == 0)
                 return;
 
-            foreach (var pair in BuildExpectedStatesForAssets(configuration.Assets, candidates))
+            foreach (var pair in BuildExpectedStatesForAssets(GetCommittedAssetsSnapshotForRuntime(), candidates))
             {
                 if (pair.Value == retry.TargetStates[pair.Key])
                     targets[pair.Key] = pair.Value;
@@ -207,33 +210,49 @@ namespace GmodAddonManager.Core.Services
 
         private async Task SetMembershipRetryAsync(Dictionary<string, bool>? targets)
         {
-            var prior = configuration.PathState.PendingMembershipApply;
+            PendingMembershipApply? prior;
             var path = RuntimeStateStorePath;
-            if (prior != null && !PendingChangeManager.TargetsInstall(prior.StateStorePath, path))
-                return;
-
-            if (targets == null || targets.Count == 0 || string.IsNullOrWhiteSpace(path))
+            lock (_saveLock)
             {
-                if (prior == null)
-                    return;
-                configuration.PathState.PendingMembershipApply = null;
-            }
-            else
-            {
-                if (prior?.TargetStates != null &&
-                    prior.LastGamAppliedRuntimeAtUtc == configuration.LastGamAppliedRuntimeAtUtc &&
-                    prior.TargetStates.Count == targets.Count &&
-                    targets.All(pair => prior.TargetStates.TryGetValue(pair.Key, out var value) && value == pair.Value))
+                prior = configuration.PathState.PendingMembershipApply;
+                if (prior != null && !PendingChangeManager.TargetsInstall(prior.StateStorePath, path))
                     return;
 
-                configuration.PathState.PendingMembershipApply = new PendingMembershipApply
+                if (targets == null || targets.Count == 0 || string.IsNullOrWhiteSpace(path))
                 {
-                    StateStorePath = path,
-                    LastGamAppliedRuntimeAtUtc = configuration.LastGamAppliedRuntimeAtUtc,
-                    TargetStates = targets
-                };
+                    if (prior == null)
+                        return;
+                    configuration.PathState.PendingMembershipApply = null;
+                }
+                else
+                {
+                    if (prior?.TargetStates != null &&
+                        prior.LastGamAppliedRuntimeAtUtc == configuration.LastGamAppliedRuntimeAtUtc &&
+                        prior.TargetStates.Count == targets.Count &&
+                        targets.All(pair => prior.TargetStates.TryGetValue(pair.Key, out var value) && value == pair.Value))
+                        return;
+
+                    configuration.PathState.PendingMembershipApply = new PendingMembershipApply
+                    {
+                        StateStorePath = path,
+                        LastGamAppliedRuntimeAtUtc = configuration.LastGamAppliedRuntimeAtUtc,
+                        TargetStates = targets
+                    };
+                }
             }
-            await SaveConfigurationImmediatelyAsync();
+
+            try
+            {
+                await SaveConfigurationImmediatelyAsync();
+            }
+            catch
+            {
+                lock (_saveLock)
+                {
+                    configuration.PathState.PendingMembershipApply = prior;
+                }
+                throw;
+            }
         }
 
         private async Task ApplySavedSmartChangesAsync(

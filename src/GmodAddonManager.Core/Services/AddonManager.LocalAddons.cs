@@ -19,23 +19,25 @@ namespace GmodAddonManager.Core.Services
 {
     public partial class AddonManager
     {
-        private async Task<List<WorkshopAddon>> ScanLocalAddonsAsync()
+        private async Task<(List<WorkshopAddon> Addons, List<string> RemovedLocalIds)> ScanLocalAddonsDetachedAsync(
+            IReadOnlyDictionary<string, WorkshopAddon> metadataSnapshot)
         {
             var results = new List<WorkshopAddon>();
+            var removedLocalIds = new List<string>();
             if (!EnableLocalAddonDiscovery)
             {
-                return results;
+                return (results, removedLocalIds);
             }
 
             if (string.IsNullOrWhiteSpace(localAddonsPath))
             {
                 errorHandler.HandleWarning("Local addon paths are unavailable; skipping local addon scan.", "ScanLocalAddons");
-                return results;
+                return (results, removedLocalIds);
             }
 
             if (!Directory.Exists(localAddonsPath))
             {
-                return results;
+                return (results, removedLocalIds);
             }
 
             var mountEntries = new List<(string path, bool isGma)>();
@@ -68,7 +70,7 @@ namespace GmodAddonManager.Core.Services
             var seenIds = new HashSet<string>(StringComparer.Ordinal);
             foreach (var entry in mountEntries)
             {
-                var addon = await BuildLocalAddonAsync(entry.path, entry.isGma);
+                var addon = await BuildLocalAddonDetachedAsync(entry.path, entry.isGma, metadataSnapshot);
                 if (addon != null)
                 {
                     results.Add(addon);
@@ -76,8 +78,7 @@ namespace GmodAddonManager.Core.Services
                 }
             }
 
-            var removedLocalIds = new List<string>();
-            foreach (var kvp in configuration.AddonMetadata.Where(kvp => kvp.Value.IsLocal).ToList())
+            foreach (var kvp in metadataSnapshot.Where(kvp => kvp.Value.IsLocal).ToList())
             {
                 if (seenIds.Contains(kvp.Key))
                 {
@@ -92,7 +93,7 @@ namespace GmodAddonManager.Core.Services
                     continue;
                 }
 
-                var addon = kvp.Value;
+                var addon = CloneWorkshopAddon(kvp.Value);
                 if (LocalAddonExistsOnDisk(addon))
                 {
                     addon.IsEnabled = IsLocalMountPresent(addon);
@@ -106,29 +107,7 @@ namespace GmodAddonManager.Core.Services
                 }
             }
 
-            if (removedLocalIds.Count > 0)
-            {
-                foreach (var addonId in removedLocalIds)
-                {
-                    configuration.AddonMetadata.Remove(addonId);
-                    foreach (var asset in configuration.Assets)
-                    {
-                        if (asset.ContainsAllAddons() || asset.Addons.Contains(addonId))
-                        {
-                            asset.RemoveAddon(addonId);
-                            if (asset.AddonStates.ContainsKey(addonId))
-                            {
-                                asset.AddonStates.Remove(addonId);
-                            }
-                        }
-                    }
-                    configuration.JunctionHistory.Remove(addonId);
-                }
-
-                await SaveConfigurationAsync();
-            }
-
-            return results;
+            return (results, removedLocalIds);
         }
 
         private void AddGmaFiles(string? directory, HashSet<string> target)
@@ -144,7 +123,10 @@ namespace GmodAddonManager.Core.Services
             }
         }
 
-        private async Task<WorkshopAddon?> BuildLocalAddonAsync(string mountPath, bool isGma)
+        private async Task<WorkshopAddon?> BuildLocalAddonDetachedAsync(
+            string mountPath,
+            bool isGma,
+            IReadOnlyDictionary<string, WorkshopAddon> metadataSnapshot)
         {
             if (string.IsNullOrWhiteSpace(mountPath))
             {
@@ -154,10 +136,9 @@ namespace GmodAddonManager.Core.Services
             var normalizedMount = NormalizeLocalPath(mountPath);
             var addonId = GetLocalAddonIdFromPath(normalizedMount);
 
-            if (!configuration.AddonMetadata.TryGetValue(addonId, out var addon))
-            {
-                addon = new WorkshopAddon(addonId, normalizedMount);
-            }
+            var addon = metadataSnapshot.TryGetValue(addonId, out var existing)
+                ? CloneWorkshopAddon(existing)
+                : new WorkshopAddon(addonId, normalizedMount);
 
             addon.IsLocal = true;
             addon.IsGmaFile = isGma;
@@ -219,7 +200,6 @@ namespace GmodAddonManager.Core.Services
                     : Path.GetFileName(normalizedMount);
             }
 
-            configuration.AddonMetadata[addonId] = addon;
             return addon;
         }
 

@@ -285,20 +285,361 @@ namespace GmodAddonManager.Core.Services
         /// <summary>
         /// 設定を即座に保存（デバウンスを無視）
         /// </summary>
-        public async Task SaveConfigurationImmediatelyAsync()
+        public Task SaveConfigurationImmediatelyAsync()
         {
-            errorHandler.HandleInfo($"SaveConfigurationImmediatelyAsync: Starting immediate save. Current assets count: {configuration.Assets.Count}", "SaveConfiguration");
-            
-            // Initialize WorkshopIconResolver
+            return SaveConfigurationImmediatelyCoreAsync(owningTransactionId: 0);
+        }
+
+        private async Task SaveConfigurationImmediatelyCoreAsync(long owningTransactionId)
+        {
+            int assetCount;
             lock (_saveLock)
             {
+                assetCount = configuration.Assets.Count;
                 _saveDebounceTimer.Change(Timeout.Infinite, Timeout.Infinite);
                 _saveRequested = false;
             }
-            
-            // Initialize WorkshopIconResolver
-            await SaveConfigurationInternalAsync();
-            errorHandler.HandleInfo("SaveConfigurationImmediatelyAsync: Save completed", "SaveConfiguration");
+
+            SafeLogInfo(
+                $"SaveConfigurationImmediatelyAsync: Starting immediate save. Current assets count: {assetCount}",
+                "SaveConfiguration");
+
+            await SaveConfigurationInternalAsync(owningTransactionId);
+            SafeLogInfo("SaveConfigurationImmediatelyAsync: Save completed", "SaveConfiguration");
+        }
+
+        private readonly struct ConfigurationTransaction : IDisposable
+        {
+            private readonly AddonManager _owner;
+            public long Id { get; }
+            public Configuration RollbackSnapshot { get; }
+
+            public ConfigurationTransaction(
+                AddonManager owner,
+                long id,
+                Configuration rollbackSnapshot)
+            {
+                _owner = owner;
+                Id = id;
+                RollbackSnapshot = rollbackSnapshot;
+            }
+
+            public void Dispose()
+            {
+                _owner?.ReleaseProvisionalTransactionIfActive(Id);
+            }
+        }
+
+        private ConfigurationTransaction BeginConfigurationTransaction(
+            Configuration? preCapturedRollback = null)
+        {
+            Configuration rollback;
+            long txId;
+            lock (_saveLock)
+            {
+                rollback = preCapturedRollback ?? CloneConfiguration(configuration);
+                txId = Interlocked.Increment(ref _nextTransactionId);
+                _provisionalRollbackBase = rollback;
+                _provisionalTransactionId = txId;
+            }
+
+            return new ConfigurationTransaction(this, txId, rollback);
+        }
+
+        private void ReleaseProvisionalTransactionIfActive(long transactionId)
+        {
+            if (transactionId == 0)
+            {
+                return;
+            }
+
+            lock (_saveLock)
+            {
+                if (_provisionalTransactionId == transactionId)
+                {
+                    _provisionalRollbackBase = null;
+                    _provisionalTransactionId = 0;
+                }
+            }
+        }
+
+        private Task SaveConfigurationFromTransactionAsync(ConfigurationTransaction transaction)
+        {
+            return SaveConfigurationImmediatelyCoreAsync(transaction.Id);
+        }
+
+        private void SaveConfigurationFromTransactionSynchronously(ConfigurationTransaction transaction)
+        {
+            Task.Run(() => SaveConfigurationImmediatelyCoreAsync(transaction.Id))
+                .GetAwaiter()
+                .GetResult();
+        }
+
+        private void RollbackConfigurationTransaction(
+            ConfigurationTransaction transaction,
+            string operationName,
+            Action? customInPlaceRollback = null,
+            bool restoreFullConfiguration = false)
+        {
+            lock (_saveLock)
+            {
+                try
+                {
+                    if (customInPlaceRollback != null)
+                    {
+                        customInPlaceRollback();
+                    }
+                    else if (restoreFullConfiguration)
+                    {
+                        RestoreConfigurationInPlace(configuration, transaction.RollbackSnapshot);
+                    }
+                    else
+                    {
+                        RestoreUserGraphInPlace(configuration, transaction.RollbackSnapshot);
+                    }
+                }
+                catch (Exception rollbackEx)
+                {
+                    SafeLogWarning(
+                        $"Failed to restore in-memory configuration after {operationName} error: {rollbackEx.Message}",
+                        operationName);
+                }
+                finally
+                {
+                    if (_provisionalTransactionId == transaction.Id)
+                    {
+                        _provisionalRollbackBase = null;
+                        _provisionalTransactionId = 0;
+                    }
+                }
+            }
+        }
+
+        private List<Asset> GetCommittedAssetsSnapshotForRuntime()
+        {
+            lock (_saveLock)
+            {
+                var userGraphSource = _provisionalRollbackBase ?? configuration;
+                return BuildMergedAssetsLocked(userGraphSource, configuration);
+            }
+        }
+
+        private static List<Asset> BuildMergedAssetsLocked(
+            Configuration userGraphSource,
+            Configuration runtimeSource)
+        {
+            if (ReferenceEquals(userGraphSource, runtimeSource))
+            {
+                return runtimeSource.Assets.ToList();
+            }
+
+            var liveGmodDisabled = runtimeSource.Assets.FirstOrDefault(asset =>
+                string.Equals(
+                    asset.Id,
+                    SystemAssetDefinitions.GmodDisabledId,
+                    StringComparison.Ordinal));
+            var merged = new List<Asset>(userGraphSource.Assets.Count);
+            var replacedGmodDisabled = false;
+            foreach (var asset in userGraphSource.Assets)
+            {
+                if (liveGmodDisabled != null &&
+                    string.Equals(
+                        asset.Id,
+                        SystemAssetDefinitions.GmodDisabledId,
+                        StringComparison.Ordinal))
+                {
+                    merged.Add(liveGmodDisabled);
+                    replacedGmodDisabled = true;
+                }
+                else
+                {
+                    merged.Add(asset);
+                }
+            }
+
+            if (liveGmodDisabled != null && !replacedGmodDisabled)
+            {
+                var insertIndex = merged.Any(asset =>
+                    string.Equals(
+                        asset.Id,
+                        SystemAssetDefinitions.SubscribeId,
+                        StringComparison.Ordinal))
+                    ? 1
+                    : 0;
+                merged.Insert(Math.Min(insertIndex, merged.Count), liveGmodDisabled);
+            }
+
+            return merged;
+        }
+
+        private sealed class RuntimeObservationRollback
+        {
+            public bool HadGmodDisabledAsset { get; set; }
+            public int GmodDisabledIndex { get; set; }
+            public Asset? GmodDisabledSnapshot { get; set; }
+            public bool InitialRuntimeImportCompleted { get; set; }
+            public DateTime? InitialRuntimeImportCompletedAtUtc { get; set; }
+            public bool GmodObservationBaselineInitialized { get; set; }
+            public Dictionary<string, bool> LastObservedGmodAddonStates { get; set; } = new(StringComparer.Ordinal);
+            public DateTime? LastObservedGmodRuntimeAtUtc { get; set; }
+            public string? LastObservedGmodStateStorePath { get; set; }
+            public bool GmodAttributionMigrationPending { get; set; }
+            public Dictionary<string, bool> LastGamAppliedAddonStates { get; set; } = new(StringComparer.Ordinal);
+            public PendingGamRuntimeWrite? PendingGamRuntimeWrite { get; set; }
+        }
+
+        private static RuntimeObservationRollback CaptureRuntimeObservationRollbackLocked(Configuration target)
+        {
+            var gmodIndex = target.Assets.FindIndex(asset =>
+                string.Equals(asset.Id, SystemAssetDefinitions.GmodDisabledId, StringComparison.Ordinal));
+            Asset? gmodSnapshot = null;
+            if (gmodIndex >= 0)
+            {
+                gmodSnapshot = JsonConvert.DeserializeObject<Asset>(
+                    JsonConvert.SerializeObject(target.Assets[gmodIndex]));
+            }
+
+            PendingGamRuntimeWrite? pendingCopy = target.PendingGamRuntimeWrite == null
+                ? null
+                : JsonConvert.DeserializeObject<PendingGamRuntimeWrite>(
+                    JsonConvert.SerializeObject(target.PendingGamRuntimeWrite));
+
+            return new RuntimeObservationRollback
+            {
+                HadGmodDisabledAsset = gmodIndex >= 0,
+                GmodDisabledIndex = gmodIndex,
+                GmodDisabledSnapshot = gmodSnapshot,
+                InitialRuntimeImportCompleted = target.InitialRuntimeImportCompleted,
+                InitialRuntimeImportCompletedAtUtc = target.InitialRuntimeImportCompletedAtUtc,
+                GmodObservationBaselineInitialized = target.GmodObservationBaselineInitialized,
+                LastObservedGmodAddonStates = new Dictionary<string, bool>(
+                    target.LastObservedGmodAddonStates ?? new Dictionary<string, bool>(),
+                    StringComparer.Ordinal),
+                LastObservedGmodRuntimeAtUtc = target.LastObservedGmodRuntimeAtUtc,
+                LastObservedGmodStateStorePath = target.LastObservedGmodStateStorePath,
+                GmodAttributionMigrationPending = target.GmodAttributionMigrationPending,
+                LastGamAppliedAddonStates = new Dictionary<string, bool>(
+                    target.LastGamAppliedAddonStates ?? new Dictionary<string, bool>(),
+                    StringComparer.Ordinal),
+                PendingGamRuntimeWrite = pendingCopy
+            };
+        }
+
+        private static void RestoreRuntimeObservationRollbackLocked(
+            Configuration target,
+            RuntimeObservationRollback rollback)
+        {
+            var liveGmod = target.Assets.FirstOrDefault(asset =>
+                string.Equals(asset.Id, SystemAssetDefinitions.GmodDisabledId, StringComparison.Ordinal));
+            if (rollback.HadGmodDisabledAsset && rollback.GmodDisabledSnapshot != null)
+            {
+                if (liveGmod != null)
+                {
+                    PopulateRollbackEntity(rollback.GmodDisabledSnapshot, liveGmod);
+                }
+                else
+                {
+                    target.Assets.Insert(
+                        Math.Min(Math.Max(0, rollback.GmodDisabledIndex), target.Assets.Count),
+                        rollback.GmodDisabledSnapshot);
+                }
+            }
+            else if (!rollback.HadGmodDisabledAsset && liveGmod != null)
+            {
+                target.Assets.Remove(liveGmod);
+            }
+
+            target.InitialRuntimeImportCompleted = rollback.InitialRuntimeImportCompleted;
+            target.InitialRuntimeImportCompletedAtUtc = rollback.InitialRuntimeImportCompletedAtUtc;
+            target.GmodObservationBaselineInitialized = rollback.GmodObservationBaselineInitialized;
+            target.LastObservedGmodAddonStates = new Dictionary<string, bool>(
+                rollback.LastObservedGmodAddonStates,
+                StringComparer.Ordinal);
+            target.LastObservedGmodRuntimeAtUtc = rollback.LastObservedGmodRuntimeAtUtc;
+            target.LastObservedGmodStateStorePath = rollback.LastObservedGmodStateStorePath;
+            target.GmodAttributionMigrationPending = rollback.GmodAttributionMigrationPending;
+            target.LastGamAppliedAddonStates = new Dictionary<string, bool>(
+                rollback.LastGamAppliedAddonStates,
+                StringComparer.Ordinal);
+            target.PendingGamRuntimeWrite = rollback.PendingGamRuntimeWrite;
+        }
+
+        private void SafeLogInfo(string message, string context)
+        {
+            try
+            {
+                errorHandler.HandleInfo(message, context);
+            }
+            catch
+            {
+                // Post-commit and diagnostic info sinks must never abort or invert a durable save outcome.
+            }
+        }
+
+        private void SafeHandlePostCommitError(
+            Exception ex,
+            string message,
+            ErrorSeverity severity)
+        {
+            try
+            {
+                errorHandler.HandleError(ex, message, severity);
+            }
+            catch
+            {
+                // Post-commit diagnostic sinks must never turn a committed save into a failure.
+            }
+        }
+
+        private static WorkshopAddon CloneWorkshopAddon(WorkshopAddon source)
+        {
+            var json = JsonConvert.SerializeObject(source);
+            return JsonConvert.DeserializeObject<WorkshopAddon>(json) ?? new WorkshopAddon();
+        }
+
+        private async Task<Dictionary<string, WorkshopAddon>> CloneAddonMetadataSnapshotAsync()
+        {
+            await assetStatesGate.WaitAsync();
+            try
+            {
+                lock (_saveLock)
+                {
+                    var snapshot = new Dictionary<string, WorkshopAddon>(
+                        configuration.AddonMetadata.Count,
+                        StringComparer.Ordinal);
+                    foreach (var pair in configuration.AddonMetadata)
+                    {
+                        if (pair.Value != null)
+                        {
+                            snapshot[pair.Key] = CloneWorkshopAddon(pair.Value);
+                        }
+                    }
+                    return snapshot;
+                }
+            }
+            finally
+            {
+                assetStatesGate.Release();
+            }
+        }
+
+        private static PathState ClonePathStateForSerializationLocked(
+            PathState? userGraphPathState,
+            PathState? runtimePathState)
+        {
+            var source = runtimePathState ?? new PathState();
+            var cloned = JsonConvert.DeserializeObject<PathState>(
+                JsonConvert.SerializeObject(source)) ?? new PathState();
+
+            if (!ReferenceEquals(userGraphPathState, runtimePathState))
+            {
+                var userPending = userGraphPathState?.PendingNewSubscriptionPaths;
+                cloned.PendingNewSubscriptionPaths = userPending != null && userPending.Count > 0
+                    ? new Dictionary<string, string>(userPending, StringComparer.Ordinal)
+                    : null;
+            }
+
+            return cloned;
         }
         
         /// <summary>
@@ -346,7 +687,7 @@ namespace GmodAddonManager.Core.Services
         // Initialize WorkshopIconResolver
         internal Func<Task>? BeforeConfigurationSaveForTestingAsync { get; set; }
 
-        private async Task SaveConfigurationInternalAsync()
+        private async Task SaveConfigurationInternalAsync(long owningTransactionId = 0)
         {
             await _configurationSaveGate.WaitAsync();
             try
@@ -356,7 +697,7 @@ namespace GmodAddonManager.Core.Services
                     await BeforeConfigurationSaveForTestingAsync();
                 }
 
-                await SaveConfigurationCoreAsync();
+                await SaveConfigurationCoreAsync(owningTransactionId);
             }
             finally
             {
@@ -364,64 +705,77 @@ namespace GmodAddonManager.Core.Services
             }
         }
 
-        private async Task SaveConfigurationCoreAsync()
+        private async Task SaveConfigurationCoreAsync(long owningTransactionId = 0)
         {
             const int maxRetries = 3;
             string? json = null;
+            var savedAssetCount = 0;
 
             for (int attempt = 0; attempt < maxRetries; attempt++)
             {
                 try
                 {
-                    // Initialize WorkshopIconResolver
                     lock (_saveLock)
                     {
                         var now = DateTime.UtcNow;
                         configuration.LastUpdated = now;
 
-                        // Create a manual snapshot to avoid "collection was modified" errors
-                        // Take snapshots of keys/values first to minimize race window
-                        var addonMetadataSnapshot = configuration.AddonMetadata.Keys.ToArray()
-                            .Where(k => configuration.AddonMetadata.ContainsKey(k))
+                        // Non-owning saves (e.g., L2 runtime journal saves or debounce flushes)
+                        // must never persist an uncommitted provisional Level-1 user-graph mutation
+                        // that has not yet passed atomic replacement.
+                        var isOwningTransaction =
+                            owningTransactionId != 0 &&
+                            owningTransactionId == _provisionalTransactionId;
+                        var userGraphSource = !isOwningTransaction && _provisionalRollbackBase != null
+                            ? _provisionalRollbackBase
+                            : configuration;
+
+                        var addonMetadataSnapshot = userGraphSource.AddonMetadata.Keys.ToArray()
+                            .Where(k => userGraphSource.AddonMetadata.ContainsKey(k))
                             .ToDictionary(k => k, k =>
                             {
-                                configuration.AddonMetadata.TryGetValue(k, out var v);
+                                userGraphSource.AddonMetadata.TryGetValue(k, out var v);
                                 return v;
                             })
                             .Where(kvp => kvp.Value != null)
                             .ToDictionary(kvp => kvp.Key, kvp => kvp.Value);
 
-                        var junctionHistorySnapshot = configuration.JunctionHistory.Keys.ToArray()
-                            .Where(k => configuration.JunctionHistory.ContainsKey(k))
+                        var junctionHistorySnapshot = userGraphSource.JunctionHistory.Keys.ToArray()
+                            .Where(k => userGraphSource.JunctionHistory.ContainsKey(k))
                             .ToDictionary(k => k, k =>
                             {
-                                configuration.JunctionHistory.TryGetValue(k, out var v);
+                                userGraphSource.JunctionHistory.TryGetValue(k, out var v);
                                 return v?.ToList() ?? new List<string>();
                             });
 
+                        var assetsSnapshot = BuildMergedAssetsLocked(userGraphSource, configuration);
+                        savedAssetCount = assetsSnapshot.Count;
+
                         var configCopy = new Configuration
                         {
-                            SchemaVersion = configuration.SchemaVersion,
-                            Version = configuration.Version,
+                            SchemaVersion = userGraphSource.SchemaVersion,
+                            Version = userGraphSource.Version,
                             LastUpdated = now,
-                            Assets = configuration.Assets.ToList(),
-                            AssetGroups = configuration.AssetGroups.ToList(),
-                            SwitchSets = configuration.SwitchSets.ToList(),
-                            MaxNestedGroupDepth = configuration.MaxNestedGroupDepth,
+                            Assets = assetsSnapshot,
+                            AssetGroups = userGraphSource.AssetGroups.ToList(),
+                            SwitchSets = userGraphSource.SwitchSets.ToList(),
+                            MaxNestedGroupDepth = userGraphSource.MaxNestedGroupDepth,
                             AddonMetadata = addonMetadataSnapshot,
                             JunctionHistory = junctionHistorySnapshot,
-                            PathState = configuration.PathState ?? new PathState(),
+                            PathState = ClonePathStateForSerializationLocked(
+                                userGraphSource.PathState,
+                                configuration.PathState),
                             InitialRuntimeImportCompleted = configuration.InitialRuntimeImportCompleted,
                             InitialRuntimeImportCompletedAtUtc = configuration.InitialRuntimeImportCompletedAtUtc,
-                            SubscriptionBaselineInitialized = configuration.SubscriptionBaselineInitialized,
-                            KnownSubscribedAddonIds = configuration.KnownSubscribedAddonIds?.ToList() ?? new List<string>(),
+                            SubscriptionBaselineInitialized = userGraphSource.SubscriptionBaselineInitialized,
+                            KnownSubscribedAddonIds = userGraphSource.KnownSubscribedAddonIds?.ToList() ?? new List<string>(),
                             SubscriptionFirstSeenAtUtc =
-                                configuration.SubscriptionFirstSeenAtUtc != null
+                                userGraphSource.SubscriptionFirstSeenAtUtc != null
                                     ? new Dictionary<string, DateTime>(
-                                        configuration.SubscriptionFirstSeenAtUtc,
+                                        userGraphSource.SubscriptionFirstSeenAtUtc,
                                         StringComparer.Ordinal)
                                     : new Dictionary<string, DateTime>(StringComparer.Ordinal),
-                            RetainMissingAssetReferences = configuration.RetainMissingAssetReferences,
+                            RetainMissingAssetReferences = userGraphSource.RetainMissingAssetReferences,
                             GamAppliedRuntimeBaselineInitialized =
                                 configuration.GamAppliedRuntimeBaselineInitialized,
                             LastGamAppliedAddonStates =
@@ -472,7 +826,6 @@ namespace GmodAddonManager.Core.Services
                                 configuration.GmodAttributionMigrationPending
                         };
 
-                        // Initialize WorkshopIconResolver
                         json = JsonConvert.SerializeObject(configCopy, Formatting.Indented);
                     }
                     break; // Success, exit retry loop
@@ -481,7 +834,7 @@ namespace GmodAddonManager.Core.Services
                 {
                     if (attempt < maxRetries - 1)
                     {
-                        errorHandler.HandleWarning($"Configuration snapshot failed (attempt {attempt + 1}/{maxRetries}), retrying...", "SaveConfiguration");
+                        SafeLogWarning($"Configuration snapshot failed (attempt {attempt + 1}/{maxRetries}), retrying...", "SaveConfiguration");
                         await Task.Delay(50 * (attempt + 1)); // Progressive delay
                         continue;
                     }
@@ -501,6 +854,7 @@ namespace GmodAddonManager.Core.Services
             }
 
             var tempPath = configPath + $".{Guid.NewGuid():N}.tmp";
+            var committed = false;
             try
             {
                 var backupPath = configPath + ".bak";
@@ -519,11 +873,31 @@ namespace GmodAddonManager.Core.Services
                     }
                 }));
 
-                errorHandler.HandleInfo($"Configuration saved successfully (atomic). Assets count: {configuration.Assets.Count}", "SaveConfiguration");
+                committed = true;
+                lock (_saveLock)
+                {
+                    if (owningTransactionId != 0 && owningTransactionId == _provisionalTransactionId)
+                    {
+                        _provisionalRollbackBase = null;
+                        _provisionalTransactionId = 0;
+                        Interlocked.Increment(ref _configMutationVersion);
+                    }
+                }
+
+                SafeLogInfo(
+                    $"Configuration saved successfully (atomic). Assets count: {savedAssetCount}",
+                    "SaveConfiguration");
             }
-            catch (Exception ex)
+            catch (Exception ex) when (!committed)
             {
-                errorHandler.HandleError(ex, "Failed to save configuration", ErrorSeverity.Error);
+                try
+                {
+                    errorHandler.HandleError(ex, "Failed to save configuration", ErrorSeverity.Error);
+                }
+                catch
+                {
+                    // Preserve the primary persistence failure if the error sink also throws.
+                }
                 throw;
             }
             finally
@@ -537,8 +911,8 @@ namespace GmodAddonManager.Core.Services
                 }
                 catch (Exception)
                 {
-                    // Failed to clean up temp file - not critical
-                    errorHandler.HandleInfo($"Failed to clean up temp file", "SaveConfiguration");
+                    // Failed to clean up temp file - not critical and must never throw post-commit.
+                    SafeLogInfo("Failed to clean up temp file", "SaveConfiguration");
                 }
             }
         }

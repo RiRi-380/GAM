@@ -85,6 +85,7 @@ namespace GmodAddonManager.Core.Services
             var imagePathsToDeleteAfterPersist = new List<string>();
             var previousLastUpdated = configuration.LastUpdated;
             Action? rollbackMutation = null;
+            using var tx = BeginConfigurationTransaction();
 
             try
             {
@@ -482,7 +483,7 @@ namespace GmodAddonManager.Core.Services
                                 {
                                     group.Name = currentName;
                                     group.ImagePath = currentImageReference;
-                                    RestoreImageFileSnapshots(imageSnapshots);
+                                    RestoreImageFileSnapshotsSafely(imageSnapshots, "Undo Asset Group edit");
                                 };
 
                                 if (action.PreviousGroupName != null)
@@ -665,7 +666,7 @@ namespace GmodAddonManager.Core.Services
                         $"Undo target is no longer available for action {action.Id}.");
                 }
 
-                await SaveConfigurationImmediatelyAsync();
+                await SaveConfigurationFromTransactionAsync(tx);
                 configurationPersisted = true;
                 foreach (var imagePath in imagePathsToDeleteAfterPersist
                              .Distinct(StringComparer.OrdinalIgnoreCase))
@@ -691,7 +692,7 @@ namespace GmodAddonManager.Core.Services
                             }
                             catch (Exception ex)
                             {
-                                errorHandler.HandleError(
+                                SafeHandlePostCommitError(
                                     ex,
                                     "Undo was saved, but a subsequent step failed.",
                                     ErrorSeverity.Warning);
@@ -712,7 +713,7 @@ namespace GmodAddonManager.Core.Services
                             // The desired state is already durable. Runtime failure follows
                             // the same latest-full-reconcile contract as other mutations.
                             QueueRuntimeApplyOrRemember("UndoAsync.RuntimeReconcile");
-                            errorHandler.HandleError(
+                            SafeHandlePostCommitError(
                                 ex,
                                 "Undo was saved; runtime reconciliation was queued",
                                 ErrorSeverity.Warning);
@@ -728,30 +729,38 @@ namespace GmodAddonManager.Core.Services
             {
                 if (configurationPersisted)
                 {
+                    Func<Task>? deferredErrorReconcile = null;
                     if (requiresRuntimeReconcile)
                     {
-                        QueueRuntimeApplyOrRemember("UndoAsync.PersistedFailure");
+                        deferredErrorReconcile = () =>
+                        {
+                            QueueRuntimeApplyOrRemember("UndoAsync.PersistedFailure");
+                            return Task.CompletedTask;
+                        };
                     }
-                    errorHandler.HandleError(
-                        ex,
-                        "Undo was saved, but a subsequent step failed.",
-                        ErrorSeverity.Warning);
+                    try
+                    {
+                        errorHandler.HandleError(
+                            ex,
+                            "Undo was saved, but a subsequent step failed.",
+                            ErrorSeverity.Warning);
+                    }
+                    catch
+                    {
+                        // Post-commit diagnostic sink must never invert a committed Undo.
+                    }
                     success = true;
-                    return (true, null);
+                    return (true, deferredErrorReconcile);
                 }
 
-                try
-                {
-                    rollbackMutation?.Invoke();
-                    configuration.LastUpdated = previousLastUpdated;
-                }
-                catch (Exception rollbackException)
-                {
-                    errorHandler.HandleError(
-                        rollbackException,
-                        "Failed to roll back an unsuccessful Undo mutation",
-                        ErrorSeverity.Error);
-                }
+                RollbackConfigurationTransaction(
+                    tx,
+                    nameof(UndoLastActionCoreAsync),
+                    () =>
+                    {
+                        rollbackMutation?.Invoke();
+                        configuration.LastUpdated = previousLastUpdated;
+                    });
 
                 undoManager.RecordAction(action);
 

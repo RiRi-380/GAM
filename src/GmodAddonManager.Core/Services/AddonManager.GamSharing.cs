@@ -463,6 +463,7 @@ namespace GmodAddonManager.Core.Services
 
             Asset asset;
             UndoAction undoAction;
+            List<string>? plannedUndoAddonIds = null;
             GamImportRuntimeImpact impact;
             await assetStatesGate.WaitAsync();
             try
@@ -474,7 +475,8 @@ namespace GmodAddonManager.Core.Services
                         $"Asset name already exists: {normalizedName}");
                 }
 
-                var rollbackConfiguration = CloneConfiguration(configuration);
+                using var tx = BeginConfigurationTransaction();
+                var rollbackConfiguration = tx.RollbackSnapshot;
                 asset = CreateImportedAsset(normalizedName, document.State, document.Membership, document.Memo);
                 asset.SortOrder = GetNextRootNormalSortOrder();
                 var snapshot = GetWorkshopSnapshotFromCache();
@@ -504,11 +506,18 @@ namespace GmodAddonManager.Core.Services
                         AssetName = asset.Name
                     };
                     RecordImportUndoScope(undoAction, new[] { asset }, rollbackConfiguration.Assets, snapshot, impact);
-                    await SaveConfigurationImmediatelyAsync();
+                    if (impact.IsKnown && impact.Changes.Count > 0)
+                    {
+                        // Keep Undo config-only until the runtime apply/deferral actually succeeds
+                        // so an intervening Undo can never consume a provisional runtime scope.
+                        plannedUndoAddonIds = undoAction.AffectedAddonIds?.ToList() ?? new List<string>();
+                        undoAction.AffectedAddonIds = new List<string>();
+                    }
+                    await SaveConfigurationFromTransactionAsync(tx);
                 }
                 catch
                 {
-                    RestoreConfigurationSafely(rollbackConfiguration, nameof(ImportGamAssetAsync));
+                    RollbackConfigurationTransaction(tx, nameof(ImportGamAssetAsync));
                     TryDeleteImportedAssetImage(importedImagePath);
                     throw;
                 }
@@ -520,13 +529,14 @@ namespace GmodAddonManager.Core.Services
                 assetStatesGate.Release();
             }
 
-            var runtimeApplySkipped = !await ApplyGamImportRuntimeImpactAsync(impact);
-            if (runtimeApplySkipped && undoAction != null)
+            var runtimeAppliedOrDeferred = await ApplyGamImportRuntimeImpactAsync(impact);
+            var runtimeApplySkipped = !runtimeAppliedOrDeferred;
+            if (runtimeAppliedOrDeferred && plannedUndoAddonIds != null && undoAction != null)
             {
-                assetStatesGate.Wait();
+                await assetStatesGate.WaitAsync();
                 try
                 {
-                    undoAction.AffectedAddonIds?.Clear();
+                    undoAction.AffectedAddonIds = plannedUndoAddonIds;
                 }
                 finally
                 {
@@ -584,12 +594,14 @@ namespace GmodAddonManager.Core.Services
             var importedAssets = new List<Asset>(bundle.Assets.Count);
             var importedGroups = new List<AssetGroup>(bundle.Groups.Count);
             UndoAction? undoAction = null;
+            List<string>? plannedUndoAddonIds = null;
             GamImportRuntimeImpact impact;
             await assetStatesGate.WaitAsync();
             try
             {
                 RequireNoActiveTrial();
-                var rollbackConfiguration = CloneConfiguration(configuration);
+                using var tx = BeginConfigurationTransaction();
+                var rollbackConfiguration = tx.RollbackSnapshot;
             var usedNames = new HashSet<string>(
                 configuration.Assets.Select(asset => asset.Name)
                     .Concat(configuration.AssetGroups.Select(group => group.Name)),
@@ -719,11 +731,16 @@ namespace GmodAddonManager.Core.Services
                             : null
                 };
                 RecordImportUndoScope(undoAction, importedAssets, rollbackConfiguration.Assets, snapshot, impact);
-                await SaveConfigurationImmediatelyAsync();
+                if (impact.IsKnown && impact.Changes.Count > 0)
+                {
+                    plannedUndoAddonIds = undoAction.AffectedAddonIds?.ToList() ?? new List<string>();
+                    undoAction.AffectedAddonIds = new List<string>();
+                }
+                await SaveConfigurationFromTransactionAsync(tx);
             }
             catch
             {
-                RestoreConfigurationSafely(rollbackConfiguration, nameof(ImportGamBundleAsync));
+                RollbackConfigurationTransaction(tx, nameof(ImportGamBundleAsync));
                 foreach (var imagePath in importedImagePaths)
                 {
                     TryDeleteImportedAssetImage(imagePath);
@@ -738,13 +755,14 @@ namespace GmodAddonManager.Core.Services
                 assetStatesGate.Release();
             }
 
-            var runtimeApplySkipped = !await ApplyGamImportRuntimeImpactAsync(impact);
-            if (runtimeApplySkipped && undoAction != null)
+            var runtimeAppliedOrDeferred = await ApplyGamImportRuntimeImpactAsync(impact);
+            var runtimeApplySkipped = !runtimeAppliedOrDeferred;
+            if (runtimeAppliedOrDeferred && plannedUndoAddonIds != null && undoAction != null)
             {
-                assetStatesGate.Wait();
+                await assetStatesGate.WaitAsync();
                 try
                 {
-                    undoAction.AffectedAddonIds?.Clear();
+                    undoAction.AffectedAddonIds = plannedUndoAddonIds;
                 }
                 finally
                 {

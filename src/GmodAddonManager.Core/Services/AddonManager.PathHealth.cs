@@ -99,11 +99,29 @@ namespace GmodAddonManager.Core.Services
         public async Task<PathHealthOperationResult> RepairStalePathMetadataAsync()
         {
             var report = GetPathHealthReport();
-            var result = PathHealthService.RepairMetadata(configuration, report.MetadataRepairCandidates);
-            if (result.ChangedCount > 0)
+            PathHealthOperationResult result;
+            await assetStatesGate.WaitAsync();
+            try
             {
-                await SaveConfigurationImmediatelyAsync();
-                InvalidateWorkshopScanCache();
+                using var tx = BeginConfigurationTransaction();
+                try
+                {
+                    result = PathHealthService.RepairMetadata(configuration, report.MetadataRepairCandidates);
+                    if (result.ChangedCount > 0)
+                    {
+                        await SaveConfigurationFromTransactionAsync(tx);
+                        InvalidateWorkshopScanCache();
+                    }
+                }
+                catch
+                {
+                    RollbackConfigurationTransaction(tx, nameof(RepairStalePathMetadataAsync));
+                    throw;
+                }
+            }
+            finally
+            {
+                assetStatesGate.Release();
             }
 
             return result;
@@ -144,10 +162,28 @@ namespace GmodAddonManager.Core.Services
                 report.ManagedDataMigrationCandidates,
                 managerPath,
                 addonsPath);
-            var metadataUpdates = UpdateManagedDataMetadata(report.ManagedDataMigrationCandidates);
-            if (result.MovedCount > 0 || metadataUpdates > 0)
+            int metadataUpdates;
+            await assetStatesGate.WaitAsync();
+            try
             {
-                await SaveConfigurationImmediatelyAsync();
+                using var tx = BeginConfigurationTransaction();
+                try
+                {
+                    metadataUpdates = UpdateManagedDataMetadata(report.ManagedDataMigrationCandidates);
+                    if (result.MovedCount > 0 || metadataUpdates > 0)
+                    {
+                        await SaveConfigurationFromTransactionAsync(tx);
+                    }
+                }
+                catch
+                {
+                    RollbackConfigurationTransaction(tx, nameof(MigrateManagedDataAsync));
+                    throw;
+                }
+            }
+            finally
+            {
+                assetStatesGate.Release();
             }
 
             result.ChangedCount += metadataUpdates;

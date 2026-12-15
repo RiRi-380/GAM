@@ -42,6 +42,11 @@ namespace GmodAddonManager.Core.Services
             RuntimeApplyAttemptResult attemptResult;
             string? deferredQueueOperation = null;
             string? deferredConflictOperationId = null;
+            var detachedProgress = progress != null
+                ? new DetachedProgressReporter<(int current, int total)>(
+                    progress,
+                    ex => SafeLogWarning($"Runtime progress callback failed: {ex.Message}", "UpdateAddonStates"))
+                : null;
 
             await _runtimeReconcileGate.WaitAsync();
             try
@@ -78,7 +83,7 @@ namespace GmodAddonManager.Core.Services
                     var result = await UpdateAddonStatesCoreAsync(
                         logEvents: true,
                         parentOperationId: null,
-                        progress: progress,
+                        progress: detachedProgress,
                         observeExternalChanges: true,
                         allowConflictSupersede: allowConflictSupersede,
                         approvedImportImpact: approvedImportImpact, allowDeferral: allowDeferral);
@@ -137,7 +142,105 @@ namespace GmodAddonManager.Core.Services
                 }
             }
 
+            if (detachedProgress != null)
+            {
+                await detachedProgress.FlushAsync();
+            }
+
             return attemptResult;
+        }
+
+        private sealed class DetachedProgressReporter<T> : IProgress<T>
+        {
+            private readonly IProgress<T> _inner;
+            private readonly Action<Exception> _onError;
+            private readonly object _gate = new object();
+            private readonly Queue<T> _queue = new Queue<T>();
+            private Task _drainTask = Task.CompletedTask;
+            private bool _draining;
+
+            public DetachedProgressReporter(IProgress<T> inner, Action<Exception> onError)
+            {
+                _inner = inner;
+                _onError = onError;
+            }
+
+            public void Report(T value)
+            {
+                lock (_gate)
+                {
+                    _queue.Enqueue(value);
+                    if (!_draining)
+                    {
+                        _draining = true;
+                        _drainTask = Task.Run(DrainLoop);
+                    }
+                }
+            }
+
+            public async Task FlushAsync()
+            {
+                while (true)
+                {
+                    Task activeDrain;
+                    lock (_gate)
+                    {
+                        if (!_draining && _queue.Count == 0)
+                        {
+                            return;
+                        }
+                        activeDrain = _drainTask;
+                    }
+
+                    await activeDrain;
+                }
+            }
+
+            private void DrainLoop()
+            {
+                while (true)
+                {
+                    T next;
+                    lock (_gate)
+                    {
+                        if (_queue.Count == 0)
+                        {
+                            _draining = false;
+                            return;
+                        }
+                        next = _queue.Dequeue();
+                    }
+
+                    try
+                    {
+                        _inner.Report(next);
+                    }
+                    catch (Exception ex)
+                    {
+                        _onError(ex);
+                    }
+                }
+            }
+        }
+
+        private void ReportProgressBestEffort<T>(
+            IProgress<T>? progress,
+            T value,
+            string context)
+        {
+            if (progress == null)
+            {
+                return;
+            }
+
+            try
+            {
+                progress.Report(value);
+            }
+            catch (Exception ex)
+            {
+                SafeLogWarning($"Progress callback failed: {ex.Message}", context);
+            }
         }
 
         internal sealed class RuntimeApplyAttemptResult
@@ -879,14 +982,18 @@ namespace GmodAddonManager.Core.Services
                 id => id,
                 id => !disabledBefore.Contains(id),
                 StringComparer.Ordinal);
-            var previousPendingWrite = configuration.PendingGamRuntimeWrite;
+            PendingGamRuntimeWrite? previousPendingWrite;
             var pendingIntent = gmodDisabledAddonReconciliationService.CreatePendingWrite(
                 targetStates,
                 previousStates,
                 DateTime.UtcNow,
                 gmodAddonStateStore.NoMountFilePath);
             pendingIntent.IsOneTimeApply = oneTime || restoreSourceHash != null;
-            configuration.PendingGamRuntimeWrite = pendingIntent;
+            lock (_saveLock)
+            {
+                previousPendingWrite = configuration.PendingGamRuntimeWrite;
+                configuration.PendingGamRuntimeWrite = pendingIntent;
+            }
 
             try
             {
@@ -894,7 +1001,10 @@ namespace GmodAddonManager.Core.Services
             }
             catch (Exception ex)
             {
-                configuration.PendingGamRuntimeWrite = previousPendingWrite;
+                lock (_saveLock)
+                {
+                    configuration.PendingGamRuntimeWrite = previousPendingWrite;
+                }
                 errorHandler.HandleWarning(
                     $"Could not journal GAM runtime write; addonnomount.txt was not changed: {ex.Message}",
                     operationName);
@@ -925,18 +1035,24 @@ namespace GmodAddonManager.Core.Services
                 return false;
             }
 
+            // Internal test-only fault-injection seam between addonnomount.txt replace
+            // and journal finalization. Test hooks must not perform blocking L1 re-entry here.
             RuntimeWriteObserver?.Invoke(
                 targetStates.ToDictionary(
                     entry => entry.Key,
                     entry => entry.Value,
                     StringComparer.Ordinal));
 
-            var journalBeforeFinalize = CaptureRuntimeJournalSnapshot(configuration);
-            gmodDisabledAddonReconciliationService.RecordSuccessfulGamWrite(
-                configuration,
-                targetStates,
-                DateTime.UtcNow,
-                gmodAddonStateStore.NoMountFilePath);
+            RuntimeJournalSnapshot journalBeforeFinalize;
+            lock (_saveLock)
+            {
+                journalBeforeFinalize = CaptureRuntimeJournalSnapshot(configuration);
+                gmodDisabledAddonReconciliationService.RecordSuccessfulGamWrite(
+                    configuration,
+                    targetStates,
+                    DateTime.UtcNow,
+                    gmodAddonStateStore.NoMountFilePath);
+            }
             try
             {
                 SaveConfigurationImmediatelySynchronously();
@@ -946,7 +1062,10 @@ namespace GmodAddonManager.Core.Services
             {
                 // Runtime already changed. Restore only journal/attribution fields so
                 // concurrent Level-1 configuration mutations are never overwritten.
-                RestoreRuntimeJournalSnapshot(configuration, journalBeforeFinalize, pendingIntent);
+                lock (_saveLock)
+                {
+                    RestoreRuntimeJournalSnapshot(configuration, journalBeforeFinalize, pendingIntent);
+                }
                 errorHandler.HandleWarning(
                     $"GAM changed addonnomount.txt but could not finalize its attribution journal: {ex.Message}",
                     operationName);
@@ -1041,6 +1160,11 @@ namespace GmodAddonManager.Core.Services
             StateMatchResult result;
             string? deferredConflictOperationId = null;
             var shouldDeferQueue = false;
+            var detachedProgress = progress != null
+                ? new DetachedProgressReporter<(int current, int total)>(
+                    progress,
+                    ex => SafeLogWarning($"Runtime progress callback failed: {ex.Message}", "UpdateAddonStates"))
+                : null;
 
             await _runtimeReconcileGate.WaitAsync();
             try
@@ -1048,7 +1172,7 @@ namespace GmodAddonManager.Core.Services
                 result = await UpdateAddonStatesCoreAsync(
                     logEvents,
                     parentOperationId,
-                    progress,
+                    detachedProgress,
                     observeExternalChanges,
                     allowConflictSupersede);
                 if (!result.Succeeded && result.FailureCode == "gmod_running_deferred")
@@ -1076,6 +1200,11 @@ namespace GmodAddonManager.Core.Services
                 {
                     await FinalizeRuntimeAttributionConflictAsync(deferredConflictOperationId);
                 }
+            }
+
+            if (detachedProgress != null)
+            {
+                await detachedProgress.FlushAsync();
             }
 
             return result;
@@ -1178,7 +1307,7 @@ namespace GmodAddonManager.Core.Services
                 subscribedAddonIds.IntersectWith(runtimeScope);
             }
             var expectedStates = BuildExpectedStatesForAssets(
-                configuration.Assets,
+                GetCommittedAssetsSnapshotForRuntime(),
                 subscribedAddonIds);
             if (approvedImportImpact != null &&
                 !approvedImportImpact.Matches(ReadGamImportRuntimeImpact(expectedStates)))
@@ -1557,6 +1686,63 @@ namespace GmodAddonManager.Core.Services
             target.AddonMetadata = liveMetadataCollection;
         }
 
+        private static void RestoreUserGraphInPlace(
+            Configuration target,
+            Configuration snapshot)
+        {
+            var livePathState = target.PathState;
+            var liveInitialImportCompleted = target.InitialRuntimeImportCompleted;
+            var liveInitialImportCompletedAtUtc = target.InitialRuntimeImportCompletedAtUtc;
+            var liveGamAppliedInitialized = target.GamAppliedRuntimeBaselineInitialized;
+            var liveGamAppliedStates = target.LastGamAppliedAddonStates;
+            var liveGamAppliedAtUtc = target.LastGamAppliedRuntimeAtUtc;
+            var liveGamAppliedStorePath = target.LastGamAppliedStateStorePath;
+            var liveGmodObsInitialized = target.GmodObservationBaselineInitialized;
+            var liveGmodObsStates = target.LastObservedGmodAddonStates;
+            var liveGmodObsAtUtc = target.LastObservedGmodRuntimeAtUtc;
+            var liveGmodObsStorePath = target.LastObservedGmodStateStorePath;
+            var livePendingGamRuntimeWrite = target.PendingGamRuntimeWrite;
+            var livePendingRuntimeApplyRequired = target.PendingRuntimeApplyRequired;
+            var livePendingRuntimeApplyStateStorePath = target.PendingRuntimeApplyStateStorePath;
+            var liveGmodAttributionMigrationPending = target.GmodAttributionMigrationPending;
+            var liveGmodDisabled = target.Assets.FirstOrDefault(asset =>
+                string.Equals(asset.Id, SystemAssetDefinitions.GmodDisabledId, StringComparison.Ordinal));
+            var liveGmodDisabledAddons = liveGmodDisabled?.Addons.ToList();
+
+            RestoreConfigurationInPlace(target, snapshot);
+
+            target.PathState = livePathState ?? new PathState();
+            var snapshotPendingNewSubs = snapshot.PathState?.PendingNewSubscriptionPaths;
+            target.PathState.PendingNewSubscriptionPaths =
+                snapshotPendingNewSubs != null && snapshotPendingNewSubs.Count > 0
+                    ? new Dictionary<string, string>(snapshotPendingNewSubs, StringComparer.Ordinal)
+                    : null;
+            target.InitialRuntimeImportCompleted = liveInitialImportCompleted;
+            target.InitialRuntimeImportCompletedAtUtc = liveInitialImportCompletedAtUtc;
+            target.GamAppliedRuntimeBaselineInitialized = liveGamAppliedInitialized;
+            target.LastGamAppliedAddonStates = liveGamAppliedStates ?? new Dictionary<string, bool>(StringComparer.Ordinal);
+            target.LastGamAppliedRuntimeAtUtc = liveGamAppliedAtUtc;
+            target.LastGamAppliedStateStorePath = liveGamAppliedStorePath;
+            target.GmodObservationBaselineInitialized = liveGmodObsInitialized;
+            target.LastObservedGmodAddonStates = liveGmodObsStates ?? new Dictionary<string, bool>(StringComparer.Ordinal);
+            target.LastObservedGmodRuntimeAtUtc = liveGmodObsAtUtc;
+            target.LastObservedGmodStateStorePath = liveGmodObsStorePath;
+            target.PendingGamRuntimeWrite = livePendingGamRuntimeWrite;
+            target.PendingRuntimeApplyRequired = livePendingRuntimeApplyRequired;
+            target.PendingRuntimeApplyStateStorePath = livePendingRuntimeApplyStateStorePath;
+            target.GmodAttributionMigrationPending = liveGmodAttributionMigrationPending;
+
+            if (liveGmodDisabledAddons != null)
+            {
+                var restoredGmodDisabled = target.Assets.FirstOrDefault(asset =>
+                    string.Equals(asset.Id, SystemAssetDefinitions.GmodDisabledId, StringComparison.Ordinal));
+                if (restoredGmodDisabled != null)
+                {
+                    restoredGmodDisabled.Addons = liveGmodDisabledAddons;
+                }
+            }
+        }
+
         private static void PopulateRollbackEntity<T>(T snapshot, T target)
             where T : class
         {
@@ -1582,7 +1768,7 @@ namespace GmodAddonManager.Core.Services
             }
 
             return assetStateResolver
-                .Resolve(addonId, configuration.Assets, runtimeTargets)
+                .Resolve(addonId, GetCommittedAssetsSnapshotForRuntime(), runtimeTargets)
                 .DesiredEnabled;
         }
         
@@ -1602,6 +1788,7 @@ namespace GmodAddonManager.Core.Services
             Stopwatch? stopwatch = null;
             AddonState previousState = default;
             UndoAction? undoAction = null;
+            long committedVersion = 0;
 
             assetStatesGate.Wait();
             try
@@ -1641,17 +1828,22 @@ namespace GmodAddonManager.Core.Services
                         }
                     };
 
+                    using var tx = BeginConfigurationTransaction();
                     asset.SetAddonState(addonId, state);
                     try
                     {
-                        SaveConfigurationImmediatelySynchronously();
+                        SaveConfigurationFromTransactionSynchronously(tx);
                     }
                     catch
                     {
-                        asset.SetAddonState(addonId, previousState);
+                        RollbackConfigurationTransaction(
+                            tx,
+                            nameof(SetAddonState),
+                            () => asset.SetAddonState(addonId, previousState));
                         throw;
                     }
 
+                    committedVersion = Interlocked.Read(ref _configMutationVersion);
                     undoManager.RecordAction(undoAction);
                 }
                 else
@@ -1699,23 +1891,35 @@ namespace GmodAddonManager.Core.Services
                     assetStatesGate.Wait();
                     try
                     {
-                        // Compensate only if no newer mutation superseded this addon state.
-                        if (asset.GetAddonState(addonId) == state)
+                        // Compensate strictly via generation + live asset identity CAS so a later
+                        // writer's intent (even cycling back to 'state') is never reverted.
+                        var liveAsset = configuration.Assets.FirstOrDefault(a =>
+                            ReferenceEquals(a, asset) && string.Equals(a.Id, assetId, StringComparison.Ordinal));
+                        if (liveAsset != null &&
+                            Interlocked.Read(ref _configMutationVersion) == committedVersion &&
+                            liveAsset.GetAddonState(addonId) == state)
                         {
-                            asset.SetAddonState(addonId, previousState);
+                            using var compTx = BeginConfigurationTransaction();
+                            liveAsset.SetAddonState(addonId, previousState);
                             try
                             {
-                                SaveConfigurationImmediatelySynchronously();
+                                SaveConfigurationFromTransactionSynchronously(compTx);
+                                if (undoAction != null)
+                                {
+                                    undoManager.RemoveAction(undoAction);
+                                }
                             }
                             catch (Exception compSaveEx)
                             {
+                                // Disk still holds committed 'state'. Restore RAM and retain Undo
+                                // so disk, RAM, and Undo history stay consistent.
+                                RollbackConfigurationTransaction(
+                                    compTx,
+                                    nameof(SetAddonState),
+                                    () => liveAsset.SetAddonState(addonId, state));
                                 SafeLogWarning(
-                                    $"Failed to persist compensating rollback after strict-link block: {compSaveEx.Message}",
+                                    $"Failed to persist compensating rollback after strict-link block; preserved committed state: {compSaveEx.Message}",
                                     "SetAddonState");
-                            }
-                            if (undoAction != null)
-                            {
-                                undoManager.RemoveAction(undoAction);
                             }
                         }
                     }
@@ -1751,6 +1955,10 @@ namespace GmodAddonManager.Core.Services
             }
         }
 
+        /// <summary>
+        /// In-memory staged batch addon-state mutation. Callers are responsible for
+        /// persisting via SaveConfigurationAsync / SaveConfigurationImmediatelyAsync.
+        /// </summary>
         public void SetAddonStatesBatch(string assetId, List<string> addonIds, AddonState state, IProgress<(int current, int total)>? progress = null)
         {
             RequireNoActiveTrial();
@@ -1797,6 +2005,7 @@ namespace GmodAddonManager.Core.Services
                     asset.SetAddonState(addonId, state);
                 }
 
+                Interlocked.Increment(ref _configMutationVersion);
                 undoManager.RecordAction(new UndoAction(
                     UndoActionType.AddonStateChanged,
                     $"Changed {targetIds.Count} addons to {GetStateDisplayName(state)}")
@@ -1816,10 +2025,10 @@ namespace GmodAddonManager.Core.Services
 
             if (progress != null && totalCommitted > 0)
             {
-                progress.Report((0, totalCommitted));
+                ReportProgressBestEffort(progress, (0, totalCommitted), nameof(SetAddonStatesBatch));
                 for (var i = 1; i <= totalCommitted; i++)
                 {
-                    progress.Report((i, totalCommitted));
+                    ReportProgressBestEffort(progress, (i, totalCommitted), nameof(SetAddonStatesBatch));
                 }
             }
         }

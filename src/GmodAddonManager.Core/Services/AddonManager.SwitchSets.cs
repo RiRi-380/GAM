@@ -113,20 +113,26 @@ namespace GmodAddonManager.Core.Services
 
         private async Task<SwitchSet> EditSwitchSetsAsync(Func<List<SwitchSet>, SwitchSet> edit)
         {
+            RequireNoActiveTrial();
             await assetStatesGate.WaitAsync();
             try
             {
+                RequireNoActiveTrial();
+                using var tx = BeginConfigurationTransaction();
                 var previous = configuration.SwitchSets;
                 var next = new List<SwitchSet>(previous);
                 var result = edit(next);
                 configuration.SwitchSets = next;
                 try
                 {
-                    await SaveConfigurationImmediatelyAsync();
+                    await SaveConfigurationFromTransactionAsync(tx);
                 }
                 catch
                 {
-                    configuration.SwitchSets = previous;
+                    RollbackConfigurationTransaction(
+                        tx,
+                        nameof(EditSwitchSetsAsync),
+                        () => configuration.SwitchSets = previous);
                     throw;
                 }
                 return result;

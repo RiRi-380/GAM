@@ -2,10 +2,12 @@ using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
+using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
 using GmodAddonManager.Core.Models;
 using GmodAddonManager.Core.Services;
+using Newtonsoft.Json;
 using Xunit;
 
 namespace GmodAddonManager.Core.Tests;
@@ -14,12 +16,19 @@ public sealed class Wave3CoreConcurrencyTests : IDisposable
 {
     private static readonly TimeSpan TestWaitTimeout = TimeSpan.FromSeconds(10);
 
+    // Valid 1x1 RGBA PNGs (two distinct colors for replacement verification).
+    private static readonly byte[] RedPng1x1 = Convert.FromBase64String(
+        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==");
+    private static readonly byte[] BluePng1x1 = Convert.FromBase64String(
+        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPj/HwADBwIAMCbHYQAAAABJRU5ErkJggg==");
+
     private readonly string rootPath = Path.Combine(
         Path.GetTempPath(),
         "GAM_Wave3Core_" + Guid.NewGuid().ToString("N"));
     private readonly string workshopPath;
     private readonly string appDataPath;
     private readonly string gmodRootPath;
+    private readonly string gmodCachePath;
     private readonly string manifestPath;
 
     public Wave3CoreConcurrencyTests()
@@ -27,9 +36,11 @@ public sealed class Wave3CoreConcurrencyTests : IDisposable
         workshopPath = Path.Combine(rootPath, "steamapps", "workshop", "content", "4000");
         appDataPath = Path.Combine(rootPath, "appdata");
         gmodRootPath = Path.Combine(rootPath, "steamapps", "common", "GarrysMod");
+        gmodCachePath = Path.Combine(rootPath, "gmod-cache");
         Directory.CreateDirectory(workshopPath);
         Directory.CreateDirectory(appDataPath);
         Directory.CreateDirectory(Path.Combine(gmodRootPath, "garrysmod", "cfg"));
+        Directory.CreateDirectory(gmodCachePath);
         manifestPath = WorkshopManifestTestData.Write(
             Path.Combine(rootPath, "steamapps", "workshop"),
             "100",
@@ -187,12 +198,165 @@ public sealed class Wave3CoreConcurrencyTests : IDisposable
     }
 
     [Fact]
-    public async Task ApplyAssetEditAsync_RecordsUndoOnlyAfterSaveAndPreservesPriorUndoOnFailure()
+    public async Task ProvisionalGroupRename_DoesNotLeakToDiskViaConcurrentRuntimeSave()
     {
         using var manager = CreateManager();
         await manager.InitializeAsync();
 
+        var group = await manager.CreateAssetGroupAsync("Old Name", Array.Empty<string>());
+        var asset = await manager.CreateAssetAsync("Runtime Trigger Asset");
+        await manager.AddAddonsToAssetBatchAsync(asset.Id, ["100"]);
+        asset.SetWholeState(AddonState.Enabled);
+        manager.GetConfiguration().Assets
+            .Single(a => a.Id == SystemAssetDefinitions.SubscribeId)
+            .SetWholeState(AddonState.Disabled);
+        await manager.SaveConfigurationImmediatelyAsync();
+        new GmodAddonStateStore(gmodRootPath).WriteDisabledIds(["100"]);
+        manager.GetUndoManager().Clear();
+
+        var runtimeSavePaused = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseRuntimeSave = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var groupSaveEntered = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseGroupSaveToFail = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var saveCount = 0;
+
+        // Save 1: A (UpdateAddonStatesAsync) initial pre-apply SaveConfigurationImmediatelyAsync holds L2+L3.
+        // While A is paused before taking its snapshot, B (UpdateAssetGroupDetailsAsync) takes L1,
+        // mutates group.Name Old -> Provisional New in live RAM, and queues for L3.
+        // A then snapshots and writes disk; B enters L3 next, where we inspect disk right after A's write
+        // and then fail B so B rolls back in RAM without writing disk.
+        manager.BeforeConfigurationSaveForTestingAsync = async () =>
+        {
+            var current = Interlocked.Increment(ref saveCount);
+            if (current == 1)
+            {
+                runtimeSavePaused.TrySetResult(true);
+                await releaseRuntimeSave.Task.WaitAsync(TestWaitTimeout);
+            }
+            else if (current == 2)
+            {
+                groupSaveEntered.TrySetResult(true);
+                await releaseGroupSaveToFail.Task.WaitAsync(TestWaitTimeout);
+                throw new IOException("Simulated B save failure after A wrote disk");
+            }
+        };
+
+        Task? runtimeTask = null;
+        Task<bool>? groupEditTask = null;
+        var configPath = Path.Combine(manager.GetManagerPath(), "config.json");
+        try
+        {
+            runtimeTask = manager.UpdateAddonStatesAsync();
+            await runtimeSavePaused.Task.WaitAsync(TestWaitTimeout);
+
+            groupEditTask = manager.UpdateAssetGroupDetailsAsync(
+                group.Id,
+                "Provisional New Name",
+                "provisional memo",
+                Array.Empty<string>(),
+                Array.Empty<string>());
+
+            // Wait deterministically until B has mutated live RAM under L1 and is blocked waiting for L3.
+            var deadline = DateTime.UtcNow + TestWaitTimeout;
+            while (!string.Equals(group.Name, "Provisional New Name", StringComparison.Ordinal))
+            {
+                Assert.True(DateTime.UtcNow < deadline, "Timed out waiting for provisional RAM mutation.");
+                await Task.Delay(5);
+            }
+
+            // Release A to snapshot and atomically write config.json while B's provisional name is in live RAM.
+            releaseRuntimeSave.TrySetResult(true);
+            await groupSaveEntered.Task.WaitAsync(TestWaitTimeout);
+
+            // Assert disk IMMEDIATELY after A's write (before B rolls back): must NOT contain provisional name!
+            var diskAfterRuntimeWrite = JsonConvert.DeserializeObject<Configuration>(
+                await File.ReadAllTextAsync(configPath))!;
+            var groupOnDiskAfterA = Assert.Single(diskAfterRuntimeWrite.AssetGroups, g => g.Id == group.Id);
+            Assert.Equal("Old Name", groupOnDiskAfterA.Name);
+            Assert.Equal(string.Empty, groupOnDiskAfterA.Memo);
+
+            // Now fail B's save so B rolls back RAM without saving.
+            releaseGroupSaveToFail.TrySetResult(true);
+            await Assert.ThrowsAsync<IOException>(() => groupEditTask.WaitAsync(TestWaitTimeout));
+            await runtimeTask.WaitAsync(TestWaitTimeout);
+
+            // Assert RAM, Undo, disk, and fresh reload all remain "Old Name".
+            Assert.Equal("Old Name", group.Name);
+            Assert.Equal(string.Empty, group.Memo);
+            Assert.False(manager.GetUndoManager().CanUndo);
+
+            var diskAfterRollback = JsonConvert.DeserializeObject<Configuration>(
+                await File.ReadAllTextAsync(configPath))!;
+            var groupOnDiskAfterB = Assert.Single(diskAfterRollback.AssetGroups, g => g.Id == group.Id);
+            Assert.Equal("Old Name", groupOnDiskAfterB.Name);
+            Assert.Equal(string.Empty, groupOnDiskAfterB.Memo);
+        }
+        finally
+        {
+            releaseRuntimeSave.TrySetResult(true);
+            releaseGroupSaveToFail.TrySetResult(true);
+            manager.BeforeConfigurationSaveForTestingAsync = null;
+            if (groupEditTask != null)
+            {
+                try { await groupEditTask.WaitAsync(TestWaitTimeout); } catch { }
+            }
+            if (runtimeTask != null)
+            {
+                try { await runtimeTask.WaitAsync(TestWaitTimeout); } catch { }
+            }
+        }
+
+        using var reloaded = CreateManager();
+        await reloaded.InitializeAsync();
+        var reloadedGroup = Assert.Single(reloaded.GetConfiguration().AssetGroups, g => g.Id == group.Id);
+        Assert.Equal("Old Name", reloadedGroup.Name);
+        Assert.Equal(string.Empty, reloadedGroup.Memo);
+    }
+
+    [Fact]
+    public async Task ApplyAssetEditAsync_RecordsUndoOnlyAfterSaveAndRestoresImagesOnFailureAndSurvivesPostCommitInfoThrow()
+    {
+        var infoThrowTrigger = false;
+        var errorHandler = new ConfigurableErrorHandler
+        {
+            OnHandleInfo = (msg, _) =>
+            {
+                if (infoThrowTrigger &&
+                    msg.Contains("Configuration saved successfully (atomic)", StringComparison.Ordinal))
+                {
+                    throw new InvalidOperationException("Simulated post-commit HandleInfo sink failure");
+                }
+            },
+            OnHandleWarning = (_, _) =>
+            {
+                if (infoThrowTrigger)
+                {
+                    throw new InvalidOperationException("Simulated warning sink failure");
+                }
+            }
+        };
+
+        using var manager = CreateManager(errorHandler);
+        await manager.InitializeAsync();
+
         var asset = await manager.CreateAssetAsync("Original Name");
+        var sourceRed = Path.Combine(rootPath, "red.png");
+        var sourceBlue = Path.Combine(rootPath, "blue.png");
+        await File.WriteAllBytesAsync(sourceRed, RedPng1x1);
+        await File.WriteAllBytesAsync(sourceBlue, BluePng1x1);
+
+        // First attach an initial image so we can verify both image replacement failure rollback AND post-commit info throw.
+        Assert.True(await manager.ApplyAssetEditAsync(
+            asset.Id,
+            "Original Name",
+            sourceImagePath: sourceRed,
+            crop: null,
+            removeImage: false));
+        var initialImagePath = manager.ResolveAssetImagePath(asset);
+        Assert.NotNull(initialImagePath);
+        Assert.True(File.Exists(initialImagePath));
+        var initialImageBytes = await File.ReadAllBytesAsync(initialImagePath!);
+
         manager.GetUndoManager().Clear();
         Assert.True(await manager.UpdateAssetMemoAsync(asset.Id, "prior memo"));
         var priorUndo = manager.GetUndoManager().PeekLastAction();
@@ -201,6 +365,7 @@ public sealed class Wave3CoreConcurrencyTests : IDisposable
         var configPath = Path.Combine(manager.GetManagerPath(), "config.json");
         var bytesBefore = await File.ReadAllBytesAsync(configPath);
 
+        // Part 1: Pre-write save failure during image replacement must restore original image bytes, name, disk, and prior Undo.
         manager.BeforeConfigurationSaveForTestingAsync = () =>
             throw new IOException("Simulated pre-write save failure");
         try
@@ -209,18 +374,62 @@ public sealed class Wave3CoreConcurrencyTests : IDisposable
                 manager.ApplyAssetEditAsync(
                     asset.Id,
                     "Failed Rename",
-                    sourceImagePath: null,
+                    sourceImagePath: sourceBlue,
                     crop: null,
                     removeImage: false));
 
             Assert.Equal("Original Name", asset.Name);
             Assert.Same(priorUndo, manager.GetUndoManager().PeekLastAction());
             Assert.Equal(bytesBefore, await File.ReadAllBytesAsync(configPath));
+            Assert.True(File.Exists(initialImagePath));
+            Assert.Equal(initialImageBytes, await File.ReadAllBytesAsync(initialImagePath!));
         }
         finally
         {
             manager.BeforeConfigurationSaveForTestingAsync = null;
         }
+
+        // Part 2 (N6): Post-commit HandleInfo throwing AFTER atomic replace during image replacement must NOT roll back.
+        infoThrowTrigger = true;
+        try
+        {
+            Assert.True(await manager.ApplyAssetEditAsync(
+                asset.Id,
+                "Committed With Blue",
+                sourceImagePath: sourceBlue,
+                crop: null,
+                removeImage: false));
+
+            Assert.Equal("Committed With Blue", asset.Name);
+            var replacedPath = manager.ResolveAssetImagePath(asset);
+            Assert.NotNull(replacedPath);
+            Assert.True(File.Exists(replacedPath));
+            var replacedBytes = await File.ReadAllBytesAsync(replacedPath!);
+            Assert.NotEqual(initialImageBytes, replacedBytes);
+            Assert.Equal(UndoActionType.AssetEdited, manager.GetUndoManager().PeekLastAction()!.Type);
+
+            // Part 3 (N6): Post-commit HandleInfo throwing AFTER atomic replace during image removal must NOT restore removed image.
+            Assert.True(await manager.ApplyAssetEditAsync(
+                asset.Id,
+                "Committed Without Image",
+                sourceImagePath: null,
+                crop: null,
+                removeImage: true));
+
+            Assert.Equal("Committed Without Image", asset.Name);
+            Assert.Null(asset.ImagePath);
+            Assert.False(File.Exists(replacedPath));
+        }
+        finally
+        {
+            infoThrowTrigger = false;
+        }
+
+        using var reloaded = CreateManager();
+        await reloaded.InitializeAsync();
+        var reloadedAsset = Assert.Single(reloaded.GetConfiguration().Assets, a => a.Id == asset.Id);
+        Assert.Equal("Committed Without Image", reloadedAsset.Name);
+        Assert.Null(reloadedAsset.ImagePath);
     }
 
     [Fact]
@@ -302,48 +511,74 @@ public sealed class Wave3CoreConcurrencyTests : IDisposable
             .Single(a => a.Id == SystemAssetDefinitions.SubscribeId)
             .SetWholeState(AddonState.Disabled);
         await manager.SaveConfigurationImmediatelyAsync();
-        // Force an actual runtime state difference so UpdateAddonStatesAsync performs a journaled write.
         new GmodAddonStateStore(gmodRootPath).WriteDisabledIds(["100"]);
         manager.GetUndoManager().Clear();
 
-        var failFinalJournalSave = false;
-        Asset? concurrentlyCreatedAsset = null;
+        var runtimeWriteReached = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var finalizeSavePaused = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseFinalizeFailure = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var pendingIntentIdAtWrite = string.Empty;
+        var seenRuntimeWrite = false;
 
-        // During runtime write observation (after journal intent save, before final journal save),
-        // create another Asset via Level-1 public writer and then fail the final journal save.
+        // Non-blocking observer: record pending intent ID and signal an independent concurrent L1 task.
         manager.RuntimeWriteObserver = _ =>
         {
-            concurrentlyCreatedAsset = manager.CreateAssetAsync("Concurrent Survivor").GetAwaiter().GetResult();
-            failFinalJournalSave = true;
+            pendingIntentIdAtWrite = manager.GetConfiguration().PendingGamRuntimeWrite?.OperationId ?? string.Empty;
+            seenRuntimeWrite = true;
+            runtimeWriteReached.TrySetResult(true);
         };
-        manager.BeforeConfigurationSaveForTestingAsync = () =>
+        manager.BeforeConfigurationSaveForTestingAsync = async () =>
         {
-            if (failFinalJournalSave)
+            if (seenRuntimeWrite)
             {
-                failFinalJournalSave = false;
+                seenRuntimeWrite = false;
+                finalizeSavePaused.TrySetResult(true);
+                await releaseFinalizeFailure.Task.WaitAsync(TestWaitTimeout);
                 throw new IOException("Simulated final attribution journal save failure");
             }
-            return Task.CompletedTask;
         };
 
+        Task? runtimeTask = null;
+        Asset? concurrentlyCreatedAsset = null;
         try
         {
-            await manager.UpdateAddonStatesAsync();
+            runtimeTask = manager.UpdateAddonStatesAsync();
+            await finalizeSavePaused.Task.WaitAsync(TestWaitTimeout);
+            Assert.False(string.IsNullOrWhiteSpace(pendingIntentIdAtWrite));
+
+            // Fail finalization save first, then confirm concurrent L1 creation works cleanly and survives alongside journal rollback.
+            // Better yet, run concurrent L1 creation while finalize save fails so L1 save commits right after L3 releases.
+            var concurrentCreateTask = manager.CreateAssetAsync("Concurrent Survivor");
+            releaseFinalizeFailure.TrySetResult(true);
+            await runtimeTask.WaitAsync(TestWaitTimeout);
+            concurrentlyCreatedAsset = await concurrentCreateTask.WaitAsync(TestWaitTimeout);
 
             Assert.NotNull(concurrentlyCreatedAsset);
-            // Blocker 1 regression assertion: journal finalization rollback must NOT replace configuration
-            // or wipe out concurrentlyCreatedAsset from live memory!
             Assert.Contains(
                 manager.GetConfiguration().Assets,
                 a => a.Id == concurrentlyCreatedAsset!.Id && a.Name == "Concurrent Survivor");
             Assert.NotNull(manager.GetConfiguration().PendingGamRuntimeWrite);
+            Assert.Equal(pendingIntentIdAtWrite, manager.GetConfiguration().PendingGamRuntimeWrite!.OperationId);
         }
         finally
         {
-            failFinalJournalSave = false;
+            releaseFinalizeFailure.TrySetResult(true);
             manager.RuntimeWriteObserver = null;
             manager.BeforeConfigurationSaveForTestingAsync = null;
+            if (runtimeTask != null)
+            {
+                try { await runtimeTask.WaitAsync(TestWaitTimeout); } catch { }
+            }
         }
+
+        var configPath = Path.Combine(manager.GetManagerPath(), "config.json");
+        var onDiskConfig = JsonConvert.DeserializeObject<Configuration>(
+            await File.ReadAllTextAsync(configPath))!;
+        Assert.Contains(
+            onDiskConfig.Assets,
+            a => a.Id == concurrentlyCreatedAsset!.Id && a.Name == "Concurrent Survivor");
+        Assert.NotNull(onDiskConfig.PendingGamRuntimeWrite);
+        Assert.Equal(pendingIntentIdAtWrite, onDiskConfig.PendingGamRuntimeWrite!.OperationId);
 
         using var reloaded = CreateManager();
         await reloaded.InitializeAsync();
@@ -372,7 +607,6 @@ public sealed class Wave3CoreConcurrencyTests : IDisposable
             {
                 callbackEntered.TrySetResult(true);
                 releaseCallback.Task.WaitAsync(TestWaitTimeout).GetAwaiter().GetResult();
-                // Re-enter Level-1 CreateAsset synchronously from inside QueueRuntimeApplyProvider!
                 manager.CreateAsset("Created From Queue Callback");
             }
         };
@@ -381,12 +615,9 @@ public sealed class Wave3CoreConcurrencyTests : IDisposable
         Task? resetTask = null;
         try
         {
-            // Run on ThreadPool so synchronous QueueRuntimeApplyProvider pause doesn't block this test thread.
             applyTask = Task.Run(() => manager.ApplyAssetDefaultStateAsync(asset.Id, AddonState.Excluded));
             await callbackEntered.Task.WaitAsync(TestWaitTimeout);
 
-            // Start ResetManagerAsync concurrently while QueueRuntimeApplyProvider is paused.
-            // If QueueRuntimeApplyProvider held L2, Reset (taking L1->L2) + Callback (taking L1) would deadlock!
             resetTask = manager.ResetManagerAsync();
             await resetTask.WaitAsync(TestWaitTimeout);
 
@@ -413,53 +644,255 @@ public sealed class Wave3CoreConcurrencyTests : IDisposable
     }
 
     [Fact]
-    public async Task ThrowingProgressCallback_DoesNotCorruptBatchAddOrRemoveTransactions()
+    public async Task SynchronousRuntimeIProgressCallbackReenteringCreateAsset_DoesNotDeadlockWithConcurrentReset()
+    {
+        using var manager = CreateManager();
+        await manager.InitializeAsync();
+
+        var asset = await manager.CreateAssetAsync("Progress Asset");
+        await manager.AddAddonsToAssetBatchAsync(asset.Id, ["100", "200"]);
+        asset.SetWholeState(AddonState.Enabled);
+        manager.GetConfiguration().Assets
+            .Single(a => a.Id == SystemAssetDefinitions.SubscribeId)
+            .SetWholeState(AddonState.Disabled);
+        await manager.SaveConfigurationImmediatelyAsync();
+        new GmodAddonStateStore(gmodRootPath).WriteDisabledIds(["100", "200"]);
+
+        var progressEntered = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseProgress = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var callbackCount = 0;
+
+        var reentrantProgress = new DelegateProgress<(int current, int total)>(_ =>
+        {
+            if (Interlocked.Increment(ref callbackCount) == 1)
+            {
+                progressEntered.TrySetResult(true);
+                releaseProgress.Task.WaitAsync(TestWaitTimeout).GetAwaiter().GetResult();
+                manager.CreateAsset("Created From Runtime Progress");
+            }
+        });
+
+        Task? updateTask = null;
+        Task? resetTask = null;
+        try
+        {
+            updateTask = manager.UpdateAddonStatesAsync(reentrantProgress);
+            await progressEntered.Task.WaitAsync(TestWaitTimeout);
+
+            // Because DetachedProgressReporter runs callbacks off L2, concurrent Reset (L1->L2) must not deadlock!
+            resetTask = manager.ResetManagerAsync();
+            await resetTask.WaitAsync(TestWaitTimeout);
+
+            releaseProgress.TrySetResult(true);
+            await updateTask.WaitAsync(TestWaitTimeout);
+
+            Assert.Contains(
+                manager.GetConfiguration().Assets,
+                a => a.Name == "Created From Runtime Progress");
+        }
+        finally
+        {
+            releaseProgress.TrySetResult(true);
+            if (updateTask != null)
+            {
+                try { await updateTask.WaitAsync(TestWaitTimeout); } catch { }
+            }
+            if (resetTask != null)
+            {
+                try { await resetTask.WaitAsync(TestWaitTimeout); } catch { }
+            }
+        }
+    }
+
+    [Fact]
+    public async Task UndoRuntimeReconcileFailure_DefersQueueCallbackOutsideAssetGateWithoutDeadlock()
+    {
+        using var manager = CreateManager();
+        await manager.InitializeAsync();
+
+        var asset = await manager.CreateAssetAsync("Undo Asset");
+        await manager.AddAddonsToAssetBatchAsync(asset.Id, ["100"]);
+        await manager.ApplyAssetDefaultStateAsync(asset.Id, AddonState.Excluded);
+        Assert.True(manager.GetUndoManager().CanUndo);
+
+        // Force post-commit runtime reconcile in UndoLastActionAsync to fail and hit QueueRuntimeApplyProvider.
+        manager.RuntimeWriteObserver = _ => throw new IOException("Simulated runtime write failure during Undo");
+
+        var queueEntered = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseQueue = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var queueCount = 0;
+
+        manager.QueueRuntimeApplyProvider = () =>
+        {
+            if (Interlocked.Increment(ref queueCount) == 1)
+            {
+                queueEntered.TrySetResult(true);
+                releaseQueue.Task.WaitAsync(TestWaitTimeout).GetAwaiter().GetResult();
+                manager.CreateAsset("Created From Undo Queue Callback");
+            }
+        };
+
+        Task<bool>? undoTask = null;
+        Task? resetTask = null;
+        try
+        {
+            undoTask = Task.Run(() => manager.UndoLastActionAsync());
+            await queueEntered.Task.WaitAsync(TestWaitTimeout);
+
+            // If QueueRuntimeApplyProvider ran while L1 was held, ResetManagerAsync would block on L1 and deadlock!
+            resetTask = manager.ResetManagerAsync();
+            await resetTask.WaitAsync(TestWaitTimeout);
+
+            releaseQueue.TrySetResult(true);
+            Assert.True(await undoTask.WaitAsync(TestWaitTimeout));
+            Assert.Contains(
+                manager.GetConfiguration().Assets,
+                a => a.Name == "Created From Undo Queue Callback");
+        }
+        finally
+        {
+            releaseQueue.TrySetResult(true);
+            manager.QueueRuntimeApplyProvider = null;
+            manager.RuntimeWriteObserver = null;
+            if (undoTask != null)
+            {
+                try { await undoTask.WaitAsync(TestWaitTimeout); } catch { }
+            }
+            if (resetTask != null)
+            {
+                try { await resetTask.WaitAsync(TestWaitTimeout); } catch { }
+            }
+        }
+    }
+
+    [Fact]
+    public async Task ThrowingProgressCallback_PreservesAddRemoveCommitUndoDiskAndRuntimeReconcile()
     {
         using var manager = CreateManager();
         await manager.InitializeAsync();
 
         var asset = await manager.CreateAssetAsync("Batch Asset");
+        await manager.ApplyAssetDefaultStateAsync(asset.Id, AddonState.Excluded);
         manager.GetUndoManager().Clear();
+
+        var store = new GmodAddonStateStore(gmodRootPath);
+        store.WriteDisabledIds([]);
         var throwingProgress = new SynchronousThrowingProgress();
 
-        // Progress runs strictly AFTER commit & lock release, so add succeeds durably before callback throws
-        // (and never leaves partial membership or holds assetStatesGate during callback).
-        await Assert.ThrowsAsync<InvalidOperationException>(() =>
-            manager.AddAddonsToAssetBatchAsync(asset.Id, ["100", "200"], progress: throwingProgress));
-
+        // Add path: throwing progress must NOT abort operation or skip post-commit runtime reconciliation.
+        var added = await manager.AddAddonsToAssetBatchAsync(
+            asset.Id,
+            ["100", "200"],
+            AddonState.Excluded,
+            progress: throwingProgress);
+        Assert.Equal(["100", "200"], added);
         Assert.Contains("100", asset.Addons);
         Assert.Contains("200", asset.Addons);
-        Assert.True(manager.GetUndoManager().CanUndo);
+        Assert.Equal(UndoActionType.AddonAddedToAsset, manager.GetUndoManager().PeekLastAction()!.Type);
+        // Excluded asset members must now be disabled in addonnomount.txt (runtime reconcile ran!).
+        var disabledAfterAdd = store.GetDisabledIds();
+        Assert.Contains("100", disabledAfterAdd);
+        Assert.Contains("200", disabledAfterAdd);
 
-        // Verify gate was released by immediately executing another gated operation.
+        using (var reloadedAfterAdd = CreateManager())
+        {
+            await reloadedAfterAdd.InitializeAsync();
+            var reloadedAsset = Assert.Single(reloadedAfterAdd.GetConfiguration().Assets, a => a.Id == asset.Id);
+            Assert.Contains("100", reloadedAsset.Addons);
+            Assert.Contains("200", reloadedAsset.Addons);
+        }
+
+        // Remove path: throwing progress must NOT abort operation or skip post-commit runtime reconciliation.
+        manager.RemoveAddonsFromAssetBatch(asset.Id, ["100"], progress: throwingProgress);
+        Assert.DoesNotContain("100", asset.Addons);
+        Assert.Contains("200", asset.Addons);
+        Assert.Equal(UndoActionType.AddonRemovedFromAsset, manager.GetUndoManager().PeekLastAction()!.Type);
+        // Removing "100" from the Excluded asset re-enables "100" (Subscribe Asset is Enabled), while "200" stays disabled.
+        var disabledAfterRemove = store.GetDisabledIds();
+        Assert.DoesNotContain("100", disabledAfterRemove);
+        Assert.Contains("200", disabledAfterRemove);
+
+        using (var reloadedAfterRemove = CreateManager())
+        {
+            await reloadedAfterRemove.InitializeAsync();
+            var reloadedAsset = Assert.Single(reloadedAfterRemove.GetConfiguration().Assets, a => a.Id == asset.Id);
+            Assert.DoesNotContain("100", reloadedAsset.Addons);
+            Assert.Contains("200", reloadedAsset.Addons);
+        }
+
+        // Verify gate was released cleanly.
         await manager.UpdateAssetMemoAsync(asset.Id, "gate still free");
         Assert.Equal("gate still free", asset.Memo);
     }
 
     [Fact]
-    public async Task WorkshopScan_SaveFailureRollsBackInMemoryMetadataAndAssetPruning()
+    public async Task WorkshopScan_SaveFailureRollsBackInMemoryMetadataPendingCountSubscriptionAndAssetPruning()
     {
+        // Create valid workshop payload for "100" so Soft scan actually updates existing metadata (size/path)
+        // AND discovers a brand-new workshop payload "300", while "200" is unsubscribed and pruned.
+        var payload100 = Path.Combine(workshopPath, "100", "lua", "init.lua");
+        Directory.CreateDirectory(Path.GetDirectoryName(payload100)!);
+        await File.WriteAllBytesAsync(payload100, new byte[128]);
+
         using var manager = CreateManager();
         await manager.InitializeAsync();
 
         var asset = await manager.CreateAssetAsync("Scan Asset");
         await manager.AddAddonsToAssetBatchAsync(asset.Id, ["100", "200"]);
-        manager.GetConfiguration().RetainMissingAssetReferences = false;
+        var cfg = manager.GetConfiguration();
+        cfg.RetainMissingAssetReferences = false;
+        cfg.AddonMetadata["100"] = new WorkshopAddon("100", "stale/path/100")
+        {
+            Title = "Original 100 Title",
+            Size = 10,
+            LastUpdated = new DateTime(2020, 1, 1, 0, 0, 0, DateTimeKind.Utc)
+        };
         await manager.SaveConfigurationImmediatelyAsync();
-        // Unsubscribe "200" from manifest so FinalizeWorkshopInventoryAsync attempts to prune it and save.
-        WorkshopManifestTestData.Write(Path.GetDirectoryName(manifestPath)!, "100");
+
+        // Capture exact pre-scan state across disk, metadata, subscription snapshot, and PendingDownloadCount.
+        var configPath = Path.Combine(manager.GetManagerPath(), "config.json");
+        var diskBytesBefore = await File.ReadAllBytesAsync(configPath);
+        var pendingBefore = manager.PendingDownloadCount;
+        var knownSubsBefore = cfg.KnownSubscribedAddonIds.ToList();
+
+        // Now add new addon "300" on disk and update manifest to ["100", "300", "400"] ("400" pending download, "200" unsubscribed).
+        var payload300 = Path.Combine(workshopPath, "300", "lua", "init.lua");
+        Directory.CreateDirectory(Path.GetDirectoryName(payload300)!);
+        await File.WriteAllBytesAsync(payload300, new byte[256]);
+        WorkshopManifestTestData.Write(Path.GetDirectoryName(manifestPath)!, "100", "300", "400");
         manager.InvalidateWorkshopScanCache();
 
+        var saveStageCalls = 0;
         manager.BeforeConfigurationSaveForTestingAsync = () =>
-            throw new IOException("Simulated scan save failure");
+        {
+            Interlocked.Increment(ref saveStageCalls);
+            throw new IOException("Simulated FinalizeWorkshopInventoryAsync save failure");
+        };
         try
         {
             await Assert.ThrowsAsync<IOException>(() => manager.ScanWorkshopFolderAsync());
 
-            // Blocker 3 regression assertion: failed save in FinalizeWorkshopInventoryAsync must roll back RAM!
+            // Must fail on the single consolidated Finalize save stage (never partially save inside strategy).
+            Assert.Equal(1, saveStageCalls);
+
+            // Asset membership must be rolled back.
             var liveAsset = Assert.Single(manager.GetConfiguration().Assets, a => a.Id == asset.Id);
             Assert.Contains("100", liveAsset.Addons);
             Assert.Contains("200", liveAsset.Addons);
+
+            // Pre-existing metadata must NOT retain detached strategy edits (path/size/timestamp).
+            var meta100 = manager.GetConfiguration().AddonMetadata["100"];
+            Assert.Equal("stale/path/100", meta100.FolderPath);
+            Assert.Equal(10, meta100.Size);
+            Assert.Equal("Original 100 Title", meta100.Title);
+
+            // Newly scanned addon "300" must NOT leak into live AddonMetadata.
+            Assert.DoesNotContain("300", manager.GetConfiguration().AddonMetadata.Keys);
+
+            // PendingDownloadCount, subscription snapshot, and on-disk config.json bytes must all remain intact.
+            Assert.Equal(pendingBefore, manager.PendingDownloadCount);
+            Assert.Equal(knownSubsBefore, manager.GetConfiguration().KnownSubscribedAddonIds);
+            Assert.Equal(diskBytesBefore, await File.ReadAllBytesAsync(configPath));
         }
         finally
         {
@@ -467,22 +900,158 @@ public sealed class Wave3CoreConcurrencyTests : IDisposable
         }
     }
 
-    private AddonManager CreateManager()
+    [Fact]
+    public async Task UpdateAddonTitlesInBackgroundAsync_DoesNotOverwriteConcurrentlyUpdatedTitle()
+    {
+        // Build a minimal valid GMA file for addon "100" containing title "Stale GMA Title".
+        var gmaDir = Path.Combine(gmodCachePath, "100");
+        Directory.CreateDirectory(gmaDir);
+        var gmaPath = Path.Combine(gmaDir, "100.gma");
+        await File.WriteAllBytesAsync(gmaPath, BuildMinimalGmaWithTitle("Stale GMA Title"));
+
+        using var manager = CreateManager();
+        await manager.InitializeAsync();
+        manager.GetConfiguration().AddonMetadata["100"] = new WorkshopAddon("100", gmaPath)
+        {
+            Title = "Workshop-100",
+            IsGmaFile = true,
+            IsLocal = false,
+            NeedsTitleUpdate = true
+        };
+        await manager.SaveConfigurationImmediatelyAsync();
+
+        // While UpdateAddonTitlesInBackgroundAsync is reading the GMA / delaying 50ms,
+        // update the title to a newer authoritative title so the stale background scan must NOT overwrite it.
+        var bgTask = manager.UpdateAddonTitlesInBackgroundAsync();
+        // Immediately replace title before background loop finishes its 50ms delay and reacquires L1.
+        manager.GetConfiguration().AddonMetadata["100"].Title = "Fresh Concurrent Title";
+        manager.GetConfiguration().AddonMetadata["100"].NeedsTitleUpdate = false;
+        await manager.SaveConfigurationImmediatelyAsync();
+
+        await bgTask.WaitAsync(TestWaitTimeout);
+
+        Assert.Equal("Fresh Concurrent Title", manager.GetConfiguration().AddonMetadata["100"].Title);
+        Assert.False(manager.GetConfiguration().AddonMetadata["100"].NeedsTitleUpdate);
+    }
+
+    [Fact]
+    public async Task SetAddonState_StrictLinkCompensationUsesGenerationCasAndPreservesCommittedDiskOnFailure()
+    {
+        using var manager = CreateManager();
+        await manager.InitializeAsync();
+
+        var asset = await manager.CreateAssetAsync("StrictLink Asset");
+        await manager.AddAddonsToAssetBatchAsync(asset.Id, ["100"], AddonState.Enabled);
+        manager.GetUndoManager().Clear();
+        new GmodAddonStateStore(gmodRootPath).WriteDisabledIds([]);
+
+        // Part A: Generation CAS — a newer writer cycles Disabled -> Enabled -> Disabled while A hits StrictLinkModeException.
+        // Compensation must NOT revert the newer writer's committed Disabled intent.
+        var injectedCycle = false;
+        manager.RuntimeWriteObserver = _ =>
+        {
+            if (!injectedCycle)
+            {
+                injectedCycle = true;
+                // Trigger a newer committed mutation (memo update increments _configMutationVersion)
+                // while keeping addon "100" in Disabled state, simulating a cycle back to S by a newer writer.
+                manager.UpdateAssetMemoAsync(asset.Id, "newer committed generation").GetAwaiter().GetResult();
+                throw new StrictLinkModeException("Simulated strict-link block after newer writer");
+            }
+        };
+        try
+        {
+            Assert.Throws<StrictLinkModeException>(() =>
+                manager.SetAddonState(asset.Id, "100", AddonState.Disabled));
+
+            Assert.Equal(AddonState.Disabled, asset.GetAddonState("100"));
+        }
+        finally
+        {
+            manager.RuntimeWriteObserver = null;
+        }
+
+        // Reset back to Enabled for Part B.
+        await manager.ApplyAssetDefaultStateAsync(asset.Id, AddonState.Enabled);
+        manager.GetUndoManager().Clear();
+        new GmodAddonStateStore(gmodRootPath).WriteDisabledIds([]);
+
+        // Part B: Compensation save failure — if compensating rollback save fails, RAM and Undo must stay consistent with committed disk.
+        var failNextSave = false;
+        manager.RuntimeWriteObserver = _ =>
+        {
+            failNextSave = true;
+            throw new StrictLinkModeException("Simulated strict-link block before comp save failure");
+        };
+        manager.BeforeConfigurationSaveForTestingAsync = () =>
+        {
+            if (failNextSave)
+            {
+                failNextSave = false;
+                throw new IOException("Simulated compensation save failure");
+            }
+            return Task.CompletedTask;
+        };
+        try
+        {
+            Assert.Throws<StrictLinkModeException>(() =>
+                manager.SetAddonState(asset.Id, "100", AddonState.Disabled));
+
+            // Disk still holds committed Disabled, so RAM and Undo must also retain Disabled.
+            Assert.Equal(AddonState.Disabled, asset.GetAddonState("100"));
+            Assert.True(manager.GetUndoManager().CanUndo);
+            Assert.Equal(UndoActionType.AddonStateChanged, manager.GetUndoManager().PeekLastAction()!.Type);
+        }
+        finally
+        {
+            failNextSave = false;
+            manager.RuntimeWriteObserver = null;
+            manager.BeforeConfigurationSaveForTestingAsync = null;
+        }
+
+        using var reloaded = CreateManager();
+        await reloaded.InitializeAsync();
+        var reloadedAsset = Assert.Single(reloaded.GetConfiguration().Assets, a => a.Id == asset.Id);
+        Assert.Equal(AddonState.Disabled, reloadedAsset.GetAddonState("100"));
+    }
+
+    private AddonManager CreateManager(IErrorHandler? errorHandler = null)
     {
         return new AddonManager(new AddonManagerOptions
         {
             CustomWorkshopPath = workshopPath,
             CustomAppDataPath = appDataPath,
             CustomGmodInstallPath = gmodRootPath,
+            CustomGmodCachePath = gmodCachePath,
             CustomWorkshopCacheFilePaths = [manifestPath],
             DisableCacheScan = true,
             DisableMode = DisableMode.Soft,
+            ErrorHandler = errorHandler,
             ScanCacheTtl = TimeSpan.Zero
         })
         {
             StateMatchTimeout = TimeSpan.Zero,
             GmodRunningProvider = () => false
         };
+    }
+
+    private static byte[] BuildMinimalGmaWithTitle(string title)
+    {
+        using var ms = new MemoryStream();
+        using var writer = new BinaryWriter(ms, Encoding.UTF8, leaveOpen: true);
+        writer.Write(Encoding.ASCII.GetBytes("GMAD")); // 4-byte magic
+        writer.Write((byte)3); // format version
+        writer.Write((ulong)0); // steamid
+        writer.Write((ulong)0); // timestamp
+        writer.Write((byte)0); // required content empty null-terminated
+        writer.Write(Encoding.UTF8.GetBytes(title));
+        writer.Write((byte)0); // title null terminator
+        writer.Write((byte)0); // description null terminator
+        writer.Write((byte)0); // author null terminator
+        writer.Write((int)1); // addon version
+        writer.Write((uint)0); // end of file entries
+        writer.Flush();
+        return ms.ToArray();
     }
 
     public void Dispose()
@@ -498,6 +1067,38 @@ public sealed class Wave3CoreConcurrencyTests : IDisposable
         public void Report((int current, int total) value)
         {
             throw new InvalidOperationException("Simulated synchronous progress callback failure");
+        }
+    }
+
+    private sealed class DelegateProgress<T> : IProgress<T>
+    {
+        private readonly Action<T> _callback;
+
+        public DelegateProgress(Action<T> callback)
+        {
+            _callback = callback;
+        }
+
+        public void Report(T value) => _callback(value);
+    }
+
+    private sealed class ConfigurableErrorHandler : IErrorHandler
+    {
+        public Action<string, string>? OnHandleInfo { get; set; }
+        public Action<string, string>? OnHandleWarning { get; set; }
+
+        public void HandleError(Exception ex, string context, ErrorSeverity severity = ErrorSeverity.Error)
+        {
+        }
+
+        public void HandleWarning(string message, string context)
+        {
+            OnHandleWarning?.Invoke(message, context);
+        }
+
+        public void HandleInfo(string message, string context)
+        {
+            OnHandleInfo?.Invoke(message, context);
         }
     }
 }

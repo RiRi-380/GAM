@@ -33,6 +33,10 @@ namespace GmodAddonManager.Core.Services
             }
         }
 
+        /// <summary>
+        /// In-memory staged asset rename. Callers are responsible for persisting
+        /// via SaveConfigurationAsync / SaveConfigurationImmediatelyAsync.
+        /// </summary>
         public void RenameAsset(string assetId, string newName)
         {
             ThrowIfProtectedSystemAsset(assetId);
@@ -68,6 +72,7 @@ namespace GmodAddonManager.Core.Services
                     PreviousAssetName = asset.Name
                 });
                 asset.Name = trimmed;
+                Interlocked.Increment(ref _configMutationVersion);
             }
             finally
             {
@@ -77,11 +82,13 @@ namespace GmodAddonManager.Core.Services
 
         public async Task SetAssetFavoriteAsync(string assetId, bool isFavorite)
         {
+            RequireNoActiveTrial();
             ThrowIfProtectedSystemAsset(assetId);
             await assetStatesGate.WaitAsync();
             try
             {
-                var rollback = CloneConfiguration(configuration);
+                RequireNoActiveTrial();
+                using var tx = BeginConfigurationTransaction();
                 var undoAction = assetGroupService.SetFavorite(
                     configuration,
                     AssetListEntryKind.Asset,
@@ -94,11 +101,11 @@ namespace GmodAddonManager.Core.Services
 
                 try
                 {
-                    await SaveConfigurationImmediatelyAsync();
+                    await SaveConfigurationFromTransactionAsync(tx);
                 }
                 catch
                 {
-                    RestoreConfigurationSafely(rollback, "Asset favorite change");
+                    RollbackConfigurationTransaction(tx, "Asset favorite change");
                     throw;
                 }
 
@@ -246,6 +253,7 @@ namespace GmodAddonManager.Core.Services
 
                 var previousName = group.Name;
                 UndoAction undoAction;
+                using var tx = BeginConfigurationTransaction();
                 try
                 {
                     group.Name = normalizedName;
@@ -285,12 +293,18 @@ namespace GmodAddonManager.Core.Services
                         PreviousGroupImagePath = previousImageReference,
                         PreviousGroupImageBytes = previousImageBytes
                     };
-                    await SaveConfigurationImmediatelyAsync();
+                    await SaveConfigurationFromTransactionAsync(tx);
                 }
                 catch
                 {
-                    group.Name = previousName;
-                    group.ImagePath = previousImageReference;
+                    RollbackConfigurationTransaction(
+                        tx,
+                        "Asset Group edit",
+                        () =>
+                        {
+                            group.Name = previousName;
+                            group.ImagePath = previousImageReference;
+                        });
                     RestoreImageFileSnapshotsSafely(fileSnapshots, "Asset Group edit");
                     throw;
                 }
@@ -312,31 +326,6 @@ namespace GmodAddonManager.Core.Services
                 sourceImagePath: null,
                 crop: null,
                 removeImage: false);
-        }
-
-        private static void RestoreImageFileSnapshots(
-            IReadOnlyDictionary<string, (bool Exists, byte[]? Bytes, FileAttributes Attributes)> snapshots)
-        {
-            foreach (var snapshot in snapshots)
-            {
-                if (!snapshot.Value.Exists)
-                {
-                    if (File.Exists(snapshot.Key))
-                    {
-                        File.SetAttributes(snapshot.Key, FileAttributes.Normal);
-                        File.Delete(snapshot.Key);
-                    }
-                    continue;
-                }
-
-                var directory = Path.GetDirectoryName(snapshot.Key);
-                if (!string.IsNullOrWhiteSpace(directory))
-                {
-                    Directory.CreateDirectory(directory);
-                }
-                File.WriteAllBytes(snapshot.Key, snapshot.Value.Bytes!);
-                File.SetAttributes(snapshot.Key, snapshot.Value.Attributes);
-            }
         }
 
         private void RestoreImageFileSnapshotsSafely(
@@ -374,6 +363,10 @@ namespace GmodAddonManager.Core.Services
             }
         }
 
+        /// <summary>
+        /// In-memory staged asset image replacement. Callers are responsible for
+        /// persisting configuration via SaveConfigurationAsync / SaveConfigurationImmediatelyAsync.
+        /// </summary>
         public string SetAssetImage(string assetId, byte[] pngBytes)
         {
             ThrowIfProtectedSystemAsset(assetId);
@@ -409,6 +402,7 @@ namespace GmodAddonManager.Core.Services
                 File.WriteAllBytes(fullPath, pngBytes);
 
                 asset.ImagePath = Path.Combine(AssetImageDirectoryName, fileName);
+                Interlocked.Increment(ref _configMutationVersion);
                 undoManager.RecordAction(new UndoAction(
                     UndoActionType.AssetImageChanged,
                     $"Changed image for asset '{asset.Name}'")
@@ -578,6 +572,7 @@ namespace GmodAddonManager.Core.Services
 
                 var previousName = asset.Name;
                 UndoAction undoAction;
+                using var tx = BeginConfigurationTransaction();
                 try
                 {
                     if (nameChanged)
@@ -621,12 +616,18 @@ namespace GmodAddonManager.Core.Services
                         AssetNameChanged = nameChanged,
                         AssetImageChanged = imageChanged
                     };
-                    await SaveConfigurationImmediatelyAsync();
+                    await SaveConfigurationFromTransactionAsync(tx);
                 }
                 catch
                 {
-                    asset.Name = previousName;
-                    asset.ImagePath = previousImageReference;
+                    RollbackConfigurationTransaction(
+                        tx,
+                        "Asset edit",
+                        () =>
+                        {
+                            asset.Name = previousName;
+                            asset.ImagePath = previousImageReference;
+                        });
                     RestoreImageFileSnapshotsSafely(fileSnapshots, "Asset edit");
                     throw;
                 }
@@ -640,6 +641,10 @@ namespace GmodAddonManager.Core.Services
             }
         }
 
+        /// <summary>
+        /// In-memory staged asset image removal. Callers are responsible for persisting
+        /// configuration via SaveConfigurationAsync / SaveConfigurationImmediatelyAsync.
+        /// </summary>
         public void RemoveAssetImage(string assetId)
         {
             ThrowIfProtectedSystemAsset(assetId);
@@ -664,6 +669,7 @@ namespace GmodAddonManager.Core.Services
 
                 var previousPath = asset.ImagePath;
                 asset.ImagePath = null;
+                Interlocked.Increment(ref _configMutationVersion);
                 undoManager.RecordAction(new UndoAction(
                     UndoActionType.AssetImageChanged,
                     $"Removed image from asset '{asset.Name}'")

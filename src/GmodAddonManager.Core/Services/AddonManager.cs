@@ -66,6 +66,10 @@ namespace GmodAddonManager.Core.Services
         
         private readonly System.Threading.Timer _saveDebounceTimer;
         private readonly object _saveLock = new object();
+        private Configuration? _provisionalRollbackBase;
+        private long _provisionalTransactionId;
+        private long _nextTransactionId;
+        private long _configMutationVersion;
         private bool _saveRequested = false;
         private int _saveDebounceMilliseconds = 1000; // デフォルト1秒
         private static readonly TimeSpan DisposeSaveFlushTimeout = TimeSpan.FromSeconds(5);
@@ -751,7 +755,7 @@ namespace GmodAddonManager.Core.Services
             await assetStatesGate.WaitAsync();
             try
             {
-                var rollback = CloneConfiguration(configuration);
+                using var tx = BeginConfigurationTransaction();
                 var previousPendingDownloadCount = PendingDownloadCount;
                 try
                 {
@@ -795,12 +799,12 @@ namespace GmodAddonManager.Core.Services
 
                     if (needsSave)
                     {
-                        await SaveConfigurationImmediatelyAsync();
+                        await SaveConfigurationFromTransactionAsync(tx);
                     }
                 }
                 catch
                 {
-                    RestoreConfigurationSafely(rollback, nameof(EnsureAllAddonsInSubscribeAssetAsync));
+                    RollbackConfigurationTransaction(tx, nameof(EnsureAllAddonsInSubscribeAssetAsync));
                     PendingDownloadCount = previousPendingDownloadCount;
                     throw;
                 }
@@ -940,24 +944,30 @@ namespace GmodAddonManager.Core.Services
                 return (null, "runtime_state_invalid");
             }
 
-            var rollbackConfiguration = CloneConfiguration(configuration);
-            var allowInitialSeed = !configuration.InitialRuntimeImportCompleted;
+            var committedAssets = GetCommittedAssetsSnapshotForRuntime();
             var migrationDesiredStates = configuration.GmodAttributionMigrationPending
                 ? BuildExpectedStatesForAssets(
-                    configuration.Assets
+                    committedAssets
                         .Where(asset => !GmodDisabledAddonReconciliationService
                             .IsProtectedSystemAsset(asset.Id))
                         .ToList(),
                     subscribedIds)
                 : null;
-            var result = gmodDisabledAddonReconciliationService.ReconcileValidObservation(
-                configuration,
-                subscribedIds,
-                runtimeSnapshot.DisabledIds,
-                runtimeSnapshot.ObservedAtUtc,
-                allowInitialSeed,
-                gmodAddonStateStore.NoMountFilePath,
-                migrationDesiredStates);
+            RuntimeObservationRollback observationRollback;
+            GmodDisabledAddonReconciliationResult result;
+            lock (_saveLock)
+            {
+                observationRollback = CaptureRuntimeObservationRollbackLocked(configuration);
+                var allowInitialSeed = !configuration.InitialRuntimeImportCompleted;
+                result = gmodDisabledAddonReconciliationService.ReconcileValidObservation(
+                    configuration,
+                    subscribedIds,
+                    runtimeSnapshot.DisabledIds,
+                    runtimeSnapshot.ObservedAtUtc,
+                    allowInitialSeed,
+                    gmodAddonStateStore.NoMountFilePath,
+                    migrationDesiredStates);
+            }
 
             if (!result.Changed)
             {
@@ -970,7 +980,10 @@ namespace GmodAddonManager.Core.Services
             }
             catch
             {
-                configuration = rollbackConfiguration;
+                lock (_saveLock)
+                {
+                    RestoreRuntimeObservationRollbackLocked(configuration, observationRollback);
+                }
                 throw;
             }
 
@@ -978,8 +991,23 @@ namespace GmodAddonManager.Core.Services
             {
                 if (runtimeApplyAlreadyQueued)
                 {
-                    configuration.PendingGamRuntimeWrite = null;
-                    await SaveConfigurationImmediatelyAsync();
+                    var previousPending = configuration.PendingGamRuntimeWrite;
+                    lock (_saveLock)
+                    {
+                        configuration.PendingGamRuntimeWrite = null;
+                    }
+                    try
+                    {
+                        await SaveConfigurationImmediatelyAsync();
+                    }
+                    catch
+                    {
+                        lock (_saveLock)
+                        {
+                            configuration.PendingGamRuntimeWrite = previousPending;
+                        }
+                        throw;
+                    }
                     recoveredRuntimeApplyOperationId = null;
                 }
                 else
@@ -1187,7 +1215,9 @@ namespace GmodAddonManager.Core.Services
 
         private bool ApplyNewSubscriptionStates(ISet<string> pendingIds, bool allowDeferral)
         {
-            var targetStates = BuildExpectedStatesForAssets(configuration.Assets, pendingIds);
+            var targetStates = BuildExpectedStatesForAssets(
+                GetCommittedAssetsSnapshotForRuntime(),
+                pendingIds);
             if (!ApplyAddonStateStoreBulk(targetStates, allowConflictSupersede: false, out _, allowDeferral, scoped: true))
             {
                 return false;
@@ -1268,7 +1298,10 @@ namespace GmodAddonManager.Core.Services
                 return false;
             }
 
-            configuration.PendingGamRuntimeWrite = null;
+            lock (_saveLock)
+            {
+                configuration.PendingGamRuntimeWrite = null;
+            }
             try
             {
                 await SaveConfigurationImmediatelyAsync();
@@ -1276,7 +1309,10 @@ namespace GmodAddonManager.Core.Services
             }
             catch
             {
-                configuration.PendingGamRuntimeWrite = pending;
+                lock (_saveLock)
+                {
+                    configuration.PendingGamRuntimeWrite = pending;
+                }
                 throw;
             }
         }
@@ -1295,7 +1331,10 @@ namespace GmodAddonManager.Core.Services
                 return false;
             }
 
-            configuration.PendingGamRuntimeWrite = null;
+            lock (_saveLock)
+            {
+                configuration.PendingGamRuntimeWrite = null;
+            }
             try
             {
                 SaveConfigurationImmediatelySynchronously();
@@ -1303,7 +1342,10 @@ namespace GmodAddonManager.Core.Services
             }
             catch
             {
-                configuration.PendingGamRuntimeWrite = pending;
+                lock (_saveLock)
+                {
+                    configuration.PendingGamRuntimeWrite = pending;
+                }
                 throw;
             }
         }

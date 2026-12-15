@@ -144,14 +144,21 @@ namespace GmodAddonManager.Core.Services
                 else
                 {
                     var previous = changed.ToDictionary(pair => pair.Key.Id, pair => pair.Key.State, StringComparer.Ordinal);
+                    using var tx = BeginConfigurationTransaction();
                     foreach (var pair in changed) pair.Key.SetWholeState(pair.Value);
                     try
                     {
-                        await SaveConfigurationImmediatelyAsync();
+                        await SaveConfigurationFromTransactionAsync(tx);
                     }
                     catch
                     {
-                        foreach (var pair in changed) pair.Key.SetWholeState(previous[pair.Key.Id]);
+                        RollbackConfigurationTransaction(
+                            tx,
+                            nameof(ApplyBatchAsync),
+                            () =>
+                            {
+                                foreach (var pair in changed) pair.Key.SetWholeState(previous[pair.Key.Id]);
+                            });
                         throw;
                     }
 
@@ -232,17 +239,17 @@ namespace GmodAddonManager.Core.Services
             {
                 RequireNoActiveTrial();
                 if (expected != null && !expected.Matches(PreviewAssetGroupState(groupId, state))) return false;
-                var rollback = CloneConfiguration(configuration);
+                using var tx = BeginConfigurationTransaction();
                 try
                 {
                     action = assetGroupService.ApplyGroupState(configuration, groupId, state);
                 }
                 catch
                 {
-                    RestoreConfigurationSafely(rollback, "Asset Group state change");
+                    RollbackConfigurationTransaction(tx, "Asset Group state change");
                     throw;
                 }
-                await CommitAssetGroupMutationAsync(action, rollback, "Asset Group state change");
+                await CommitAssetGroupMutationAsync(action, tx, "Asset Group state change");
             }
             finally
             {

@@ -17,7 +17,7 @@ namespace GmodAddonManager.Core.Services
             return Task.CompletedTask;
         }
 
-        public Task<List<WorkshopAddon>> ScanWorkshopFolderAsync(AddonManager manager)
+        public Task<DetachedWorkshopScanResult> ScanWorkshopFolderAsync(AddonManager manager)
         {
             return manager.ScanWorkshopFolderHardAsync();
         }

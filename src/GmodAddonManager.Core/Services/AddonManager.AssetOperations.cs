@@ -19,6 +19,10 @@ namespace GmodAddonManager.Core.Services
 {
     public partial class AddonManager
     {
+        /// <summary>
+        /// In-memory staged asset deletion. Callers are responsible for persisting
+        /// via SaveConfigurationAsync / SaveConfigurationImmediatelyAsync.
+        /// </summary>
         public void DeleteAsset(string assetId)
         {
             if (GmodDisabledAddonReconciliationService.IsProtectedSystemAsset(assetId))
@@ -43,6 +47,7 @@ namespace GmodAddonManager.Core.Services
                     });
 
                     configuration.Assets.Remove(asset);
+                    Interlocked.Increment(ref _configMutationVersion);
                 }
             }
             finally
@@ -79,19 +84,26 @@ namespace GmodAddonManager.Core.Services
                     PreviousAddonStates = new Dictionary<string, AddonState>(asset.AddonStates)
                 };
 
+                using var tx = BeginConfigurationTransaction();
                 configuration.Assets.RemoveAt(assetIndex);
                 try
                 {
-                    await SaveConfigurationImmediatelyAsync();
+                    await SaveConfigurationFromTransactionAsync(tx);
                 }
                 catch
                 {
-                    if (configuration.Assets.All(current => current.Id != asset.Id))
-                    {
-                        configuration.Assets.Insert(
-                            Math.Min(assetIndex, configuration.Assets.Count),
-                            asset);
-                    }
+                    RollbackConfigurationTransaction(
+                        tx,
+                        nameof(DeleteAssetAsync),
+                        () =>
+                        {
+                            if (configuration.Assets.All(current => current.Id != asset.Id))
+                            {
+                                configuration.Assets.Insert(
+                                    Math.Min(assetIndex, configuration.Assets.Count),
+                                    asset);
+                            }
+                        });
                     throw;
                 }
 
@@ -109,7 +121,7 @@ namespace GmodAddonManager.Core.Services
             catch (Exception ex)
             {
                 QueueRuntimeApplyOrRemember("DeleteAssetAsync");
-                errorHandler.HandleError(
+                SafeHandlePostCommitError(
                     ex,
                     "Asset deletion was saved; runtime reconciliation was queued",
                     ErrorSeverity.Warning);
@@ -135,19 +147,26 @@ namespace GmodAddonManager.Core.Services
 
                 var previousCurrentVersion = asset.CurrentVersion;
                 var previousHighestVersion = asset.HighestIssuedVersion;
+                using var tx = BeginConfigurationTransaction();
                 var snapshot = assetVersionService.CreateSnapshot(asset, note);
                 try
                 {
-                    await SaveConfigurationImmediatelyAsync();
+                    await SaveConfigurationFromTransactionAsync(tx);
                 }
                 catch
                 {
-                    asset.VersionHistory.Remove(snapshot);
-                    asset.CurrentVersion = previousCurrentVersion;
-                    if (asset.HighestIssuedVersion == snapshot.Version)
-                    {
-                        asset.HighestIssuedVersion = previousHighestVersion;
-                    }
+                    RollbackConfigurationTransaction(
+                        tx,
+                        nameof(CreateAssetVersionAsync),
+                        () =>
+                        {
+                            asset.VersionHistory.Remove(snapshot);
+                            asset.CurrentVersion = previousCurrentVersion;
+                            if (asset.HighestIssuedVersion == snapshot.Version)
+                            {
+                                asset.HighestIssuedVersion = previousHighestVersion;
+                            }
+                        });
                     throw;
                 }
                 return snapshot;
@@ -180,6 +199,7 @@ namespace GmodAddonManager.Core.Services
 
                 var previousMembership = asset.Addons.ToList();
                 var previousCurrentVersion = asset.CurrentVersion;
+                using var tx = BeginConfigurationTransaction();
                 if (!assetVersionService.RestoreSnapshot(asset, version))
                 {
                     return false;
@@ -197,12 +217,18 @@ namespace GmodAddonManager.Core.Services
 
                 try
                 {
-                    await SaveConfigurationImmediatelyAsync();
+                    await SaveConfigurationFromTransactionAsync(tx);
                 }
                 catch
                 {
-                    asset.Addons = previousMembership;
-                    asset.CurrentVersion = previousCurrentVersion;
+                    RollbackConfigurationTransaction(
+                        tx,
+                        nameof(RestoreAssetVersionAsync),
+                        () =>
+                        {
+                            asset.Addons = previousMembership;
+                            asset.CurrentVersion = previousCurrentVersion;
+                        });
                     throw;
                 }
 
@@ -220,7 +246,7 @@ namespace GmodAddonManager.Core.Services
             catch (Exception ex)
             {
                 QueueRuntimeApplyOrRemember("RestoreAssetVersionAsync");
-                errorHandler.HandleError(
+                SafeHandlePostCommitError(
                     ex,
                     "Version restore was saved; runtime reconciliation was queued",
                     ErrorSeverity.Warning);
@@ -250,6 +276,7 @@ namespace GmodAddonManager.Core.Services
 
                 var snapshotIndex = asset.VersionHistory.IndexOf(snapshot);
                 var previousCurrentVersion = asset.CurrentVersion;
+                using var tx = BeginConfigurationTransaction();
                 if (!assetVersionService.DeleteSnapshot(asset, version))
                 {
                     return false;
@@ -257,14 +284,20 @@ namespace GmodAddonManager.Core.Services
 
                 try
                 {
-                    await SaveConfigurationImmediatelyAsync();
+                    await SaveConfigurationFromTransactionAsync(tx);
                 }
                 catch
                 {
-                    asset.VersionHistory.Insert(
-                        Math.Min(snapshotIndex, asset.VersionHistory.Count),
-                        snapshot);
-                    asset.CurrentVersion = previousCurrentVersion;
+                    RollbackConfigurationTransaction(
+                        tx,
+                        nameof(DeleteAssetVersionAsync),
+                        () =>
+                        {
+                            asset.VersionHistory.Insert(
+                                Math.Min(snapshotIndex, asset.VersionHistory.Count),
+                                snapshot);
+                            asset.CurrentVersion = previousCurrentVersion;
+                        });
                     throw;
                 }
                 return true;
@@ -295,17 +328,24 @@ namespace GmodAddonManager.Core.Services
 
                 var previousHistory = asset.VersionHistory.ToList();
                 var previousCurrentVersion = asset.CurrentVersion;
+                using var tx = BeginConfigurationTransaction();
                 var removed = assetVersionService.ClearHistory(asset);
                 if (removed > 0)
                 {
                     try
                     {
-                        await SaveConfigurationImmediatelyAsync();
+                        await SaveConfigurationFromTransactionAsync(tx);
                     }
                     catch
                     {
-                        asset.VersionHistory = previousHistory;
-                        asset.CurrentVersion = previousCurrentVersion;
+                        RollbackConfigurationTransaction(
+                            tx,
+                            nameof(ClearAssetVersionHistoryAsync),
+                            () =>
+                            {
+                                asset.VersionHistory = previousHistory;
+                                asset.CurrentVersion = previousCurrentVersion;
+                            });
                         throw;
                     }
                 }
@@ -367,7 +407,7 @@ namespace GmodAddonManager.Core.Services
                         : null;
                     var addonName = addonInfo?.Title ?? addedAddonId;
 
-                    var rollback = CloneConfiguration(configuration);
+                    using var tx = BeginConfigurationTransaction();
                     var undoAction = new UndoAction(
                         UndoActionType.AddonAddedToAsset,
                         $"Added '{addonName}' to asset '{asset.Name}'")
@@ -420,11 +460,11 @@ namespace GmodAddonManager.Core.Services
                         }
 
                         asset.AddAddon(addedAddonId, state);
-                        SaveConfigurationImmediatelySynchronously();
+                        SaveConfigurationFromTransactionSynchronously(tx);
                     }
                     catch
                     {
-                        RestoreConfigurationSafely(rollback, nameof(AddAddonToAsset));
+                        RollbackConfigurationTransaction(tx, nameof(AddAddonToAsset));
                         throw;
                     }
 
@@ -547,6 +587,7 @@ namespace GmodAddonManager.Core.Services
 
                 var originalAddons = asset.Addons.ToList();
                 var originalAddonStates = new Dictionary<string, AddonState>(asset.AddonStates);
+                using var tx = BeginConfigurationTransaction();
                 try
                 {
                     foreach (var id in addedAddonIds)
@@ -554,12 +595,18 @@ namespace GmodAddonManager.Core.Services
                         asset.AddAddon(id, state);
                     }
 
-                    await Task.Run(SaveConfigurationImmediatelyAsync);
+                    await Task.Run(() => SaveConfigurationFromTransactionAsync(tx));
                 }
                 catch
                 {
-                    asset.Addons = originalAddons;
-                    asset.AddonStates = originalAddonStates;
+                    RollbackConfigurationTransaction(
+                        tx,
+                        nameof(AddAddonsToAssetBatchAsync),
+                        () =>
+                        {
+                            asset.Addons = originalAddons;
+                            asset.AddonStates = originalAddonStates;
+                        });
                     throw;
                 }
 
@@ -573,10 +620,10 @@ namespace GmodAddonManager.Core.Services
             if (progress != null)
             {
                 var total = addedAddonIds.Count;
-                progress.Report((0, total));
+                ReportProgressBestEffort(progress, (0, total), nameof(AddAddonsToAssetBatchAsync));
                 for (var current = 1; current <= total; current++)
                 {
-                    progress.Report((current, total));
+                    ReportProgressBestEffort(progress, (current, total), nameof(AddAddonsToAssetBatchAsync));
                 }
             }
 
@@ -587,7 +634,7 @@ namespace GmodAddonManager.Core.Services
             catch (Exception ex)
             {
                 QueueRuntimeApplyOrRemember("AddAddonsToAsset");
-                errorHandler.HandleError(
+                SafeHandlePostCommitError(
                     ex,
                     "Asset membership was saved; runtime reconciliation was queued",
                     ErrorSeverity.Warning);
@@ -738,6 +785,7 @@ namespace GmodAddonManager.Core.Services
                     PreviousAddonStates = previousStates
                 };
 
+                using var tx = BeginConfigurationTransaction();
                 try
                 {
                     foreach (var addonId in normalizedAddonIds)
@@ -748,13 +796,19 @@ namespace GmodAddonManager.Core.Services
                         }
                     }
 
-                    SaveConfigurationImmediatelySynchronously();
+                    SaveConfigurationFromTransactionSynchronously(tx);
                     undoManager.RecordAction(undoAction);
                 }
                 catch (Exception ex)
                 {
-                    asset.Addons = originalAddons;
-                    asset.AddonStates = originalAddonStates;
+                    RollbackConfigurationTransaction(
+                        tx,
+                        nameof(RemoveAddonsFromAssetBatch),
+                        () =>
+                        {
+                            asset.Addons = originalAddons;
+                            asset.AddonStates = originalAddonStates;
+                        });
                     stopwatch.Stop();
                     var afterSnapshot = CaptureState();
                     var afterHash = ComputeStateHash(afterSnapshot);
@@ -785,10 +839,10 @@ namespace GmodAddonManager.Core.Services
 
             if (progress != null && progressTotal > 0)
             {
-                progress.Report((0, progressTotal));
+                ReportProgressBestEffort(progress, (0, progressTotal), nameof(RemoveAddonsFromAssetBatch));
                 for (var current = 1; current <= progressTotal; current++)
                 {
-                    progress.Report((current, progressTotal));
+                    ReportProgressBestEffort(progress, (current, progressTotal), nameof(RemoveAddonsFromAssetBatch));
                 }
             }
 
@@ -799,7 +853,7 @@ namespace GmodAddonManager.Core.Services
             catch (Exception ex)
             {
                 QueueRuntimeApplyOrRemember("RemoveAddonsFromAssetBatch");
-                errorHandler.HandleError(
+                SafeHandlePostCommitError(
                     ex,
                     "Asset membership was saved; runtime reconciliation was queued",
                     ErrorSeverity.Warning);
@@ -860,6 +914,7 @@ namespace GmodAddonManager.Core.Services
                     NewAddonState = AddonState.Enabled
                 };
 
+                using var tx = BeginConfigurationTransaction();
                 try
                 {
                     asset.Enabled = true;
@@ -871,12 +926,18 @@ namespace GmodAddonManager.Core.Services
                         }
                     }
 
-                    await SaveConfigurationImmediatelyAsync();
+                    await SaveConfigurationFromTransactionAsync(tx);
                 }
                 catch
                 {
-                    asset.Enabled = previousEnabled;
-                    asset.AddonStates = previousRawAddonStates;
+                    RollbackConfigurationTransaction(
+                        tx,
+                        nameof(EnableAssetAsync),
+                        () =>
+                        {
+                            asset.Enabled = previousEnabled;
+                            asset.AddonStates = previousRawAddonStates;
+                        });
                     throw;
                 }
 
@@ -929,6 +990,7 @@ namespace GmodAddonManager.Core.Services
                     NewAddonState = AddonState.Disabled
                 };
 
+                using var tx = BeginConfigurationTransaction();
                 try
                 {
                     asset.Enabled = true;
@@ -940,12 +1002,18 @@ namespace GmodAddonManager.Core.Services
                         }
                     }
 
-                    await SaveConfigurationImmediatelyAsync();
+                    await SaveConfigurationFromTransactionAsync(tx);
                 }
                 catch
                 {
-                    asset.Enabled = previousEnabled;
-                    asset.AddonStates = previousRawAddonStates;
+                    RollbackConfigurationTransaction(
+                        tx,
+                        nameof(DisableAssetAsync),
+                        () =>
+                        {
+                            asset.Enabled = previousEnabled;
+                            asset.AddonStates = previousRawAddonStates;
+                        });
                     throw;
                 }
 
@@ -995,18 +1063,27 @@ namespace GmodAddonManager.Core.Services
                     NewAddonState = asset.DefaultAddonState
                 };
 
-                asset.Enabled = enabled;
                 if (updateAddonStates)
                 {
+                    using var tx = BeginConfigurationTransaction();
+                    asset.Enabled = enabled;
                     try
                     {
-                        await SaveConfigurationImmediatelyAsync();
+                        await SaveConfigurationFromTransactionAsync(tx);
                     }
                     catch
                     {
-                        asset.Enabled = previousEnabled;
+                        RollbackConfigurationTransaction(
+                            tx,
+                            nameof(SetAssetEnabledAsync),
+                            () => asset.Enabled = previousEnabled);
                         throw;
                     }
+                }
+                else
+                {
+                    asset.Enabled = enabled;
+                    Interlocked.Increment(ref _configMutationVersion);
                 }
 
                 undoManager.RecordAction(undoAction);
@@ -1089,20 +1166,27 @@ namespace GmodAddonManager.Core.Services
                     NewAddonState = newDefaultState
                 };
 
+                using var tx = BeginConfigurationTransaction();
                 asset.SetWholeState(newDefaultState);
 
                 try
                 {
-                    await SaveConfigurationImmediatelyAsync();
+                    await SaveConfigurationFromTransactionAsync(tx);
                 }
                 catch
                 {
-                    asset.State = previousState;
-                    asset.AddonStates.Clear();
-                    foreach (var pair in previousRawAddonStates)
-                    {
-                        asset.AddonStates[pair.Key] = pair.Value;
-                    }
+                    RollbackConfigurationTransaction(
+                        tx,
+                        nameof(ApplyAssetDefaultStateAsync),
+                        () =>
+                        {
+                            asset.State = previousState;
+                            asset.AddonStates.Clear();
+                            foreach (var pair in previousRawAddonStates)
+                            {
+                                asset.AddonStates[pair.Key] = pair.Value;
+                            }
+                        });
                     throw;
                 }
 
@@ -1120,7 +1204,7 @@ namespace GmodAddonManager.Core.Services
             catch (Exception ex)
             {
                 QueueRuntimeApplyOrRemember("ApplyAssetDefaultStateAsync");
-                errorHandler.HandleError(
+                SafeHandlePostCommitError(
                     ex,
                     "Asset state was saved; runtime reconciliation was queued",
                     ErrorSeverity.Warning);
@@ -1208,12 +1292,38 @@ namespace GmodAddonManager.Core.Services
                     return result;
                 }
 
+                var previousEnabledStates = configuration.Assets.ToDictionary(
+                    item => item.Id,
+                    item => item.Enabled,
+                    StringComparer.Ordinal);
+                using var tx = BeginConfigurationTransaction();
                 foreach (var item in configuration.Assets)
                 {
                     item.Enabled = item.Id == assetId;
                 }
 
                 asset.Enabled = true;
+                try
+                {
+                    await SaveConfigurationFromTransactionAsync(tx);
+                }
+                catch
+                {
+                    RollbackConfigurationTransaction(
+                        tx,
+                        nameof(ApplyAssetExclusiveAsync),
+                        () =>
+                        {
+                            foreach (var item in configuration.Assets)
+                            {
+                                if (previousEnabledStates.TryGetValue(item.Id, out var wasEnabled))
+                                {
+                                    item.Enabled = wasEnabled;
+                                }
+                            }
+                        });
+                    throw;
+                }
             }
             finally
             {
@@ -1230,7 +1340,6 @@ namespace GmodAddonManager.Core.Services
             try
             {
                 matchResult = await UpdateAddonStatesInternalAsync(logEvents: true, parentOperationId: operationId, progress: progress);
-                await SaveConfigurationAsync();
 
                 result.Success = matchResult.Succeeded;
                 afterSnapshot = matchResult.Snapshot;
