@@ -52,7 +52,11 @@ public sealed class AddonItemViewModel : ViewModelBase, IDisposable
     private AddonSortMode sortPresentationMode = AddonSortMode.RecentlySubscribed;
     private readonly SemaphoreSlim detailsLoadGate = new(1, 1);
     private CancellationTokenSource? thumbnailLoadCts;
+    private readonly object thumbnailLoadLock = new object();
     private int thumbnailLoadGeneration;
+    private string? activeThumbnailLoadUrl;
+    private int activeThumbnailLoadGeneration;
+    private Task? activeThumbnailLoadTask;
     private volatile bool disposed;
 
     private static readonly IReadOnlyDictionary<string, string> TypeKeyMap =
@@ -1268,7 +1272,8 @@ public sealed class AddonItemViewModel : ViewModelBase, IDisposable
 
         try
         {
-            await LoadThumbnailUrlAsync(allowRemote, cancellationToken);
+            var startGeneration = Volatile.Read(ref thumbnailLoadGeneration);
+            await LoadThumbnailUrlAsync(allowRemote, startGeneration, cancellationToken);
         }
         catch (OperationCanceledException)
         {
@@ -1282,6 +1287,7 @@ public sealed class AddonItemViewModel : ViewModelBase, IDisposable
     
     private async Task LoadThumbnailUrlAsync(
         bool allowRemote,
+        int startGeneration,
         CancellationToken cancellationToken)
     {
         try
@@ -1289,10 +1295,13 @@ public sealed class AddonItemViewModel : ViewModelBase, IDisposable
             cancellationToken.ThrowIfCancellationRequested();
             if (!string.IsNullOrWhiteSpace(ThumbnailPath) && File.Exists(ThumbnailPath))
             {
-                await SetThumbnailSourceAsync(
+                var applied = await SetThumbnailSourceAsync(
                     new Uri(ThumbnailPath).AbsoluteUri,
                     cancellationToken);
-                IsThumbnailLoading = false;
+                if (applied)
+                {
+                    IsThumbnailLoading = false;
+                }
                 return;
             }
 
@@ -1305,10 +1314,13 @@ public sealed class AddonItemViewModel : ViewModelBase, IDisposable
                     if (File.Exists(jpgPath))
                     {
                         // file://スキームで設定（gmpublisherと同じ）
-                        await SetThumbnailSourceAsync(
+                        var applied = await SetThumbnailSourceAsync(
                             new Uri(jpgPath).AbsoluteUri,
                             cancellationToken);
-                        IsThumbnailLoading = false;
+                        if (applied)
+                        {
+                            IsThumbnailLoading = false;
+                        }
                         return;
                     }
                     
@@ -1316,10 +1328,13 @@ public sealed class AddonItemViewModel : ViewModelBase, IDisposable
                     var pngPath = Path.Combine(FolderPath, "addon.png");
                     if (File.Exists(pngPath))
                     {
-                        await SetThumbnailSourceAsync(
+                        var applied = await SetThumbnailSourceAsync(
                             new Uri(pngPath).AbsoluteUri,
                             cancellationToken);
-                        IsThumbnailLoading = false;
+                        if (applied)
+                        {
+                            IsThumbnailLoading = false;
+                        }
                         return;
                     }
                 }
@@ -1340,10 +1355,13 @@ public sealed class AddonItemViewModel : ViewModelBase, IDisposable
                         var iconPath = await iconResolver.GetIconAsync(workshopId);
                         if (!string.IsNullOrWhiteSpace(iconPath) && File.Exists(iconPath))
                         {
-                            await SetThumbnailSourceAsync(
+                            var applied = await SetThumbnailSourceAsync(
                                 new Uri(iconPath).AbsoluteUri,
                                 cancellationToken);
-                            IsThumbnailLoading = false;
+                            if (applied)
+                            {
+                                IsThumbnailLoading = false;
+                            }
                             return;
                         }
                     }
@@ -1360,16 +1378,22 @@ public sealed class AddonItemViewModel : ViewModelBase, IDisposable
 
             if (!allowRemote)
             {
-                IsThumbnailLoading = false;
+                if (Volatile.Read(ref thumbnailLoadGeneration) == startGeneration)
+                {
+                    IsThumbnailLoading = false;
+                }
                 return;
             }
 
             if (!string.IsNullOrWhiteSpace(addon.ThumbnailUrl))
             {
-                await SetThumbnailSourceAsync(
+                var applied = await SetThumbnailSourceAsync(
                     addon.ThumbnailUrl,
                     cancellationToken);
-                IsThumbnailLoading = false;
+                if (applied)
+                {
+                    IsThumbnailLoading = false;
+                }
                 return;
             }
             
@@ -1388,10 +1412,13 @@ public sealed class AddonItemViewModel : ViewModelBase, IDisposable
                             if (!string.IsNullOrEmpty(details.PreviewUrl))
                             {
                                 // CDN直リンクを設定（gmpublisherと同じ）
-                                await SetThumbnailSourceAsync(
+                                var applied = await SetThumbnailSourceAsync(
                                     details.PreviewUrl,
                                     cancellationToken);
-                                IsThumbnailLoading = false;
+                                if (applied)
+                                {
+                                    IsThumbnailLoading = false;
+                                }
                                 return;
                             }
                         }
@@ -1409,7 +1436,10 @@ public sealed class AddonItemViewModel : ViewModelBase, IDisposable
             
             // 画像なし
             await SetThumbnailSourceAsync(null, cancellationToken);
-            IsThumbnailLoading = false;
+            if (Volatile.Read(ref thumbnailLoadGeneration) == startGeneration)
+            {
+                IsThumbnailLoading = false;
+            }
         }
         catch (OperationCanceledException)
         {
@@ -1420,11 +1450,14 @@ public sealed class AddonItemViewModel : ViewModelBase, IDisposable
             SafeFileLogger.TryLogException("AddonItemViewModel.LoadThumbnailUrlAsync", ex);
             // エラー時は画像なし
             await SetThumbnailSourceAsync(null, CancellationToken.None);
-            IsThumbnailLoading = false;
+            if (Volatile.Read(ref thumbnailLoadGeneration) == startGeneration)
+            {
+                IsThumbnailLoading = false;
+            }
         }
     }
 
-    private async Task SetThumbnailSourceAsync(
+    private async Task<bool> SetThumbnailSourceAsync(
         string? source,
         CancellationToken cancellationToken)
     {
@@ -1432,10 +1465,10 @@ public sealed class AddonItemViewModel : ViewModelBase, IDisposable
         if (string.IsNullOrWhiteSpace(source))
         {
             CancelThumbnailLoad();
-            return;
+            return true;
         }
 
-        await LoadBitmapFromUrlAsync(source, cancellationToken);
+        return await LoadBitmapFromUrlAsync(source, cancellationToken);
     }
 
     public bool MatchesFilter(string filter)
@@ -1603,21 +1636,72 @@ public sealed class AddonItemViewModel : ViewModelBase, IDisposable
             "AddonDetails");
     }
     
-    private async Task LoadBitmapFromUrlAsync(
+    private async Task<bool> LoadBitmapFromUrlAsync(
         string url,
         CancellationToken cancellationToken)
     {
-        var loadGeneration = Interlocked.Increment(ref thumbnailLoadGeneration);
-        var loadCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-        var loadToken = loadCts.Token;
-        var previousLoad = Interlocked.Exchange(ref thumbnailLoadCts, loadCts);
+        Task? existingTask = null;
+        int existingGeneration = 0;
+        TaskCompletionSource<bool>? ownLoadCompletion = null;
+        int loadGeneration = 0;
+        CancellationTokenSource? loadCts = null;
+
+        lock (thumbnailLoadLock)
+        {
+            if (disposed)
+            {
+                return false;
+            }
+
+            // If an identical URL decode is already in flight for the current generation,
+            // join it instead of canceling and restarting the same decode.
+            if (activeThumbnailLoadTask != null &&
+                !activeThumbnailLoadTask.IsCompleted &&
+                string.Equals(activeThumbnailLoadUrl, url, StringComparison.Ordinal) &&
+                activeThumbnailLoadGeneration == Volatile.Read(ref thumbnailLoadGeneration))
+            {
+                existingTask = activeThumbnailLoadTask;
+                existingGeneration = activeThumbnailLoadGeneration;
+            }
+            else
+            {
+                loadGeneration = Interlocked.Increment(ref thumbnailLoadGeneration);
+                loadCts = new CancellationTokenSource();
+                ownLoadCompletion = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+                activeThumbnailLoadUrl = url;
+                activeThumbnailLoadGeneration = loadGeneration;
+                activeThumbnailLoadTask = ownLoadCompletion.Task;
+            }
+        }
+
+        if (existingTask != null)
+        {
+            await existingTask.WaitAsync(cancellationToken);
+            return !disposed && existingGeneration == Volatile.Read(ref thumbnailLoadGeneration);
+        }
+
+        var previousLoad = Interlocked.Exchange(ref thumbnailLoadCts, loadCts!);
         CancelAndDispose(previousLoad);
+
+        using var callerRegistration = cancellationToken.Register(static state =>
+        {
+            try
+            {
+                ((CancellationTokenSource)state!).Cancel();
+            }
+            catch (ObjectDisposedException)
+            {
+            }
+        }, loadCts);
+
+        var loadToken = loadCts!.Token;
+        var applied = false;
 
         try
         {
             if (disposed)
             {
-                return;
+                return false;
             }
 
             if (!Uri.TryCreate(url, UriKind.Absolute, out var uri))
@@ -1628,7 +1712,7 @@ public sealed class AddonItemViewModel : ViewModelBase, IDisposable
                 }
                 else
                 {
-                    return;
+                    return false;
                 }
             }
 
@@ -1639,7 +1723,7 @@ public sealed class AddonItemViewModel : ViewModelBase, IDisposable
                     loadGeneration != Volatile.Read(ref thumbnailLoadGeneration))
                 {
                     bitmap.Dispose();
-                    return;
+                    return false;
                 }
 
                 await Dispatcher.UIThread.InvokeAsync(() =>
@@ -1652,19 +1736,43 @@ public sealed class AddonItemViewModel : ViewModelBase, IDisposable
                     }
 
                     ThumbnailBitmap = bitmap;
+                    applied = true;
                 });
             }
+            else
+            {
+                applied = !disposed && loadGeneration == Volatile.Read(ref thumbnailLoadGeneration);
+            }
+
+            return applied;
         }
         catch (OperationCanceledException) when (loadToken.IsCancellationRequested)
         {
-            throw;
+            if (cancellationToken.IsCancellationRequested)
+            {
+                throw;
+            }
+            return false;
         }
         catch (Exception ex)
         {
             SafeFileLogger.TryLogException($"AddonItemViewModel.LoadBitmapFromUrlAsync(AddonId={AddonId})", ex);
+            return false;
         }
         finally
         {
+            lock (thumbnailLoadLock)
+            {
+                if (activeThumbnailLoadGeneration == loadGeneration)
+                {
+                    activeThumbnailLoadTask = null;
+                    activeThumbnailLoadUrl = null;
+                    activeThumbnailLoadGeneration = 0;
+                }
+            }
+
+            ownLoadCompletion?.TrySetResult(applied);
+
             if (ReferenceEquals(
                     Interlocked.CompareExchange(ref thumbnailLoadCts, null, loadCts),
                     loadCts))
@@ -1684,7 +1792,13 @@ public sealed class AddonItemViewModel : ViewModelBase, IDisposable
         // Invalidate an in-flight decode before releasing the realized card.
         // Otherwise a late completion can repopulate an off-screen item and keep
         // hundreds of full-size bitmaps alive while the user scrolls.
-        Interlocked.Increment(ref thumbnailLoadGeneration);
+        lock (thumbnailLoadLock)
+        {
+            Interlocked.Increment(ref thumbnailLoadGeneration);
+            activeThumbnailLoadTask = null;
+            activeThumbnailLoadUrl = null;
+            activeThumbnailLoadGeneration = 0;
+        }
         CancelThumbnailLoad();
         ThumbnailBitmap = null;
         IsThumbnailLoading = true;

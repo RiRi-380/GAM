@@ -17,7 +17,7 @@
         <!-- アイテムテンプレート -->
         <DataTemplate x:Key="AddonItemTemplate" x:DataType="vm:AddonItemViewModel">
             <Border Width="200" 
-                    Height="220" 
+                    Height="264" 
                     Margin="8"
                     Padding="10"
                     Background="#1F1F1F"
@@ -73,12 +73,12 @@
                         <RowDefinition Height="Auto"/>
                     </Grid.RowDefinitions>
                     
-                    <!-- サムネイル -->
+                    <!-- サムネイル（Workshop 1:1 正方形サムネイルをクロップせず全幅表示） -->
                     <Border Grid.Row="0" 
                             HorizontalAlignment="Stretch"
-                            Height="132" 
+                            Height="174" 
                             CornerRadius="8"
-                            Margin="0,0,0,5"
+                            Margin="0,0,0,6"
                             ClipToBounds="True">
                         <Border.Background>
                             <LinearGradientBrush StartPoint="0,0" EndPoint="1,1">
@@ -198,7 +198,7 @@
                           MinColumnSpacing="10"
                           MinRowSpacing="10"
                           MinItemWidth="200"
-                          MinItemHeight="220"
+                          MinItemHeight="264"
                           ItemsJustification="Start"
                           ItemsStretch="None"/>
     </UserControl.Resources>

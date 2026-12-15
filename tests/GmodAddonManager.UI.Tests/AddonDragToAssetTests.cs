@@ -340,7 +340,11 @@ public sealed class AddonDragToAssetTests : IDisposable
             var view = window.FindControl<AddonGridView>("AddonGridControl")!;
             var scroller = view.FindControl<ScrollViewer>("AddonScrollViewer")!;
             window.UpdateLayout();
-            scroller.Offset = new Vector(0, 450);
+            // Scroll so a realized card is partially clipped at the top edge while its center stays inside the viewport.
+            var firstRowHeight = view.GetVisualDescendants().OfType<Border>()
+                .First(border => border.Classes.Contains("addonCard") && border.IsEffectivelyVisible)
+                .Bounds.Height;
+            scroller.Offset = new Vector(0, firstRowHeight + 80);
             window.UpdateLayout();
             Assert.True(scroller.Offset.Y > 0);
 
