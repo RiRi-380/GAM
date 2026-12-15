@@ -256,18 +256,40 @@ public partial class AssetGroupEditDialog : Window
                 : 0L);
 
         GroupPathText.Text = BuildGroupPath(configuration, sourceGroup.Id);
-        DirectContentsText.Text = L.Format(
+        DirectContentsText.Text = FormatGroupContentsSummary(
             "AssetGroup.DirectContentsSummary",
             directAssets,
             directGroups);
-        RecursiveContentsText.Text = L.Format(
+        RecursiveContentsText.Text = FormatGroupContentsSummary(
             "AssetGroup.RecursiveContentsSummary",
             recursiveAssets.Count,
             recursiveGroups);
-        AddonSummaryText.Text = L.Format(
-            "AssetGroup.AddonSummary",
+        AddonSummaryText.Text = FormatGroupAddonSummary(
             addonIds.Count,
             FormatFileSize(totalSize));
+    }
+
+    private static string FormatGroupContentsSummary(string key, int assetCount, int groupCount)
+    {
+        if (LocalizationManager.Instance.CurrentLanguage.StartsWith("en", StringComparison.OrdinalIgnoreCase))
+        {
+            var assetNoun = assetCount == 1 ? "asset" : "assets";
+            var groupNoun = groupCount == 1 ? "group" : "groups";
+            return $"{assetCount} {assetNoun} · {groupCount} {groupNoun}";
+        }
+
+        return L.Format(key, assetCount, groupCount);
+    }
+
+    private static string FormatGroupAddonSummary(int addonCount, string formattedSize)
+    {
+        if (LocalizationManager.Instance.CurrentLanguage.StartsWith("en", StringComparison.OrdinalIgnoreCase))
+        {
+            var addonNoun = addonCount == 1 ? "unique addon" : "unique addons";
+            return $"{addonCount} {addonNoun} · {formattedSize}";
+        }
+
+        return L.Format("AssetGroup.AddonSummary", addonCount, formattedSize);
     }
 
     private static HashSet<string> GetPendingSubtreeGroupIds(

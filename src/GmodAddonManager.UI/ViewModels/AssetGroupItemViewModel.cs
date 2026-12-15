@@ -79,11 +79,14 @@ public sealed class AssetGroupItemViewModel : ViewModelBase, IDisposable
     public long RecursiveAddonSize => recursiveAddonSize;
     public string RecursiveAddonSizeDisplay => FormatFileSize(RecursiveAddonSize);
     public string GroupPath => groupPath;
-    public string AddonCountDisplay => L.Format(
-        "AssetGroup.CardSummary",
-        DirectAssetCount,
-        DirectGroupCount,
-        RecursiveAddonCount);
+    public string AddonCountDisplay =>
+        LocalizationManager.Instance.CurrentLanguage.StartsWith("en", StringComparison.OrdinalIgnoreCase)
+            ? $"{DirectAssetCount} direct {(DirectAssetCount == 1 ? "asset" : "assets")} · {DirectGroupCount} direct {(DirectGroupCount == 1 ? "group" : "groups")} · {RecursiveAddonCount} unique {(RecursiveAddonCount == 1 ? "addon" : "addons")}"
+            : L.Format(
+                "AssetGroup.CardSummary",
+                DirectAssetCount,
+                DirectGroupCount,
+                RecursiveAddonCount);
     public string GroupBadgeTooltip => L.Get("AssetGroup.BadgeTooltip");
     public string DetailsTooltip => L.Get("AssetGroup.DetailsAndStructureTooltip");
     public bool IsSmart => false;

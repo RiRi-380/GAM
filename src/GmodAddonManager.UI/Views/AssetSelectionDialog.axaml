@@ -19,7 +19,7 @@
         WindowStartupLocation="CenterOwner">
 
     <Grid Margin="12"
-          RowDefinitions="Auto,Auto,*,Auto"
+          RowDefinitions="Auto,Auto,*,Auto,Auto"
           RowSpacing="10">
         <TextBlock Grid.Row="0"
                    Text="{loc:Localize AssetSelection.SelectPrompt}"
@@ -92,7 +92,6 @@
                                 </Button>
                                 <TextBlock Text="{Binding Name}"
                                            IsVisible="{Binding IsCurrent}"
-                                           MaxWidth="180"
                                            FontSize="15"
                                            FontWeight="Bold"
                                            MaxLines="1"
@@ -119,8 +118,6 @@
                     <ListBox.ItemTemplate>
                         <DataTemplate x:DataType="vm:AssetListEntryViewModel">
                             <Border Padding="10,8"
-                                    Background="Transparent"
-                                    BorderBrush="Transparent"
                                     BorderThickness="1"
                                     Classes="targetEntry"
                                     Classes.group="{Binding IsGroup}"
@@ -128,6 +125,10 @@
                                     DoubleTapped="OnEntryDoubleTapped"
                                     ToolTip.Tip="{Binding Name}">
                                 <Border.Styles>
+                                    <Style Selector="Border.targetEntry">
+                                        <Setter Property="Background" Value="Transparent"/>
+                                        <Setter Property="BorderBrush" Value="Transparent"/>
+                                    </Style>
                                     <Style Selector="Border.targetEntry.group">
                                         <Setter Property="Background" Value="#202A34"/>
                                     </Style>
@@ -292,7 +293,14 @@
             </Grid>
         </Border>
 
-        <Grid Grid.Row="3"
+        <TextBlock x:Name="CreateAssetErrorText"
+                   Grid.Row="3"
+                   Foreground="#EF6C6C"
+                   FontSize="11"
+                   TextWrapping="Wrap"
+                   IsVisible="False"/>
+
+        <Grid Grid.Row="4"
               ColumnDefinitions="Auto,*,Auto,Auto"
               ColumnSpacing="10">
             <Button Name="CreateAssetButton"
@@ -300,20 +308,17 @@
                     Content="{loc:Localize AssetList.CreateNew}"
                     Height="34"
                     Padding="12,4"
+                    HorizontalContentAlignment="Center"
+                    VerticalContentAlignment="Center"
                     Click="OnCreateAssetClick"
                     IsVisible="False"/>
-            <TextBlock x:Name="CreateAssetErrorText"
-                       Grid.Column="1"
-                       Foreground="#EF6C6C"
-                       FontSize="11"
-                       TextWrapping="Wrap"
-                       VerticalAlignment="Center"
-                       IsVisible="False"/>
             <Button Name="CancelButton"
                     Grid.Column="2"
                     Content="{loc:Localize Dialog.Cancel}"
                     Width="100"
                     Height="34"
+                    HorizontalContentAlignment="Center"
+                    VerticalContentAlignment="Center"
                     IsCancel="True"
                     Click="OnCancelClick"/>
             <Button Name="OkButton"
@@ -321,6 +326,8 @@
                     Content="{loc:Localize Dialog.Add}"
                     Width="100"
                     Height="34"
+                    HorizontalContentAlignment="Center"
+                    VerticalContentAlignment="Center"
                     IsDefault="True"
                     IsEnabled="False"
                     Click="OnOkClick"

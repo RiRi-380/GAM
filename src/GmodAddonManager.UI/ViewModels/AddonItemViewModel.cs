@@ -787,11 +787,19 @@ public sealed class AddonItemViewModel : ViewModelBase, IDisposable
                     japanese ? "Subscribeが有効" : "Enabled by Subscribe",
                 AddonStateResolutionReason.Enabled when resolvedState.EnabledBySubscribe =>
                     FormatSourceReason(
-                        japanese ? "SubscribeとAssetが有効" : "Enabled by Subscribe and assets",
+                        japanese
+                            ? "Subscribeとアセットが有効"
+                            : resolvedState.EnabledByAssets.Count == 1
+                                ? "Enabled by Subscribe and asset"
+                                : "Enabled by Subscribe and assets",
                         resolvedState.EnabledByAssets),
                 AddonStateResolutionReason.Enabled =>
                     FormatSourceReason(
-                        japanese ? "Assetが有効" : "Enabled by assets",
+                        japanese
+                            ? "アセットが有効"
+                            : resolvedState.EnabledByAssets.Count == 1
+                                ? "Enabled by asset"
+                                : "Enabled by assets",
                         resolvedState.EnabledByAssets),
                 _ => japanese ? "有効な構成がありません" : "No enabled source"
             };

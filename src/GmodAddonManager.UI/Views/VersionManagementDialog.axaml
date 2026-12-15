@@ -11,6 +11,13 @@
         CanResize="True"
         MinWidth="520"
         MinHeight="360">
+
+    <Window.Styles>
+        <Style Selector="Button">
+            <Setter Property="HorizontalContentAlignment" Value="Center"/>
+            <Setter Property="VerticalContentAlignment" Value="Center"/>
+        </Style>
+    </Window.Styles>
     
     <Grid>
         <Grid.RowDefinitions>
@@ -26,8 +33,6 @@
         <Grid Grid.RowSpan="2" Grid.Column="0" Background="#1E1E1E">
             <Grid.RowDefinitions>
                 <RowDefinition Height="Auto"/>
-                <RowDefinition Height="Auto"/>
-                <RowDefinition Height="Auto"/>
                 <RowDefinition Height="*"/>
                 <RowDefinition Height="Auto"/>
             </Grid.RowDefinitions>
@@ -35,143 +40,154 @@
             <!-- ヘッダー -->
             <Border Grid.Row="0" 
                     Background="#2D2D30"
-                    Padding="15">
+                    MinHeight="72"
+                    Padding="15,12">
                 <TextBlock FontSize="16"
                            FontWeight="Bold"
+                           VerticalAlignment="Center"
                            Text="{Binding AssetTitle}"
                            MaxLines="1"
                            TextTrimming="CharacterEllipsis"
                            ToolTip.Tip="{Binding AssetTitle}"/>
             </Border>
             
-            <!-- アクションボタン -->
-            <StackPanel Grid.Row="1" 
-                        Margin="15">
-                <Button Content="{loc:Localize VersionManagement.CreateNewVersion}"
-                        Command="{Binding CreateNewVersionCommand}"
-                        Classes="accent"
-                        HorizontalAlignment="Stretch"
-                        Margin="0,0,0,15"/>
-            </StackPanel>
-            
-            <!-- 設定オプション -->
-            <Border Grid.Row="2"
-                    Background="{DynamicResource SystemControlBackgroundChromeMediumLowBrush}"
-                    Margin="15,0,15,10"
-                    CornerRadius="4"
-                    Padding="10">
-                <StackPanel Spacing="8">
-                    <!-- 並び順 -->
-                    <Border Background="{DynamicResource SystemControlBackgroundListLowBrush}"
+            <!-- サイドバー本体（狭い高さでもバージョン一覧が潰れないよう一体スクロール） -->
+            <ScrollViewer Grid.Row="1"
+                          Name="VersionSidebarScrollViewer"
+                          HorizontalScrollBarVisibility="Disabled"
+                          VerticalScrollBarVisibility="Auto"
+                          Padding="12,10">
+                <StackPanel Spacing="10">
+                    <!-- アクションボタン -->
+                    <Button Content="{loc:Localize VersionManagement.CreateNewVersion}"
+                            Command="{Binding CreateNewVersionCommand}"
+                            Classes="accent"
+                            HorizontalAlignment="Stretch"/>
+                    
+                    <!-- 設定オプション -->
+                    <Border Background="{DynamicResource SystemControlBackgroundChromeMediumLowBrush}"
                             CornerRadius="4"
-                            Padding="8,5">
-                        <WrapPanel Orientation="Horizontal">
-                            <TextBlock Text="{loc:Localize VersionManagement.SortOrderLabel}" 
-                                       VerticalAlignment="Center"
-                                       FontSize="12"
-                                       Margin="0,0,10,4"/>
-                            <RadioButton Content="{loc:Localize VersionManagement.SortNewest}"
-                                         IsChecked="{Binding IsNewestFirst}"
-                                         GroupName="SortOrder"
-                                         FontSize="12"
-                                         Margin="0,0,10,4"/>
-                            <RadioButton Content="{loc:Localize VersionManagement.SortOldest}"
-                                         IsChecked="{Binding IsOldestFirst}"
-                                         GroupName="SortOrder"
-                                         FontSize="12"
-                                         Margin="0,0,0,4"/>
-                        </WrapPanel>
+                            Padding="10,8">
+                        <StackPanel Spacing="6">
+                            <!-- 並び順 -->
+                            <Border Background="{DynamicResource SystemControlBackgroundListLowBrush}"
+                                    CornerRadius="4"
+                                    Padding="8,6">
+                                <StackPanel Spacing="4">
+                                    <TextBlock Text="{loc:Localize VersionManagement.SortOrderLabel}" 
+                                               FontSize="12"
+                                               Opacity="0.8"/>
+                                    <WrapPanel Orientation="Horizontal">
+                                        <RadioButton Content="{loc:Localize VersionManagement.SortNewest}"
+                                                     IsChecked="{Binding IsNewestFirst}"
+                                                     GroupName="SortOrder"
+                                                     FontSize="12"
+                                                     Margin="0,0,12,0"/>
+                                        <RadioButton Content="{loc:Localize VersionManagement.SortOldest}"
+                                                     IsChecked="{Binding IsOldestFirst}"
+                                                     GroupName="SortOrder"
+                                                     FontSize="12"/>
+                                    </WrapPanel>
+                                </StackPanel>
+                            </Border>
+                            
+                            <!-- 差分表示 -->
+                            <CheckBox Content="{loc:Localize VersionManagement.ShowDiff}"
+                                      IsChecked="{Binding ShowDiff}"
+                                      ToolTip.Tip="{loc:Localize VersionManagement.DiffLegendTooltip}"/>
+                        </StackPanel>
                     </Border>
                     
-                    <!-- 差分表示 -->
-                    <CheckBox Content="{loc:Localize VersionManagement.ShowDiff}"
-                              IsChecked="{Binding ShowDiff}"
-                              ToolTip.Tip="{loc:Localize VersionManagement.DiffLegendTooltip}"/>
-                </StackPanel>
-            </Border>
-            
-            <!-- バージョン一覧 -->
-            <ScrollViewer Grid.Row="3" Padding="10">
-                <ItemsControl ItemsSource="{Binding SortedVersions}">
-                    <ItemsControl.ItemTemplate>
-                        <DataTemplate>
-                            <!-- 外側の枠（選択中かつ現在使用中の場合は緑） -->
-                            <Border BorderBrush="{Binding OuterBorderColor}"
-                                    BorderThickness="{Binding OuterBorderThickness}"
-                                    CornerRadius="6"
-                                    Margin="0,0,0,8"
-                                    Padding="{Binding OuterBorderPadding}">
-                                <!-- 内側の枠（メインの枠） -->
-                                <Border BorderBrush="{Binding BorderColor}"
-                                        BorderThickness="2"
-                                        CornerRadius="4"
-                                        Padding="10"
-                                        Cursor="Hand"
-                                        PointerPressed="OnVersionItemPressed">
-                                    <Border.Background>
-                                        <SolidColorBrush Color="{Binding BackgroundColor}"/>
-                                    </Border.Background>
-                                    <Border.Styles>
-                                        <Style Selector="Border:pointerover">
-                                            <Setter Property="Background" Value="#3A3A3A"/>
-                                        </Style>
-                                    </Border.Styles>
-                                    
-                                    <Grid>
-                                    <Grid.RowDefinitions>
-                                        <RowDefinition Height="Auto"/>
-                                        <RowDefinition Height="Auto"/>
-                                        <RowDefinition Height="Auto"/>
-                                    </Grid.RowDefinitions>
-                                    
-                                    <!-- バージョン番号 -->
-                                    <TextBlock Grid.Row="0"
-                                               Text="{Binding VersionDisplay}"
-                                               FontSize="14"
-                                               FontWeight="Bold"/>
-                                    
-                                    <!-- 詳細情報 -->
-                                    <TextBlock Grid.Row="1"
-                                               Text="{Binding CreatedAtDisplay}"
-                                               FontSize="11"
-                                               Opacity="0.7"/>
-                                    <StackPanel Grid.Row="2" Orientation="Horizontal" Spacing="10">
-                                        <TextBlock Text="{Binding AddonCountDisplay}"
+                    <!-- バージョン一覧 -->
+                    <ItemsControl ItemsSource="{Binding SortedVersions}">
+                        <ItemsControl.ItemTemplate>
+                            <DataTemplate>
+                                <!-- 外側の枠（選択中かつ現在使用中の場合は緑） -->
+                                <Border BorderBrush="{Binding OuterBorderColor}"
+                                        BorderThickness="{Binding OuterBorderThickness}"
+                                        CornerRadius="6"
+                                        Margin="0,0,0,8"
+                                        Padding="{Binding OuterBorderPadding}">
+                                    <!-- 内側の枠（メインの枠） -->
+                                    <Border BorderBrush="{Binding BorderColor}"
+                                            BorderThickness="2"
+                                            CornerRadius="4"
+                                            Padding="10"
+                                            Cursor="Hand"
+                                            Classes="versionCard"
+                                            Classes.current="{Binding IsCurrent}"
+                                            PointerPressed="OnVersionItemPressed">
+                                        <Border.Styles>
+                                            <Style Selector="Border.versionCard">
+                                                <Setter Property="Background" Value="Transparent"/>
+                                            </Style>
+                                            <Style Selector="Border.versionCard.current">
+                                                <Setter Property="Background" Value="#1E3A5F"/>
+                                            </Style>
+                                            <Style Selector="Border.versionCard:pointerover">
+                                                <Setter Property="Background" Value="#3A3A3A"/>
+                                            </Style>
+                                            <Style Selector="Border.versionCard.current:pointerover">
+                                                <Setter Property="Background" Value="#274A78"/>
+                                            </Style>
+                                        </Border.Styles>
+                                        
+                                        <Grid>
+                                        <Grid.RowDefinitions>
+                                            <RowDefinition Height="Auto"/>
+                                            <RowDefinition Height="Auto"/>
+                                            <RowDefinition Height="Auto"/>
+                                        </Grid.RowDefinitions>
+                                        
+                                        <!-- バージョン番号 -->
+                                        <TextBlock Grid.Row="0"
+                                                   Text="{Binding VersionDisplay}"
+                                                   FontSize="14"
+                                                   FontWeight="Bold"/>
+                                        
+                                        <!-- 詳細情報 -->
+                                        <TextBlock Grid.Row="1"
+                                                   Text="{Binding CreatedAtDisplay}"
                                                    FontSize="11"
                                                    Opacity="0.7"/>
-                                        <TextBlock Text="{Binding ChangeIndicator}"
-                                                   FontSize="11"
-                                                   Foreground="#FFB74D"
-                                                   IsVisible="{Binding HasMembershipChanges}"/>
-                                    </StackPanel>
-                                    
-                                    <!-- 削除ボタン -->
-                                    <Button Command="{Binding $parent[ItemsControl].DataContext.DeleteVersionCommand}"
-                                            CommandParameter="{Binding}"
-                                            IsVisible="{Binding CanDelete}"
-                                            HorizontalAlignment="Right"
-                                            VerticalAlignment="Top"
-                                            Width="24"
-                                            Height="24"
-                                            Margin="0,-5,-5,0"
-                                            ToolTip.Tip="{loc:Localize VersionManagement.DeleteVersionTooltip}"
-                                            AutomationProperties.Name="{loc:Localize VersionManagement.DeleteVersionTooltip}">
-                                        <PathIcon Data="{StaticResource DeleteIcon}" Width="12" Height="12"/>
-                                    </Button>
-                                </Grid>
+                                        <StackPanel Grid.Row="2" Orientation="Horizontal" Spacing="10">
+                                            <TextBlock Text="{Binding AddonCountDisplay}"
+                                                       FontSize="11"
+                                                       Opacity="0.7"/>
+                                            <TextBlock Text="{Binding ChangeIndicator}"
+                                                       FontSize="11"
+                                                       Foreground="#FFB74D"
+                                                       IsVisible="{Binding HasMembershipChanges}"/>
+                                        </StackPanel>
+                                        
+                                        <!-- 削除ボタン -->
+                                        <Button Command="{Binding $parent[ItemsControl].DataContext.DeleteVersionCommand}"
+                                                CommandParameter="{Binding}"
+                                                IsVisible="{Binding CanDelete}"
+                                                HorizontalAlignment="Right"
+                                                VerticalAlignment="Top"
+                                                Width="24"
+                                                Height="24"
+                                                Margin="0,-5,-5,0"
+                                                ToolTip.Tip="{loc:Localize VersionManagement.DeleteVersionTooltip}"
+                                                AutomationProperties.Name="{loc:Localize VersionManagement.DeleteVersionTooltip}">
+                                            <PathIcon Data="{StaticResource DeleteIcon}" Width="12" Height="12"/>
+                                        </Button>
+                                    </Grid>
+                                    </Border>
                                 </Border>
-                            </Border>
-                        </DataTemplate>
-                    </ItemsControl.ItemTemplate>
-                </ItemsControl>
+                            </DataTemplate>
+                        </ItemsControl.ItemTemplate>
+                    </ItemsControl>
+                </StackPanel>
             </ScrollViewer>
             
             <!-- 復元ボタンと履歴削除ボタン -->
-            <StackPanel Grid.Row="4" Margin="15">
+            <StackPanel Grid.Row="2" Margin="12,8,12,12">
                 <Button Content="{loc:Localize VersionManagement.RestoreSelected}"
                         Command="{Binding RestoreSelectedVersionCommand}"
                         HorizontalAlignment="Stretch"
-                        Margin="0,0,0,10"
+                        Margin="0,0,0,8"
                         IsVisible="{Binding CanRestore}"/>
 
                 <!-- 全履歴クリアボタン（常に表示） -->
@@ -185,7 +201,7 @@
                             Background="Transparent"
                             Foreground="{DynamicResource SystemControlForegroundBaseHighBrush}"
                             HorizontalAlignment="Stretch"
-                            Height="35"/>
+                            Height="34"/>
                 </Border>
             </StackPanel>
         </Grid>
@@ -201,8 +217,9 @@
             <!-- ヘッダー -->
             <Border Grid.Row="0"
                     Background="#2D2D30"
-                    Padding="15">
-                <StackPanel Spacing="5">
+                    MinHeight="72"
+                    Padding="15,12">
+                <StackPanel Spacing="5" VerticalAlignment="Center">
                     <TextBlock Text="{Binding SelectedVersionTitle}"
                            FontSize="16"
                            FontWeight="Bold"
@@ -229,14 +246,14 @@
                         <UniformGridLayout MinColumnSpacing="10"
                                           MinRowSpacing="10"
                                           MinItemWidth="200"
-                                          MinItemHeight="148"
+                                          MinItemHeight="170"
                                           ItemsJustification="Start"
                                           ItemsStretch="None"/>
                     </ItemsRepeater.Layout>
                     <ItemsRepeater.ItemTemplate>
                         <DataTemplate>
                             <Border Width="200" 
-                                    Height="148"
+                                    Height="170"
                                     Margin="8"
                                     Padding="10"
                                     Background="#1F1F1F"
@@ -276,7 +293,7 @@
                                 
                                 <Grid>
                                     <Grid.RowDefinitions>
-                                        <RowDefinition Height="64"/>
+                                        <RowDefinition Height="Auto"/>
                                         <RowDefinition Height="*"/>
                                         <RowDefinition Height="Auto"/>
                                         <RowDefinition Height="Auto"/>

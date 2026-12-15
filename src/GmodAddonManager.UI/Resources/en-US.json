@@ -754,7 +754,7 @@
   "Settings.Description": "Configure application settings",
   "Settings.DeveloperModeDescription": "Enter the phrase to unlock experimental features.",
   "Settings.DeveloperModeHeader": "Developer mode",
-  "Settings.DisplayLanguage": "Display Language",
+  "Settings.DisplayLanguage": "Display language",
   "Settings.EnableBackgroundAddonPreload": "Preload details and thumbnails",
   "Settings.EnableBackgroundTitleUpdates": "Update addon titles automatically",
   "Settings.ExperimentalHeader": "Experimental",

@@ -65,17 +65,20 @@
                                    Text="{loc:Localize AssetGroup.DirectContentsLabel}"
                                    Opacity="0.65"/>
                         <TextBlock x:Name="DirectContentsText"
-                                   Grid.Row="1" Grid.Column="1"/>
+                                   Grid.Row="1" Grid.Column="1"
+                                   TextWrapping="Wrap"/>
                         <TextBlock Grid.Row="2" Grid.Column="0"
                                    Text="{loc:Localize AssetGroup.RecursiveContentsLabel}"
                                    Opacity="0.65"/>
                         <TextBlock x:Name="RecursiveContentsText"
-                                   Grid.Row="2" Grid.Column="1"/>
+                                   Grid.Row="2" Grid.Column="1"
+                                   TextWrapping="Wrap"/>
                         <TextBlock Grid.Row="3" Grid.Column="0"
                                    Text="{loc:Localize AssetGroup.AddonsLabel}"
                                    Opacity="0.65"/>
                         <TextBlock x:Name="AddonSummaryText"
-                                   Grid.Row="3" Grid.Column="1"/>
+                                   Grid.Row="3" Grid.Column="1"
+                                   TextWrapping="Wrap"/>
                     </Grid>
                 </Border>
 
@@ -98,9 +101,13 @@
                         Spacing="10"
                         Margin="0,16,0,0">
                 <Button Click="OnCancel"
+                        MinWidth="88"
+                        HorizontalContentAlignment="Center"
                         Content="{loc:Localize Dialog.Cancel}"/>
                 <Button x:Name="SaveButton"
                         Click="OnSave"
+                        MinWidth="88"
+                        HorizontalContentAlignment="Center"
                         Classes="accent"
                         Content="{loc:Localize Dialog.Save}"/>
             </StackPanel>
@@ -133,6 +140,8 @@
                         <ItemsControl.ItemTemplate>
                             <DataTemplate x:DataType="views:AssetGroupStructureOption">
                                 <CheckBox IsChecked="{Binding IsSelected, Mode=TwoWay}"
+                                          HorizontalAlignment="Stretch"
+                                          HorizontalContentAlignment="Stretch"
                                           Margin="3,4">
                                     <Grid ColumnDefinitions="*,Auto"
                                           ColumnSpacing="10">
@@ -141,12 +150,12 @@
                                                    TextTrimming="CharacterEllipsis"
                                                    VerticalAlignment="Center"/>
                                         <Border Grid.Column="1"
-                                                Padding="6,2"
+                                                Padding="7,2"
                                                 CornerRadius="4"
                                                 Background="{Binding KindBackground}"
                                                 VerticalAlignment="Center">
                                             <TextBlock Text="{Binding KindText}"
-                                                       FontSize="9"
+                                                       FontSize="10"
                                                        Foreground="{Binding KindForeground}"/>
                                         </Border>
                                     </Grid>
@@ -158,24 +167,27 @@
             </Border>
 
             <Grid Grid.Row="2"
-                  ColumnDefinitions="*,Auto"
+                  RowDefinitions="Auto,Auto"
+                  RowSpacing="10"
                   Margin="0,14,0,0">
-                <TextBlock Grid.Column="0"
+                <TextBlock Grid.Row="0"
                            Text="{loc:Localize AssetGroup.EditStructureMoveHint}"
                            FontSize="11"
-                           Opacity="0.65"
-                           TextWrapping="Wrap"
-                           VerticalAlignment="Center"
-                           Margin="0,0,14,0"/>
-                <StackPanel Grid.Column="1"
+                           Opacity="0.68"
+                           TextWrapping="Wrap"/>
+                <StackPanel Grid.Row="1"
                             Orientation="Horizontal"
                             HorizontalAlignment="Right"
                             Spacing="10">
                     <Button x:Name="StructureBackButton"
+                            MinWidth="100"
+                            HorizontalContentAlignment="Center"
                             Content="{loc:Localize AssetGroup.BackToDetails}"
                             Click="OnStructureBack"
                             IsCancel="True"/>
                     <Button x:Name="StructureApplyButton"
+                            MinWidth="100"
+                            HorizontalContentAlignment="Center"
                             Content="{loc:Localize AssetGroup.ApplyStructure}"
                             Click="OnStructureApply"
                             Classes="accent"

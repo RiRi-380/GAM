@@ -68,15 +68,15 @@
                 
                 <Grid>
                     <Grid.RowDefinitions>
-                        <RowDefinition Height="150"/>
+                        <RowDefinition Height="Auto"/>
                         <RowDefinition Height="*"/>
                         <RowDefinition Height="Auto"/>
                     </Grid.RowDefinitions>
                     
                     <!-- サムネイル -->
                     <Border Grid.Row="0" 
-                            Width="150"
-                            Height="150" 
+                            HorizontalAlignment="Stretch"
+                            Height="132" 
                             CornerRadius="8"
                             Margin="0,0,0,5"
                             ClipToBounds="True">
