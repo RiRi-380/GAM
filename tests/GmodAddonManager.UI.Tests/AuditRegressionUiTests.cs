@@ -170,6 +170,17 @@ public sealed class AuditRegressionUiTests : IDisposable
             await main.RefreshActualStateFromRuntimeAsync();
             Assert.Equal(0, activityMutations);
 
+            // Language change must invalidate the activity description cache even when history is unchanged.
+            await manager.CreateAssetAsync("LangCheck");
+            await main.RefreshActualStateFromRuntimeAsync();
+            Assert.Equal(L.Format("Dashboard.Activity.CreatedAsset", "LangCheck"), dashboard.RecentActivities[0].Description);
+            LocalizationManager.Instance.ChangeLanguage("ja-JP");
+            await main.RefreshActualStateFromRuntimeAsync();
+            Assert.Equal(L.Format("Dashboard.Activity.CreatedAsset", "LangCheck"), dashboard.RecentActivities[0].Description);
+            Assert.Contains("アセットを作成", dashboard.RecentActivities[0].Description);
+            LocalizationManager.Instance.ChangeLanguage("en-US");
+            await main.UndoLastActionAsync(); // Undo CreateAssetAsync("LangCheck")
+
             // Real Undo via MainWindowViewModel updates Dashboard live without manual dashboard.Refresh().
             await main.UndoLastActionAsync();
             await WaitForAsync(() => dashboard.EnabledAddons == 2 && !dashboard.HasRecentActivity);

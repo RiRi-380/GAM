@@ -416,5 +416,40 @@ public sealed partial class AddonManagerWorkflowTests
         Assert.All(manager.GetFinalAddonStates().Values, enabled => Assert.False(enabled));
         Assert.Equal(mountBefore, File.ReadAllBytes(noMountPath));
         Assert.True(pending.HasPendingChanges());
+
+        // Reloading from disk with the same malformed mount file proves the desired AllOff state persisted cleanly.
+        using var reloaded = await CreateInitializedManager();
+        Assert.All(reloaded.GetFinalAddonStates().Values, enabled => Assert.False(enabled));
+        Assert.Equal(mountBefore, File.ReadAllBytes(noMountPath));
+    }
+
+    [Fact]
+    public async Task AllOff_DeferredReplayAfterObservedDriftReconcilesSavedDesiredStateOnExit()
+    {
+        using var manager = await CreateInitializedManager();
+        var running = false;
+        manager.GmodRunningProvider = () => running;
+        var pending = new PendingChangeManager(manager, manager.GetManagerPath());
+        await manager.UpdateAddonStatesAsync();
+
+        var preview = manager.PreviewAllOff();
+        Assert.Equal(1, preview.Assets);
+        Assert.Equal(2, preview.Off);
+
+        // Save GAM's desired AllOff configuration and defer runtime apply while GMod is running.
+        running = true;
+        Assert.True(await manager.TrySetAllOffAsync(preview));
+        Assert.Equal(1, pending.GetPendingChangeCount());
+
+        // Simulate observed GMod state drifting while queued (e.g., GMod toggled 100 off before exit).
+        var store = new GmodAddonStateStore(gmodRootPath);
+        store.WriteDisabledIds(["100", "999"]);
+
+        // Per docs/STATE_MODEL.md, once a changed-state operation durably saves GAM's configuration
+        // and defers while GMod runs, exiting GMod replays GAM's saved desired state against current runtime.
+        running = false;
+        await pending.ApplyPendingChangesAsync();
+        Assert.False(pending.HasPendingChanges());
+        Assert.Equal(["100", "200", "999"], store.ReadSnapshot().DisabledIds);
     }
 }

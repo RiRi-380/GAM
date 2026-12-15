@@ -25,6 +25,7 @@ namespace GmodAddonManager.UI.ViewModels
         private string _currentTip = "";
         private string? _lastUndoActionId;
         private int _lastRecentCount = -1;
+        private string? _lastRecentLanguage;
         
         public DashboardViewModel(AddonManager addonManager)
         {
@@ -123,13 +124,15 @@ namespace GmodAddonManager.UI.ViewModels
                 var undoManager = _addonManager.GetUndoManager();
                 var recent = undoManager.GetHistory(5);
                 var topId = recent.FirstOrDefault()?.Id;
+                var currentLanguage = LocalizationManager.Instance.CurrentLanguage;
                 if (recent.Count == _lastRecentCount &&
-                    string.Equals(topId, _lastUndoActionId, StringComparison.Ordinal))
+                    string.Equals(topId, _lastUndoActionId, StringComparison.Ordinal) &&
+                    string.Equals(currentLanguage, _lastRecentLanguage, StringComparison.Ordinal))
                 {
                     return;
                 }
 
-                ApplyRecentActivities(recent);
+                ApplyRecentActivities(recent, currentLanguage);
             }
             catch (Exception ex)
             {
@@ -277,11 +280,12 @@ namespace GmodAddonManager.UI.ViewModels
                    !string.IsNullOrWhiteSpace(metadata.FolderPath);
         }
         
-        private void ApplyRecentActivities(List<UndoAction> history)
+        private void ApplyRecentActivities(List<UndoAction> history, string language)
         {
             RecentActivities.Clear();
             _lastUndoActionId = history.FirstOrDefault()?.Id;
             _lastRecentCount = history.Count;
+            _lastRecentLanguage = language;
             
             foreach (var action in history)
             {
