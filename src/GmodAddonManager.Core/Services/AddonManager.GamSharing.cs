@@ -461,6 +461,9 @@ namespace GmodAddonManager.Core.Services
             var document = GamAssetDocumentCodec.Deserialize(
                 GamAssetDocumentCodec.Serialize(preview.Document));
 
+            Asset asset;
+            UndoAction undoAction;
+            GamImportRuntimeImpact impact;
             await assetStatesGate.WaitAsync();
             try
             {
@@ -472,13 +475,11 @@ namespace GmodAddonManager.Core.Services
                 }
 
                 var rollbackConfiguration = CloneConfiguration(configuration);
-                var asset = CreateImportedAsset(normalizedName, document.State, document.Membership, document.Memo);
+                asset = CreateImportedAsset(normalizedName, document.State, document.Membership, document.Memo);
                 asset.SortOrder = GetNextRootNormalSortOrder();
                 var snapshot = GetWorkshopSnapshotFromCache();
 
                 string? importedImagePath = null;
-                UndoAction undoAction;
-                GamImportRuntimeImpact impact;
                 try
                 {
                     configuration.Assets.Add(asset);
@@ -513,17 +514,26 @@ namespace GmodAddonManager.Core.Services
                 }
 
                 undoManager.RecordAction(undoAction);
-                var runtimeApplySkipped = !await ApplyGamImportRuntimeImpactAsync(impact);
-                if (runtimeApplySkipped)
-                {
-                    undoAction.AffectedAddonIds!.Clear();
-                }
-                return (asset, runtimeApplySkipped);
             }
             finally
             {
                 assetStatesGate.Release();
             }
+
+            var runtimeApplySkipped = !await ApplyGamImportRuntimeImpactAsync(impact);
+            if (runtimeApplySkipped && undoAction != null)
+            {
+                assetStatesGate.Wait();
+                try
+                {
+                    undoAction.AffectedAddonIds?.Clear();
+                }
+                finally
+                {
+                    assetStatesGate.Release();
+                }
+            }
+            return (asset, runtimeApplySkipped);
         }
 
         public Task<GamAssetImportResult> ImportGamFileAsync(
@@ -571,6 +581,10 @@ namespace GmodAddonManager.Core.Services
             var bundle = await Task.Run(() =>
                 GamAssetBundleCodec.ValidateAndNormalize(sourceBundle));
 
+            var importedAssets = new List<Asset>(bundle.Assets.Count);
+            var importedGroups = new List<AssetGroup>(bundle.Groups.Count);
+            UndoAction? undoAction = null;
+            GamImportRuntimeImpact impact;
             await assetStatesGate.WaitAsync();
             try
             {
@@ -585,7 +599,6 @@ namespace GmodAddonManager.Core.Services
                     .Concat(configuration.AssetGroups.Select(group => group.Id)),
                 StringComparer.Ordinal);
             var assetsByLocalId = new Dictionary<string, Asset>(StringComparer.Ordinal);
-            var importedAssets = new List<Asset>(bundle.Assets.Count);
             foreach (var portableAsset in bundle.Assets)
             {
                 var asset = CreateImportedAsset(
@@ -601,7 +614,6 @@ namespace GmodAddonManager.Core.Services
                 importedAssets.Add(asset);
             }
 
-            var importedGroups = new List<AssetGroup>(bundle.Groups.Count);
             var groupPairs = new List<(GamAssetBundleGroup Portable, AssetGroup Model)>();
             foreach (var portableGroup in bundle.Groups)
             {
@@ -653,8 +665,6 @@ namespace GmodAddonManager.Core.Services
             var previousMaxNestedDepth = configuration.MaxNestedGroupDepth;
 
             var importedImagePaths = new List<string>();
-            UndoAction? undoAction = null;
-            GamImportRuntimeImpact impact;
             var snapshot = GetWorkshopSnapshotFromCache();
             try
             {
@@ -721,11 +731,25 @@ namespace GmodAddonManager.Core.Services
                 throw;
             }
 
-            undoManager.RecordAction(undoAction);
-            var runtimeApplySkipped = !await ApplyGamImportRuntimeImpactAsync(impact);
-            if (runtimeApplySkipped)
+                undoManager.RecordAction(undoAction);
+            }
+            finally
             {
-                undoAction.AffectedAddonIds!.Clear();
+                assetStatesGate.Release();
+            }
+
+            var runtimeApplySkipped = !await ApplyGamImportRuntimeImpactAsync(impact);
+            if (runtimeApplySkipped && undoAction != null)
+            {
+                assetStatesGate.Wait();
+                try
+                {
+                    undoAction.AffectedAddonIds?.Clear();
+                }
+                finally
+                {
+                    assetStatesGate.Release();
+                }
             }
 
             return new GamAssetImportResult(
@@ -733,11 +757,6 @@ namespace GmodAddonManager.Core.Services
                 importedGroups,
                 isBundle: true,
                 runtimeApplySkipped: runtimeApplySkipped);
-            }
-            finally
-            {
-                assetStatesGate.Release();
-            }
         }
 
         private static void AssignImportedBundleEntry(
@@ -1067,7 +1086,7 @@ namespace GmodAddonManager.Core.Services
             {
                 // Configuration rollback remains authoritative. Surface the orphan
                 // so support can remove it instead of silently hiding the failure.
-                errorHandler.HandleWarning(
+                SafeLogWarning(
                     $"Failed to remove an unreferenced imported Asset image: {ex.Message}",
                     "GamAssetImport");
             }

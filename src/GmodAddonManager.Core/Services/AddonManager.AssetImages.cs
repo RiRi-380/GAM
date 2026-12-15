@@ -343,15 +343,34 @@ namespace GmodAddonManager.Core.Services
             IReadOnlyDictionary<string, (bool Exists, byte[]? Bytes, FileAttributes Attributes)> snapshots,
             string operationName)
         {
-            try
+            foreach (var snapshot in snapshots)
             {
-                RestoreImageFileSnapshots(snapshots);
-            }
-            catch (Exception rollbackEx)
-            {
-                errorHandler.HandleWarning(
-                    $"Failed to restore image files after {operationName} error: {rollbackEx.Message}",
-                    operationName);
+                try
+                {
+                    if (!snapshot.Value.Exists)
+                    {
+                        if (File.Exists(snapshot.Key))
+                        {
+                            File.SetAttributes(snapshot.Key, FileAttributes.Normal);
+                            File.Delete(snapshot.Key);
+                        }
+                        continue;
+                    }
+
+                    var directory = Path.GetDirectoryName(snapshot.Key);
+                    if (!string.IsNullOrWhiteSpace(directory))
+                    {
+                        Directory.CreateDirectory(directory);
+                    }
+                    File.WriteAllBytes(snapshot.Key, snapshot.Value.Bytes!);
+                    File.SetAttributes(snapshot.Key, snapshot.Value.Attributes);
+                }
+                catch (Exception rollbackEx)
+                {
+                    SafeLogWarning(
+                        $"Failed to restore image file '{snapshot.Key}' after {operationName} error: {rollbackEx.Message}",
+                        operationName);
+                }
             }
         }
 

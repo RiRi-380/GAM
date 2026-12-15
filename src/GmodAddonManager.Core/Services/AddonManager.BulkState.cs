@@ -107,6 +107,8 @@ namespace GmodAddonManager.Core.Services
             GamImportRuntimeImpact? expectedRuntime = null)
         {
             RequireNoActiveTrial();
+            GamImportRuntimeImpact? approvedRuntime = null;
+            var shouldReconcile = false;
             await assetStatesGate.WaitAsync();
             try
             {
@@ -136,80 +138,89 @@ namespace GmodAddonManager.Core.Services
                     var impact = expectedRuntime ?? PreviewBatchRuntime(targets);
                     if (!impact.IsKnown) return false;
                     if (impact.Changes.Count == 0) return true;
-                    var result = await UpdateAddonStatesWithResultAsync(
-                        allowConflictSupersede: true, approvedImportImpact: impact, allowDeferral: false);
-                    return result.Succeeded;
+                    approvedRuntime = impact;
+                    shouldReconcile = true;
                 }
-
-                var previous = changed.ToDictionary(pair => pair.Key.Id, pair => pair.Key.State, StringComparer.Ordinal);
-                foreach (var pair in changed) pair.Key.SetWholeState(pair.Value);
-                try
+                else
                 {
-                    await SaveConfigurationImmediatelyAsync();
-                }
-                catch
-                {
-                    foreach (var pair in changed) pair.Key.SetWholeState(previous[pair.Key.Id]);
-                    throw;
-                }
-
-                undoManager.RecordAction(new UndoAction(actionType, actionType == UndoActionType.AllOff
-                    ? "Turned all addon sources off" : "Changed asset states") { PreviousAssetStates = previous });
-
-                var approvedRuntime = hasApprovedRuntimeImpact && expectedRuntime is { IsKnown: true }
-                    ? expectedRuntime
-                    : null;
-                if (approvedRuntime != null)
-                {
+                    var previous = changed.ToDictionary(pair => pair.Key.Id, pair => pair.Key.State, StringComparer.Ordinal);
+                    foreach (var pair in changed) pair.Key.SetWholeState(pair.Value);
                     try
                     {
-                        var result = await UpdateAddonStatesWithResultAsync(
-                            allowConflictSupersede: true,
-                            approvedImportImpact: approvedRuntime,
-                            allowDeferral: true);
-                        if (result.FailureCode == GamImportImpactChangedFailureCode)
-                        {
-                            errorHandler.HandleWarning(
-                                "Asset states were saved, but confirmed runtime changes were skipped because the observed state changed.",
-                                "ApplyAssetStatesAsync");
-                            return false;
-                        }
-
-                        if (!result.Succeeded && result.FailureCode != "gmod_running_deferred")
-                        {
-                            errorHandler.HandleWarning(
-                                "Asset states were saved, but confirmed runtime changes could not be applied.",
-                                "ApplyAssetStatesAsync");
-                            return false;
-                        }
-
-                        return true;
+                        await SaveConfigurationImmediatelyAsync();
                     }
-                    catch (Exception ex)
+                    catch
                     {
-                        errorHandler.HandleError(
-                            ex,
-                            "Asset states were saved, but applying confirmed runtime changes failed.",
-                            ErrorSeverity.Warning);
-                        return false;
+                        foreach (var pair in changed) pair.Key.SetWholeState(previous[pair.Key.Id]);
+                        throw;
                     }
-                }
 
-                try
-                {
-                    await UpdateAddonStatesAsync();
+                    undoManager.RecordAction(new UndoAction(actionType, actionType == UndoActionType.AllOff
+                        ? "Turned all addon sources off" : "Changed asset states") { PreviousAssetStates = previous });
+
+                    approvedRuntime = hasApprovedRuntimeImpact && expectedRuntime is { IsKnown: true }
+                        ? expectedRuntime
+                        : null;
+                    shouldReconcile = true;
                 }
-                catch (Exception ex)
-                {
-                    QueueRuntimeApplyOrRemember("ApplyAssetStatesAsync");
-                    errorHandler.HandleError(ex, "Asset states were saved; runtime reconciliation was queued", ErrorSeverity.Warning);
-                }
-                return true;
             }
             finally
             {
                 assetStatesGate.Release();
             }
+
+            if (!shouldReconcile)
+            {
+                return true;
+            }
+
+            if (approvedRuntime != null)
+            {
+                var allowDeferral = !(reconcileUnchanged && actionType != UndoActionType.AllOff && expected == null);
+                try
+                {
+                    var result = await UpdateAddonStatesWithResultAsync(
+                        allowConflictSupersede: true,
+                        approvedImportImpact: approvedRuntime,
+                        allowDeferral: allowDeferral);
+                    if (result.FailureCode == GamImportImpactChangedFailureCode)
+                    {
+                        errorHandler.HandleWarning(
+                            "Asset states were saved, but confirmed runtime changes were skipped because the observed state changed.",
+                            "ApplyAssetStatesAsync");
+                        return false;
+                    }
+
+                    if (!result.Succeeded && result.FailureCode != "gmod_running_deferred")
+                    {
+                        errorHandler.HandleWarning(
+                            "Asset states were saved, but confirmed runtime changes could not be applied.",
+                            "ApplyAssetStatesAsync");
+                        return false;
+                    }
+
+                    return true;
+                }
+                catch (Exception ex)
+                {
+                    errorHandler.HandleError(
+                        ex,
+                        "Asset states were saved, but applying confirmed runtime changes failed.",
+                        ErrorSeverity.Warning);
+                    return false;
+                }
+            }
+
+            try
+            {
+                await UpdateAddonStatesAsync();
+            }
+            catch (Exception ex)
+            {
+                QueueRuntimeApplyOrRemember("ApplyAssetStatesAsync");
+                errorHandler.HandleError(ex, "Asset states were saved; runtime reconciliation was queued", ErrorSeverity.Warning);
+            }
+            return true;
         }
 
         public async Task<bool> TryApplyAssetGroupStateAsync(string groupId, AddonState state, AssetStateChangePreview? expected)

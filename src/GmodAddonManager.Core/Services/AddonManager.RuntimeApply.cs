@@ -39,6 +39,10 @@ namespace GmodAddonManager.Core.Services
             // Capture before the first await and the running check. A later
             // enqueue may carry a newer intent even when timestamps coincide.
             var pendingAtStart = CapturePendingRuntimeApply();
+            RuntimeApplyAttemptResult attemptResult;
+            string? deferredQueueOperation = null;
+            string? deferredConflictOperationId = null;
+
             await _runtimeReconcileGate.WaitAsync();
             try
             {
@@ -57,64 +61,83 @@ namespace GmodAddonManager.Core.Services
                 if (!allowDeferral && IsGmodCurrentlyRunning())
                     return new RuntimeApplyAttemptResult(false, "gmod_running");
 
-                if (allowDeferral && DeferRuntimeApplyIfGmodRunning(allowConflictSupersede))
+                if (allowDeferral && IsGmodCurrentlyRunning())
                 {
-                    return new RuntimeApplyAttemptResult(
+                    deferredQueueOperation = "DeferRuntimeApplyIfGmodRunning";
+                    deferredConflictOperationId =
+                        allowConflictSupersede &&
+                        configuration.PendingGamRuntimeWrite?.ConflictDetected == true
+                            ? configuration.PendingGamRuntimeWrite.OperationId
+                            : null;
+                    attemptResult = new RuntimeApplyAttemptResult(
                         succeeded: false,
                         failureCode: "gmod_running_deferred");
                 }
-
-                var result = await UpdateAddonStatesCoreAsync(
-                    logEvents: true,
-                    parentOperationId: null,
-                    progress: progress,
-                    observeExternalChanges: true,
-                    allowConflictSupersede: allowConflictSupersede,
-                    approvedImportImpact: approvedImportImpact, allowDeferral: allowDeferral);
-                if (!result.Succeeded)
+                else
                 {
-                    // A conflict is an intentional fail-closed stop. Re-queueing
-                    // it would replace the generation PendingChangeManager must
-                    // clear and could overwrite GMod on the next pass.
-                    if (approvedImportImpact == null &&
-                        result.FailureCode != RuntimeAttributionConflictFailureCode)
+                    var result = await UpdateAddonStatesCoreAsync(
+                        logEvents: true,
+                        parentOperationId: null,
+                        progress: progress,
+                        observeExternalChanges: true,
+                        allowConflictSupersede: allowConflictSupersede,
+                        approvedImportImpact: approvedImportImpact, allowDeferral: allowDeferral);
+                    if (!result.Succeeded)
                     {
-                        var queued = QueueRuntimeApplyOrRemember(
-                            "UpdateAddonStatesWithResultAsync",
-                            propagateQueueFailure: true);
-                        if (queued &&
-                            allowConflictSupersede &&
-                            !string.IsNullOrWhiteSpace(
-                                result.SupersededConflictOperationId))
+                        // A conflict is an intentional fail-closed stop. Re-queueing
+                        // it would replace the generation PendingChangeManager must
+                        // clear and could overwrite GMod on the next pass.
+                        if (approvedImportImpact == null &&
+                            result.FailureCode != RuntimeAttributionConflictFailureCode)
                         {
-                            await FinalizeRuntimeAttributionConflictCoreAsync(
-                                result.SupersededConflictOperationId);
+                            deferredQueueOperation = result.FailureCode == "gmod_running_deferred"
+                                ? "DeferRuntimeApplyIfGmodRunning"
+                                : "UpdateAddonStatesWithResultAsync";
+                            deferredConflictOperationId = allowConflictSupersede
+                                ? result.SupersededConflictOperationId ??
+                                  (configuration.PendingGamRuntimeWrite?.ConflictDetected == true
+                                      ? configuration.PendingGamRuntimeWrite.OperationId
+                                      : null)
+                                : null;
                         }
                     }
-                }
 
-                // Empty target scopes and no-op writes do not replace the old
-                // journal. A successful explicit operation may still safely
-                // finalize that exact conflict while holding the runtime gate.
-                if (result.Succeeded &&
-                    allowConflictSupersede &&
-                    !string.IsNullOrWhiteSpace(
-                        result.SupersededConflictOperationId))
-                {
-                    await FinalizeRuntimeAttributionConflictCoreAsync(
-                        result.SupersededConflictOperationId);
-                }
+                    // Empty target scopes and no-op writes do not replace the old
+                    // journal. A successful explicit operation may still safely
+                    // finalize that exact conflict while holding the runtime gate.
+                    if (result.Succeeded &&
+                        allowConflictSupersede &&
+                        !string.IsNullOrWhiteSpace(
+                            result.SupersededConflictOperationId))
+                    {
+                        await FinalizeRuntimeAttributionConflictCoreAsync(
+                            result.SupersededConflictOperationId);
+                    }
 
-                CompletePendingRuntimeApply(pendingAtStart, result);
-                return new RuntimeApplyAttemptResult(
-                    result.Succeeded,
-                    result.FailureCode,
-                    result.AttributionConflictOperationId);
+                    CompletePendingRuntimeApply(pendingAtStart, result);
+                    attemptResult = new RuntimeApplyAttemptResult(
+                        result.Succeeded,
+                        result.FailureCode,
+                        result.AttributionConflictOperationId);
+                }
             }
             finally
             {
                 _runtimeReconcileGate.Release();
             }
+
+            if (deferredQueueOperation != null)
+            {
+                var queued = QueueRuntimeApplyOrRemember(
+                    deferredQueueOperation,
+                    propagateQueueFailure: true);
+                if (queued && !string.IsNullOrWhiteSpace(deferredConflictOperationId))
+                {
+                    await FinalizeRuntimeAttributionConflictAsync(deferredConflictOperationId);
+                }
+            }
+
+            return attemptResult;
         }
 
         internal sealed class RuntimeApplyAttemptResult
@@ -759,8 +782,9 @@ namespace GmodAddonManager.Core.Services
                 return false;
             }
 
-            if (allowDeferral ? DeferRuntimeApplyIfGmodRunning(allowConflictSupersede) : IsGmodCurrentlyRunning())
+            if (IsGmodCurrentlyRunning())
             {
+                failureCode = allowDeferral ? "gmod_running_deferred" : "gmod_running";
                 return false;
             }
 
@@ -785,8 +809,7 @@ namespace GmodAddonManager.Core.Services
             if (HasActiveTrial)
                 return false;
 
-            if (DeferRuntimeApplyIfGmodRunning(
-                    allowConflictSupersede: true))
+            if (IsGmodCurrentlyRunning())
             {
                 return false;
             }
@@ -856,7 +879,7 @@ namespace GmodAddonManager.Core.Services
                 id => id,
                 id => !disabledBefore.Contains(id),
                 StringComparer.Ordinal);
-            var configurationBeforeIntent = CloneConfiguration(configuration);
+            var previousPendingWrite = configuration.PendingGamRuntimeWrite;
             var pendingIntent = gmodDisabledAddonReconciliationService.CreatePendingWrite(
                 targetStates,
                 previousStates,
@@ -871,7 +894,7 @@ namespace GmodAddonManager.Core.Services
             }
             catch (Exception ex)
             {
-                configuration = configurationBeforeIntent;
+                configuration.PendingGamRuntimeWrite = previousPendingWrite;
                 errorHandler.HandleWarning(
                     $"Could not journal GAM runtime write; addonnomount.txt was not changed: {ex.Message}",
                     operationName);
@@ -908,6 +931,7 @@ namespace GmodAddonManager.Core.Services
                     entry => entry.Value,
                     StringComparer.Ordinal));
 
+            var journalBeforeFinalize = CaptureRuntimeJournalSnapshot(configuration);
             gmodDisabledAddonReconciliationService.RecordSuccessfulGamWrite(
                 configuration,
                 targetStates,
@@ -920,14 +944,89 @@ namespace GmodAddonManager.Core.Services
             }
             catch (Exception ex)
             {
-                // Runtime already changed. Restore the durable pending intent in
-                // memory; the next valid observation can complete attribution.
-                configuration = configurationBeforeIntent;
-                configuration.PendingGamRuntimeWrite = pendingIntent;
+                // Runtime already changed. Restore only journal/attribution fields so
+                // concurrent Level-1 configuration mutations are never overwritten.
+                RestoreRuntimeJournalSnapshot(configuration, journalBeforeFinalize, pendingIntent);
                 errorHandler.HandleWarning(
                     $"GAM changed addonnomount.txt but could not finalize its attribution journal: {ex.Message}",
                     operationName);
                 return false;
+            }
+        }
+
+        private sealed class RuntimeJournalSnapshot
+        {
+            public bool GamAppliedRuntimeBaselineInitialized { get; set; }
+            public Dictionary<string, bool> LastGamAppliedAddonStates { get; set; } = new(StringComparer.Ordinal);
+            public DateTime? LastGamAppliedRuntimeAtUtc { get; set; }
+            public string? LastGamAppliedStateStorePath { get; set; }
+            public bool GmodObservationBaselineInitialized { get; set; }
+            public Dictionary<string, bool> LastObservedGmodAddonStates { get; set; } = new(StringComparer.Ordinal);
+            public DateTime? LastObservedGmodRuntimeAtUtc { get; set; }
+            public string? LastObservedGmodStateStorePath { get; set; }
+            public PendingMembershipApply? PendingMembershipApply { get; set; }
+            public Dictionary<string, string>? PendingNewSubscriptionPaths { get; set; }
+        }
+
+        private static RuntimeJournalSnapshot CaptureRuntimeJournalSnapshot(Configuration target)
+        {
+            var retry = target.PathState?.PendingMembershipApply;
+            var retryCopy = retry == null
+                ? null
+                : new PendingMembershipApply
+                {
+                    StateStorePath = retry.StateStorePath,
+                    LastGamAppliedRuntimeAtUtc = retry.LastGamAppliedRuntimeAtUtc,
+                    TargetStates = retry.TargetStates == null
+                        ? new Dictionary<string, bool>(StringComparer.Ordinal)
+                        : new Dictionary<string, bool>(retry.TargetStates, StringComparer.Ordinal)
+                };
+            var pendingSubs = target.PathState?.PendingNewSubscriptionPaths;
+            var pendingSubsCopy = pendingSubs == null
+                ? null
+                : new Dictionary<string, string>(pendingSubs, StringComparer.Ordinal);
+
+            return new RuntimeJournalSnapshot
+            {
+                GamAppliedRuntimeBaselineInitialized = target.GamAppliedRuntimeBaselineInitialized,
+                LastGamAppliedAddonStates = new Dictionary<string, bool>(
+                    target.LastGamAppliedAddonStates,
+                    StringComparer.Ordinal),
+                LastGamAppliedRuntimeAtUtc = target.LastGamAppliedRuntimeAtUtc,
+                LastGamAppliedStateStorePath = target.LastGamAppliedStateStorePath,
+                GmodObservationBaselineInitialized = target.GmodObservationBaselineInitialized,
+                LastObservedGmodAddonStates = new Dictionary<string, bool>(
+                    target.LastObservedGmodAddonStates,
+                    StringComparer.Ordinal),
+                LastObservedGmodRuntimeAtUtc = target.LastObservedGmodRuntimeAtUtc,
+                LastObservedGmodStateStorePath = target.LastObservedGmodStateStorePath,
+                PendingMembershipApply = retryCopy,
+                PendingNewSubscriptionPaths = pendingSubsCopy
+            };
+        }
+
+        private static void RestoreRuntimeJournalSnapshot(
+            Configuration target,
+            RuntimeJournalSnapshot snapshot,
+            PendingGamRuntimeWrite durablePendingIntent)
+        {
+            target.GamAppliedRuntimeBaselineInitialized = snapshot.GamAppliedRuntimeBaselineInitialized;
+            target.LastGamAppliedAddonStates = new Dictionary<string, bool>(
+                snapshot.LastGamAppliedAddonStates,
+                StringComparer.Ordinal);
+            target.LastGamAppliedRuntimeAtUtc = snapshot.LastGamAppliedRuntimeAtUtc;
+            target.LastGamAppliedStateStorePath = snapshot.LastGamAppliedStateStorePath;
+            target.GmodObservationBaselineInitialized = snapshot.GmodObservationBaselineInitialized;
+            target.LastObservedGmodAddonStates = new Dictionary<string, bool>(
+                snapshot.LastObservedGmodAddonStates,
+                StringComparer.Ordinal);
+            target.LastObservedGmodRuntimeAtUtc = snapshot.LastObservedGmodRuntimeAtUtc;
+            target.LastObservedGmodStateStorePath = snapshot.LastObservedGmodStateStorePath;
+            target.PendingGamRuntimeWrite = durablePendingIntent;
+            if (target.PathState != null)
+            {
+                target.PathState.PendingMembershipApply = snapshot.PendingMembershipApply;
+                target.PathState.PendingNewSubscriptionPaths = snapshot.PendingNewSubscriptionPaths;
             }
         }
 
@@ -939,22 +1038,47 @@ namespace GmodAddonManager.Core.Services
             bool allowConflictSupersede = true)
         {
             var pendingAtStart = CapturePendingRuntimeApply();
+            StateMatchResult result;
+            string? deferredConflictOperationId = null;
+            var shouldDeferQueue = false;
+
             await _runtimeReconcileGate.WaitAsync();
             try
             {
-                var result = await UpdateAddonStatesCoreAsync(
+                result = await UpdateAddonStatesCoreAsync(
                     logEvents,
                     parentOperationId,
                     progress,
                     observeExternalChanges,
                     allowConflictSupersede);
+                if (!result.Succeeded && result.FailureCode == "gmod_running_deferred")
+                {
+                    shouldDeferQueue = true;
+                    deferredConflictOperationId =
+                        allowConflictSupersede &&
+                        configuration.PendingGamRuntimeWrite?.ConflictDetected == true
+                            ? configuration.PendingGamRuntimeWrite.OperationId
+                            : null;
+                }
                 CompletePendingRuntimeApply(pendingAtStart, result);
-                return result;
             }
             finally
             {
                 _runtimeReconcileGate.Release();
             }
+
+            if (shouldDeferQueue)
+            {
+                var queued = QueueRuntimeApplyOrRemember(
+                    "DeferRuntimeApplyIfGmodRunning",
+                    propagateQueueFailure: true);
+                if (queued && !string.IsNullOrWhiteSpace(deferredConflictOperationId))
+                {
+                    await FinalizeRuntimeAttributionConflictAsync(deferredConflictOperationId);
+                }
+            }
+
+            return result;
         }
 
         private async Task<StateMatchResult> UpdateAddonStatesCoreAsync(
@@ -1516,9 +1640,19 @@ namespace GmodAddonManager.Core.Services
                             [addonId] = previousState
                         }
                     };
-                    undoManager.RecordAction(undoAction);
 
                     asset.SetAddonState(addonId, state);
+                    try
+                    {
+                        SaveConfigurationImmediatelySynchronously();
+                    }
+                    catch
+                    {
+                        asset.SetAddonState(addonId, previousState);
+                        throw;
+                    }
+
+                    undoManager.RecordAction(undoAction);
                 }
                 else
                 {
@@ -1559,23 +1693,45 @@ namespace GmodAddonManager.Core.Services
             }
             catch (Exception ex)
             {
-                assetStatesGate.Wait();
-                try
+                var isStrictBlock = FindStrictLinkModeException(ex) != null;
+                if (isStrictBlock)
                 {
-                    asset.SetAddonState(addonId, previousState);
-                    if (undoAction != null)
+                    assetStatesGate.Wait();
+                    try
                     {
-                        undoManager.RemoveAction(undoAction);
+                        // Compensate only if no newer mutation superseded this addon state.
+                        if (asset.GetAddonState(addonId) == state)
+                        {
+                            asset.SetAddonState(addonId, previousState);
+                            try
+                            {
+                                SaveConfigurationImmediatelySynchronously();
+                            }
+                            catch (Exception compSaveEx)
+                            {
+                                SafeLogWarning(
+                                    $"Failed to persist compensating rollback after strict-link block: {compSaveEx.Message}",
+                                    "SetAddonState");
+                            }
+                            if (undoAction != null)
+                            {
+                                undoManager.RemoveAction(undoAction);
+                            }
+                        }
+                    }
+                    finally
+                    {
+                        assetStatesGate.Release();
                     }
                 }
-                finally
+                else
                 {
-                    assetStatesGate.Release();
+                    QueueRuntimeApplyOrRemember("SetAddonState");
                 }
                 stopwatch!.Stop();
                 var afterSnapshot = CaptureState();
                 var afterHash = ComputeStateHash(afterSnapshot);
-                var errorCode = FindStrictLinkModeException(ex) != null
+                var errorCode = isStrictBlock
                     ? "strict_link_copy_blocked"
                     : "toggle_failed";
 
@@ -1608,6 +1764,7 @@ namespace GmodAddonManager.Core.Services
                 return;
             }
 
+            int totalCommitted = 0;
             assetStatesGate.Wait();
             try
             {
@@ -1635,6 +1792,11 @@ namespace GmodAddonManager.Core.Services
                     previousAddonStates[addonId] = asset.GetAddonState(addonId);
                 }
 
+                foreach (var addonId in targetIds)
+                {
+                    asset.SetAddonState(addonId, state);
+                }
+
                 undoManager.RecordAction(new UndoAction(
                     UndoActionType.AddonStateChanged,
                     $"Changed {targetIds.Count} addons to {GetStateDisplayName(state)}")
@@ -1645,21 +1807,20 @@ namespace GmodAddonManager.Core.Services
                     PreviousAddonStates = previousAddonStates,
                     NewAddonState = state
                 });
-
-                var total = targetIds.Count;
-                progress?.Report((0, total));
-
-                var current = 0;
-                foreach (var addonId in targetIds)
-                {
-                    asset.SetAddonState(addonId, state);
-                    current++;
-                    progress?.Report((current, total));
-                }
+                totalCommitted = targetIds.Count;
             }
             finally
             {
                 assetStatesGate.Release();
+            }
+
+            if (progress != null && totalCommitted > 0)
+            {
+                progress.Report((0, totalCommitted));
+                for (var i = 1; i <= totalCommitted; i++)
+                {
+                    progress.Report((i, totalCommitted));
+                }
             }
         }
         

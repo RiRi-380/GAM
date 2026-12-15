@@ -628,9 +628,21 @@ namespace GmodAddonManager.Core.Services
             }
             catch (Exception rollbackEx)
             {
-                errorHandler.HandleWarning(
+                SafeLogWarning(
                     $"Failed to restore in-memory configuration after {operationName} error: {rollbackEx.Message}",
                     operationName);
+            }
+        }
+
+        private void SafeLogWarning(string message, string context)
+        {
+            try
+            {
+                errorHandler.HandleWarning(message, context);
+            }
+            catch
+            {
+                // Never allow a secondary warning sink error to mask a primary transaction failure.
             }
         }
 

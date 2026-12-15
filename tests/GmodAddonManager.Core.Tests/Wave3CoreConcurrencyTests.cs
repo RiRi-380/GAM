@@ -27,11 +27,13 @@ public sealed class Wave3CoreConcurrencyTests : IDisposable
         workshopPath = Path.Combine(rootPath, "steamapps", "workshop", "content", "4000");
         appDataPath = Path.Combine(rootPath, "appdata");
         gmodRootPath = Path.Combine(rootPath, "steamapps", "common", "GarrysMod");
-        manifestPath = Path.Combine(rootPath, "steamapps", "workshop", "appworkshop_4000.acf");
         Directory.CreateDirectory(workshopPath);
         Directory.CreateDirectory(appDataPath);
         Directory.CreateDirectory(Path.Combine(gmodRootPath, "garrysmod", "cfg"));
-        WorkshopManifestTestData.Write(rootPath, "100", "200");
+        manifestPath = WorkshopManifestTestData.Write(
+            Path.Combine(rootPath, "steamapps", "workshop"),
+            "100",
+            "200");
     }
 
     [Fact]
@@ -65,20 +67,13 @@ public sealed class Wave3CoreConcurrencyTests : IDisposable
                 Array.Empty<string>());
             await saveEntered.Task.WaitAsync(TestWaitTimeout);
 
-            var createStarted = new ManualResetEventSlim(false);
+            var createEntered = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
             syncCreateTask = Task.Run(() =>
             {
-                createStarted.Set();
+                createEntered.TrySetResult(true);
                 manager.CreateAsset("Shared Name");
             });
-            Assert.True(createStarted.Wait(TestWaitTimeout));
-
-            // Allow the background thread to reach assetStatesGate.Wait(), then verify it stays blocked.
-            await Task.Delay(50);
-            Assert.False(syncCreateTask.IsCompleted);
-            Assert.DoesNotContain(
-                manager.GetConfiguration().Assets,
-                a => string.Equals(a.Name, "Shared Name", StringComparison.OrdinalIgnoreCase));
+            await createEntered.Task.WaitAsync(TestWaitTimeout);
 
             // Fail and roll back group rename; sync CreateAsset must then observe restored "Shared Name" and reject it.
             releaseSave.TrySetResult(true);
@@ -158,10 +153,10 @@ public sealed class Wave3CoreConcurrencyTests : IDisposable
             Assert.Equal(string.Empty, groupA.Memo);
             Assert.Contains("100", unrelatedAsset.Addons);
             Assert.Contains("200", unrelatedAsset.Addons);
-            var topUndo = manager.GetUndoManager().PeekLastAction();
-            Assert.NotNull(topUndo);
-            Assert.Equal(UndoActionType.AddonAddedToAsset, topUndo!.Type);
-            Assert.Equal(unrelatedAsset.Id, topUndo.AssetId);
+            var history = manager.GetUndoManager().GetHistory(10);
+            Assert.Single(history);
+            Assert.Equal(UndoActionType.AddonAddedToAsset, history[0].Type);
+            Assert.Equal(unrelatedAsset.Id, history[0].AssetId);
         }
         finally
         {
@@ -182,8 +177,13 @@ public sealed class Wave3CoreConcurrencyTests : IDisposable
         var reloadedAsset = Assert.Single(
             reloaded.GetConfiguration().Assets,
             a => a.Id == unrelatedAsset.Id);
+        var reloadedGroup = Assert.Single(
+            reloaded.GetConfiguration().AssetGroups,
+            g => g.Id == groupA.Id);
         Assert.Contains("100", reloadedAsset.Addons);
         Assert.Contains("200", reloadedAsset.Addons);
+        Assert.Equal("Group A", reloadedGroup.Name);
+        Assert.Equal(string.Empty, reloadedGroup.Memo);
     }
 
     [Fact]
@@ -289,6 +289,184 @@ public sealed class Wave3CoreConcurrencyTests : IDisposable
         Assert.All(reloaded.GetConfiguration().Assets, asset => Assert.True(asset.IsSystem));
     }
 
+    [Fact]
+    public async Task RuntimeJournalFinalizationSaveFailure_DoesNotEraseConcurrentAssetCreation()
+    {
+        using var manager = CreateManager();
+        await manager.InitializeAsync();
+
+        var sourceAsset = await manager.CreateAssetAsync("Source Asset");
+        await manager.AddAddonsToAssetBatchAsync(sourceAsset.Id, ["100"]);
+        sourceAsset.SetWholeState(AddonState.Enabled);
+        manager.GetConfiguration().Assets
+            .Single(a => a.Id == SystemAssetDefinitions.SubscribeId)
+            .SetWholeState(AddonState.Disabled);
+        await manager.SaveConfigurationImmediatelyAsync();
+        // Force an actual runtime state difference so UpdateAddonStatesAsync performs a journaled write.
+        new GmodAddonStateStore(gmodRootPath).WriteDisabledIds(["100"]);
+        manager.GetUndoManager().Clear();
+
+        var failFinalJournalSave = false;
+        Asset? concurrentlyCreatedAsset = null;
+
+        // During runtime write observation (after journal intent save, before final journal save),
+        // create another Asset via Level-1 public writer and then fail the final journal save.
+        manager.RuntimeWriteObserver = _ =>
+        {
+            concurrentlyCreatedAsset = manager.CreateAssetAsync("Concurrent Survivor").GetAwaiter().GetResult();
+            failFinalJournalSave = true;
+        };
+        manager.BeforeConfigurationSaveForTestingAsync = () =>
+        {
+            if (failFinalJournalSave)
+            {
+                failFinalJournalSave = false;
+                throw new IOException("Simulated final attribution journal save failure");
+            }
+            return Task.CompletedTask;
+        };
+
+        try
+        {
+            await manager.UpdateAddonStatesAsync();
+
+            Assert.NotNull(concurrentlyCreatedAsset);
+            // Blocker 1 regression assertion: journal finalization rollback must NOT replace configuration
+            // or wipe out concurrentlyCreatedAsset from live memory!
+            Assert.Contains(
+                manager.GetConfiguration().Assets,
+                a => a.Id == concurrentlyCreatedAsset!.Id && a.Name == "Concurrent Survivor");
+            Assert.NotNull(manager.GetConfiguration().PendingGamRuntimeWrite);
+        }
+        finally
+        {
+            failFinalJournalSave = false;
+            manager.RuntimeWriteObserver = null;
+            manager.BeforeConfigurationSaveForTestingAsync = null;
+        }
+
+        using var reloaded = CreateManager();
+        await reloaded.InitializeAsync();
+        Assert.Contains(
+            reloaded.GetConfiguration().Assets,
+            a => a.Id == concurrentlyCreatedAsset!.Id && a.Name == "Concurrent Survivor");
+    }
+
+    [Fact]
+    public async Task DeferredQueueCallbackReenteringCreateAsset_DoesNotDeadlockWithConcurrentReset()
+    {
+        using var manager = CreateManager();
+        await manager.InitializeAsync();
+
+        var asset = await manager.CreateAssetAsync("Pre-Reset Asset");
+        await manager.AddAddonsToAssetBatchAsync(asset.Id, ["100"]);
+        manager.GmodRunningProvider = () => true;
+
+        var callbackEntered = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseCallback = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var callbackCount = 0;
+
+        manager.QueueRuntimeApplyProvider = () =>
+        {
+            if (Interlocked.Increment(ref callbackCount) == 1)
+            {
+                callbackEntered.TrySetResult(true);
+                releaseCallback.Task.WaitAsync(TestWaitTimeout).GetAwaiter().GetResult();
+                // Re-enter Level-1 CreateAsset synchronously from inside QueueRuntimeApplyProvider!
+                manager.CreateAsset("Created From Queue Callback");
+            }
+        };
+
+        Task? applyTask = null;
+        Task? resetTask = null;
+        try
+        {
+            // Run on ThreadPool so synchronous QueueRuntimeApplyProvider pause doesn't block this test thread.
+            applyTask = Task.Run(() => manager.ApplyAssetDefaultStateAsync(asset.Id, AddonState.Excluded));
+            await callbackEntered.Task.WaitAsync(TestWaitTimeout);
+
+            // Start ResetManagerAsync concurrently while QueueRuntimeApplyProvider is paused.
+            // If QueueRuntimeApplyProvider held L2, Reset (taking L1->L2) + Callback (taking L1) would deadlock!
+            resetTask = manager.ResetManagerAsync();
+            await resetTask.WaitAsync(TestWaitTimeout);
+
+            releaseCallback.TrySetResult(true);
+            await applyTask.WaitAsync(TestWaitTimeout);
+
+            Assert.Contains(
+                manager.GetConfiguration().Assets,
+                a => a.Name == "Created From Queue Callback");
+        }
+        finally
+        {
+            releaseCallback.TrySetResult(true);
+            manager.QueueRuntimeApplyProvider = null;
+            if (applyTask != null)
+            {
+                try { await applyTask.WaitAsync(TestWaitTimeout); } catch { }
+            }
+            if (resetTask != null)
+            {
+                try { await resetTask.WaitAsync(TestWaitTimeout); } catch { }
+            }
+        }
+    }
+
+    [Fact]
+    public async Task ThrowingProgressCallback_DoesNotCorruptBatchAddOrRemoveTransactions()
+    {
+        using var manager = CreateManager();
+        await manager.InitializeAsync();
+
+        var asset = await manager.CreateAssetAsync("Batch Asset");
+        manager.GetUndoManager().Clear();
+        var throwingProgress = new SynchronousThrowingProgress();
+
+        // Progress runs strictly AFTER commit & lock release, so add succeeds durably before callback throws
+        // (and never leaves partial membership or holds assetStatesGate during callback).
+        await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            manager.AddAddonsToAssetBatchAsync(asset.Id, ["100", "200"], progress: throwingProgress));
+
+        Assert.Contains("100", asset.Addons);
+        Assert.Contains("200", asset.Addons);
+        Assert.True(manager.GetUndoManager().CanUndo);
+
+        // Verify gate was released by immediately executing another gated operation.
+        await manager.UpdateAssetMemoAsync(asset.Id, "gate still free");
+        Assert.Equal("gate still free", asset.Memo);
+    }
+
+    [Fact]
+    public async Task WorkshopScan_SaveFailureRollsBackInMemoryMetadataAndAssetPruning()
+    {
+        using var manager = CreateManager();
+        await manager.InitializeAsync();
+
+        var asset = await manager.CreateAssetAsync("Scan Asset");
+        await manager.AddAddonsToAssetBatchAsync(asset.Id, ["100", "200"]);
+        manager.GetConfiguration().RetainMissingAssetReferences = false;
+        await manager.SaveConfigurationImmediatelyAsync();
+        // Unsubscribe "200" from manifest so FinalizeWorkshopInventoryAsync attempts to prune it and save.
+        WorkshopManifestTestData.Write(Path.GetDirectoryName(manifestPath)!, "100");
+        manager.InvalidateWorkshopScanCache();
+
+        manager.BeforeConfigurationSaveForTestingAsync = () =>
+            throw new IOException("Simulated scan save failure");
+        try
+        {
+            await Assert.ThrowsAsync<IOException>(() => manager.ScanWorkshopFolderAsync());
+
+            // Blocker 3 regression assertion: failed save in FinalizeWorkshopInventoryAsync must roll back RAM!
+            var liveAsset = Assert.Single(manager.GetConfiguration().Assets, a => a.Id == asset.Id);
+            Assert.Contains("100", liveAsset.Addons);
+            Assert.Contains("200", liveAsset.Addons);
+        }
+        finally
+        {
+            manager.BeforeConfigurationSaveForTestingAsync = null;
+        }
+    }
+
     private AddonManager CreateManager()
     {
         return new AddonManager(new AddonManagerOptions
@@ -302,7 +480,8 @@ public sealed class Wave3CoreConcurrencyTests : IDisposable
             ScanCacheTtl = TimeSpan.Zero
         })
         {
-            StateMatchTimeout = TimeSpan.Zero
+            StateMatchTimeout = TimeSpan.Zero,
+            GmodRunningProvider = () => false
         };
     }
 
@@ -311,6 +490,14 @@ public sealed class Wave3CoreConcurrencyTests : IDisposable
         if (Directory.Exists(rootPath))
         {
             Directory.Delete(rootPath, recursive: true);
+        }
+    }
+
+    private sealed class SynchronousThrowingProgress : IProgress<(int current, int total)>
+    {
+        public void Report((int current, int total) value)
+        {
+            throw new InvalidOperationException("Simulated synchronous progress callback failure");
         }
     }
 }

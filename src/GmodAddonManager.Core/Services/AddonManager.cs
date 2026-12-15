@@ -744,49 +744,70 @@ namespace GmodAddonManager.Core.Services
 
         private async Task EnsureAllAddonsInSubscribeAssetAsync()
         {
-            var subscribeAsset = configuration.Assets.FirstOrDefault(a => a.Id == SubscribeSystemAssetId);
-            if (subscribeAsset == null)
-            {
-                subscribeAsset = new Asset("Subscribe Asset", true)
-                {
-                    Id = SubscribeSystemAssetId
-                };
-                configuration.Assets.Insert(0, subscribeAsset);
-            }
-
-            var needsSave =
-                subscribeAsset.Name != "Subscribe Asset" ||
-                !subscribeAsset.IsSystem ||
-                !subscribeAsset.ContainsAllAddons() ||
-                subscribeAsset.Addons.Count != 1 ||
-                subscribeAsset.AddonStates.Count > 0;
-
-            subscribeAsset.Name = "Subscribe Asset";
-            subscribeAsset.IsSystem = true;
-            subscribeAsset.IsFavorite = false;
-            subscribeAsset.SetAllAddons();
-            subscribeAsset.AddonStates.Clear();
-
             var snapshot = GetWorkshopSnapshotFromCache();
-            var observation = ObserveSubscriptions(configuration, snapshot);
-            PendingDownloadCount = observation.PendingDownloadCount;
-            needsSave |= observation.Changed;
-
+            SubscriptionObservationResult observation;
             SmartAssetReconciliationResult? smartReconciliation = null;
-            if (snapshot.IsAuthoritative &&
-                configuration.Assets.Any(asset => asset.IsSmart))
-            {
-                needsSave |= RefreshClassificationMetadataForIds(
-                    snapshot.SubscribedIds);
-                smartReconciliation = smartAssetReconciliationService.Reconcile(
-                    configuration,
-                    snapshot.SubscribedIds);
-                needsSave |= smartReconciliation.ConfigurationChanged;
-            }
 
-            if (needsSave)
+            await assetStatesGate.WaitAsync();
+            try
             {
-                await SaveConfigurationImmediatelyAsync();
+                var rollback = CloneConfiguration(configuration);
+                var previousPendingDownloadCount = PendingDownloadCount;
+                try
+                {
+                    var subscribeAsset = configuration.Assets.FirstOrDefault(a => a.Id == SubscribeSystemAssetId);
+                    if (subscribeAsset == null)
+                    {
+                        subscribeAsset = new Asset("Subscribe Asset", true)
+                        {
+                            Id = SubscribeSystemAssetId
+                        };
+                        configuration.Assets.Insert(0, subscribeAsset);
+                    }
+
+                    var needsSave =
+                        subscribeAsset.Name != "Subscribe Asset" ||
+                        !subscribeAsset.IsSystem ||
+                        !subscribeAsset.ContainsAllAddons() ||
+                        subscribeAsset.Addons.Count != 1 ||
+                        subscribeAsset.AddonStates.Count > 0;
+
+                    subscribeAsset.Name = "Subscribe Asset";
+                    subscribeAsset.IsSystem = true;
+                    subscribeAsset.IsFavorite = false;
+                    subscribeAsset.SetAllAddons();
+                    subscribeAsset.AddonStates.Clear();
+
+                    observation = ObserveSubscriptions(configuration, snapshot);
+                    PendingDownloadCount = observation.PendingDownloadCount;
+                    needsSave |= observation.Changed;
+
+                    if (snapshot.IsAuthoritative &&
+                        configuration.Assets.Any(asset => asset.IsSmart))
+                    {
+                        needsSave |= RefreshClassificationMetadataForIds(
+                            snapshot.SubscribedIds);
+                        smartReconciliation = smartAssetReconciliationService.Reconcile(
+                            configuration,
+                            snapshot.SubscribedIds);
+                        needsSave |= smartReconciliation.ConfigurationChanged;
+                    }
+
+                    if (needsSave)
+                    {
+                        await SaveConfigurationImmediatelyAsync();
+                    }
+                }
+                catch
+                {
+                    RestoreConfigurationSafely(rollback, nameof(EnsureAllAddonsInSubscribeAssetAsync));
+                    PendingDownloadCount = previousPendingDownloadCount;
+                    throw;
+                }
+            }
+            finally
+            {
+                assetStatesGate.Release();
             }
 
             await ApplyMembershipChangesAsync(
@@ -1042,104 +1063,125 @@ namespace GmodAddonManager.Core.Services
                 return;
             }
 
+            var shouldQueueDeferredApply = false;
             await _runtimeReconcileGate.WaitAsync();
             try
             {
-                // Neither a scoped write nor a new queue entry may adopt another install.
-                if (HasActiveTrial || !AllowsAutomaticRuntimeApply())
-                    return;
-
-                // Compare both configurations against the same GMod-side
-                // observation. An interrupted write cannot be superseded here.
-                var priorObservation = string.Equals(configuration.LastObservedGmodStateStorePath,
-                    RuntimeStateStorePath, StringComparison.OrdinalIgnoreCase)
-                    ? configuration.LastObservedGmodAddonStates : null;
-                var reconciliation =
-                    await TryReconcileGmodDisabledAddonsFromRuntimeAsync(
-                        operationName + ".ReconcileGmodState",
-                        subscribedIds);
-                if (configuration.PendingGamRuntimeWrite != null ||
-                    reconciliation?.PendingRecovery is PendingGamRuntimeWriteRecovery.NotApplied
-                        or PendingGamRuntimeWriteRecovery.Conflicted)
+                do
                 {
-                    await SetMembershipRetryAsync(null);
-                    return;
-                }
+                    // Neither a scoped write nor a new queue entry may adopt another install.
+                    if (HasActiveTrial || !AllowsAutomaticRuntimeApply())
+                        break;
 
-                var changedTargets = GetChangedMembershipTargets(
-                    subscribedIds, smartChanges, removedAssets);
-                MergeUnappliedMembershipTargets(subscribedIds, changedTargets, priorObservation, out var hasFreshChanges);
-                if (changedTargets.Count == 0)
-                    await SetMembershipRetryAsync(null);
+                    // Compare both configurations against the same GMod-side
+                    // observation. An interrupted write cannot be superseded here.
+                    var priorObservation = string.Equals(configuration.LastObservedGmodStateStorePath,
+                        RuntimeStateStorePath, StringComparison.OrdinalIgnoreCase)
+                        ? configuration.LastObservedGmodAddonStates : null;
+                    var reconciliation =
+                        await TryReconcileGmodDisabledAddonsFromRuntimeAsync(
+                            operationName + ".ReconcileGmodState",
+                            subscribedIds);
+                    if (configuration.PendingGamRuntimeWrite != null ||
+                        reconciliation?.PendingRecovery is PendingGamRuntimeWriteRecovery.NotApplied
+                            or PendingGamRuntimeWriteRecovery.Conflicted)
+                    {
+                        await SetMembershipRetryAsync(null);
+                        break;
+                    }
 
-                if (reconciliation == null)
-                {
-                    // Never write without a valid observation. A running game
-                    // still needs its normal exit-time reconcile for a confirmed
-                    // desired change, provided no unresolved journal exists.
+                    var changedTargets = GetChangedMembershipTargets(
+                        subscribedIds, smartChanges, removedAssets);
+                    MergeUnappliedMembershipTargets(subscribedIds, changedTargets, priorObservation, out var hasFreshChanges);
+                    if (changedTargets.Count == 0)
+                        await SetMembershipRetryAsync(null);
+
+                    if (reconciliation == null)
+                    {
+                        // Never write without a valid observation. A running game
+                        // still needs its normal exit-time reconcile for a confirmed
+                        // desired change, provided no unresolved journal exists.
+                        if (hasFreshChanges && IsGmodCurrentlyRunning())
+                        {
+                            shouldQueueDeferredApply = true;
+                        }
+                        else if (changedTargets.Count > 0)
+                        {
+                            await SetMembershipRetryAsync(changedTargets);
+                        }
+                        break;
+                    }
+
+                    var pendingIds = new HashSet<string>(changedTargets.Keys, StringComparer.Ordinal);
+                    if (observation != null)
+                    {
+                        // A new subscription needs an initial application even when
+                        // its Smart membership is neutral. Apply overlapping IDs once.
+                        var newIds = GetPendingNewSubscriptionIds(subscribedIds);
+                        hasFreshChanges |= observation.NewlySubscribedIds.Any(newIds.Contains);
+                        pendingIds.UnionWith(newIds);
+                    }
+                    if (pendingIds.Count == 0)
+                    {
+                        break;
+                    }
+
+                    if (IsGmodCurrentlyRunning())
+                    {
+                        if (hasFreshChanges)
+                            shouldQueueDeferredApply = true;
+                        else
+                            await SetMembershipRetryAsync(changedTargets);
+                        break;
+                    }
+
+                    if (changedTargets.Count > 0)
+                    {
+                        // Persist the scoped retry before attempting the replace. Successful
+                        // writes retire just their own IDs in RecordSuccessfulGamWrite.
+                        await SetMembershipRetryAsync(changedTargets);
+                        var scopedResult = await UpdateAddonStatesCoreAsync(
+                            logEvents: true,
+                            parentOperationId: null,
+                            progress: null,
+                            observeExternalChanges: false,
+                            allowConflictSupersede: false,
+                            runtimeScope: pendingIds,
+                            allowDeferral: hasFreshChanges);
+                        if (!scopedResult.Succeeded &&
+                            scopedResult.FailureCode == "gmod_running_deferred" &&
+                            hasFreshChanges)
+                        {
+                            shouldQueueDeferredApply = true;
+                        }
+                        break;
+                    }
+
+                    if (ApplyNewSubscriptionStates(pendingIds, allowDeferral: hasFreshChanges))
+                    {
+                        // Persist the metadata cache after the durable runtime journal.
+                        await SaveConfigurationImmediatelyAsync();
+                        break;
+                    }
+
                     if (hasFreshChanges && IsGmodCurrentlyRunning())
                     {
-                        QueueRuntimeApplyOrRemember(operationName);
+                        shouldQueueDeferredApply = true;
                     }
-                    else if (changedTargets.Count > 0)
-                    {
-                        await SetMembershipRetryAsync(changedTargets);
-                    }
-                    return;
-                }
 
-                var pendingIds = new HashSet<string>(changedTargets.Keys, StringComparer.Ordinal);
-                if (observation != null)
-                {
-                    // A new subscription needs an initial application even when
-                    // its Smart membership is neutral. Apply overlapping IDs once.
-                    var newIds = GetPendingNewSubscriptionIds(subscribedIds);
-                    hasFreshChanges |= observation.NewlySubscribedIds.Any(newIds.Contains);
-                    pendingIds.UnionWith(newIds);
+                    // The destination saved with the subscription owns the retry.
+                    // A failed file replacement never authorizes a full-profile apply.
                 }
-                if (pendingIds.Count == 0)
-                {
-                    return;
-                }
-
-                if (IsGmodCurrentlyRunning())
-                {
-                    if (hasFreshChanges)
-                        QueueRuntimeApplyOrRemember(operationName);
-                    else
-                        await SetMembershipRetryAsync(changedTargets);
-                    return;
-                }
-
-                if (changedTargets.Count > 0)
-                {
-                    // Persist the scoped retry before attempting the replace. Successful
-                    // writes retire just their own IDs in RecordSuccessfulGamWrite.
-                    await SetMembershipRetryAsync(changedTargets);
-                    await UpdateAddonStatesCoreAsync(
-                        logEvents: true,
-                        parentOperationId: null,
-                        progress: null,
-                        observeExternalChanges: false,
-                        allowConflictSupersede: false,
-                        runtimeScope: pendingIds,
-                        allowDeferral: hasFreshChanges);
-                    return;
-                }
-
-                if (ApplyNewSubscriptionStates(pendingIds, allowDeferral: hasFreshChanges))
-                {
-                    // Persist the metadata cache after the durable runtime journal.
-                    await SaveConfigurationImmediatelyAsync();
-                    return;
-                }
-
-                // The destination saved with the subscription owns the retry.
-                // A failed file replacement never authorizes a full-profile apply.
+                while (false);
             }
             finally
             {
                 _runtimeReconcileGate.Release();
+            }
+
+            if (shouldQueueDeferredApply)
+            {
+                QueueRuntimeApplyOrRemember(operationName);
             }
         }
 

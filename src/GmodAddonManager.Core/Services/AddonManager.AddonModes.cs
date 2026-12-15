@@ -35,6 +35,13 @@ namespace GmodAddonManager.Core.Services
 	                return;
 	            }
 
+	            if (IsGmodCurrentlyRunning())
+	            {
+	                DeferRuntimeApplyIfGmodRunning(allowConflictSupersede: true);
+	                throw new InvalidOperationException(
+	                    $"Failed to persist enabled state for addon {addonId}.");
+	            }
+
 	            _runtimeReconcileGate.Wait();
 	            try
 	            {
@@ -217,6 +224,13 @@ namespace GmodAddonManager.Core.Services
             {
                 modeStrategy.DisableAddon(this, addonId);
                 return;
+            }
+
+            if (IsGmodCurrentlyRunning())
+            {
+                DeferRuntimeApplyIfGmodRunning(allowConflictSupersede: true);
+                throw new InvalidOperationException(
+                    $"Failed to persist disabled state for addon {addonId}.");
             }
 
             _runtimeReconcileGate.Wait();

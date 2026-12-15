@@ -746,6 +746,7 @@ namespace GmodAddonManager.Core.Services
         public async Task ResetManagerAsync()
         {
             RequireNoActiveTrial();
+            string? deferredQueueOperation = null;
             await assetStatesGate.WaitAsync();
             var assetGateHeld = true;
             try
@@ -930,7 +931,11 @@ namespace GmodAddonManager.Core.Services
             assetGateHeld = false;
             try
             {
-                if (!DeferRuntimeApplyIfGmodRunning())
+                if (IsGmodCurrentlyRunning())
+                {
+                    deferredQueueOperation = "DeferRuntimeApplyIfGmodRunning";
+                }
+                else
                 {
                     var resetResult = await UpdateAddonStatesCoreAsync(
                         logEvents: true,
@@ -940,13 +945,15 @@ namespace GmodAddonManager.Core.Services
                     CompletePendingRuntimeApply(pendingAtStart, resetResult);
                     if (!resetResult.Succeeded)
                     {
-                        QueueRuntimeApplyOrRemember("ResetManagerAsync.ResultFailure");
+                        deferredQueueOperation = resetResult.FailureCode == "gmod_running_deferred"
+                            ? "DeferRuntimeApplyIfGmodRunning"
+                            : "ResetManagerAsync.ResultFailure";
                     }
                 }
             }
             catch (Exception ex)
             {
-                QueueRuntimeApplyOrRemember("ResetManagerAsync.Exception");
+                deferredQueueOperation = "ResetManagerAsync.Exception";
                 errorHandler.HandleError(
                     ex,
                     "GAM reset was saved; runtime reconciliation was queued",
@@ -965,6 +972,13 @@ namespace GmodAddonManager.Core.Services
                 {
                     assetStatesGate.Release();
                 }
+            }
+
+            if (deferredQueueOperation != null)
+            {
+                QueueRuntimeApplyOrRemember(
+                    deferredQueueOperation,
+                    propagateQueueFailure: deferredQueueOperation == "DeferRuntimeApplyIfGmodRunning");
             }
         }
         

@@ -30,6 +30,9 @@ namespace GmodAddonManager.Core.Services
         public async Task<bool> UndoLastActionAsync(UndoAction? expectedAction)
         {
             RequireNoActiveTrial();
+            Func<Task>? postCommitRuntimeReconcile = null;
+            bool result;
+
             await assetStatesGate.WaitAsync();
             try
             {
@@ -40,18 +43,25 @@ namespace GmodAddonManager.Core.Services
                 {
                     return false;
                 }
-                return await UndoLastActionCoreAsync();
+                (result, postCommitRuntimeReconcile) = await UndoLastActionCoreAsync();
             }
             finally
             {
                 assetStatesGate.Release();
             }
+
+            if (postCommitRuntimeReconcile != null)
+            {
+                await postCommitRuntimeReconcile();
+            }
+
+            return result;
         }
 
-        private async Task<bool> UndoLastActionCoreAsync()
+        private async Task<(bool Succeeded, Func<Task>? PostCommitRuntimeReconcile)> UndoLastActionCoreAsync()
         {
             var action = undoManager.PopLastAction();
-            if (action == null) return false;
+            if (action == null) return (false, null);
 
             var operationId = eventLogger.NewOperationId();
             var beforeSnapshot = CaptureState();
@@ -663,37 +673,56 @@ namespace GmodAddonManager.Core.Services
                     TryDeleteImportedAssetImage(imagePath);
                 }
 
+                Func<Task>? postCommitReconcile = null;
                 if (removedByUndo != null)
                 {
                     var affected = GetUndoRuntimeAssets(removedByUndo, action);
                     if (affected.Any(asset => asset.State != AddonState.Disabled && asset.Addons.Count > 0))
                     {
-                        await ApplyMembershipChangesAsync(
-                            GetWorkshopSnapshotFromCache(),
-                            "UndoAsync.RemovedAssets",
-                            removedAssets: affected);
+                        var removedSnapshot = GetWorkshopSnapshotFromCache();
+                        postCommitReconcile = async () =>
+                        {
+                            try
+                            {
+                                await ApplyMembershipChangesAsync(
+                                    removedSnapshot,
+                                    "UndoAsync.RemovedAssets",
+                                    removedAssets: affected);
+                            }
+                            catch (Exception ex)
+                            {
+                                errorHandler.HandleError(
+                                    ex,
+                                    "Undo was saved, but a subsequent step failed.",
+                                    ErrorSeverity.Warning);
+                            }
+                        };
                     }
                 }
                 else if (requiresRuntimeReconcile)
                 {
-                    try
+                    postCommitReconcile = () =>
                     {
-                        UpdateAddonStates();
-                    }
-                    catch (Exception ex)
-                    {
-                        // The desired state is already durable. Runtime failure follows
-                        // the same latest-full-reconcile contract as other mutations.
-                        QueueRuntimeApplyOrRemember("UndoAsync.RuntimeReconcile");
-                        errorHandler.HandleError(
-                            ex,
-                            "Undo was saved; runtime reconciliation was queued",
-                            ErrorSeverity.Warning);
-                    }
+                        try
+                        {
+                            UpdateAddonStates();
+                        }
+                        catch (Exception ex)
+                        {
+                            // The desired state is already durable. Runtime failure follows
+                            // the same latest-full-reconcile contract as other mutations.
+                            QueueRuntimeApplyOrRemember("UndoAsync.RuntimeReconcile");
+                            errorHandler.HandleError(
+                                ex,
+                                "Undo was saved; runtime reconciliation was queued",
+                                ErrorSeverity.Warning);
+                        }
+                        return Task.CompletedTask;
+                    };
                 }
-                
+
                 success = true;
-                return true;
+                return (true, postCommitReconcile);
             }
             catch (Exception ex)
             {
@@ -708,7 +737,7 @@ namespace GmodAddonManager.Core.Services
                         "Undo was saved, but a subsequent step failed.",
                         ErrorSeverity.Warning);
                     success = true;
-                    return true;
+                    return (true, null);
                 }
 
                 try
@@ -736,7 +765,7 @@ namespace GmodAddonManager.Core.Services
                     errorCode = "undo_failed";
                 }
 
-                return false;
+                return (false, null);
             }
             finally
             {

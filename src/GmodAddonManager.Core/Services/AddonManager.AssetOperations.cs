@@ -367,7 +367,8 @@ namespace GmodAddonManager.Core.Services
                         : null;
                     var addonName = addonInfo?.Title ?? addedAddonId;
 
-                    undoManager.RecordAction(new UndoAction(
+                    var rollback = CloneConfiguration(configuration);
+                    var undoAction = new UndoAction(
                         UndoActionType.AddonAddedToAsset,
                         $"Added '{addonName}' to asset '{asset.Name}'")
                     {
@@ -377,46 +378,57 @@ namespace GmodAddonManager.Core.Services
                         AddonName = addonName,
                         AffectedAddonIds = new List<string> { addedAddonId },
                         AddonState = state
-                    });
+                    };
 
-                    // Initialize WorkshopIconResolver
-                    if (assetId == "junction-system-asset")
+                    try
                     {
                         // Initialize WorkshopIconResolver
-                        var sourceAssets = new List<string>();
-                        foreach (var sourceAsset in configuration.Assets)
+                        if (assetId == "junction-system-asset")
                         {
-                            if (sourceAsset.Id != "junction-system-asset" &&
-                                (sourceAsset.Addons.Contains(addedAddonId) || sourceAsset.ContainsAllAddons()))
+                            // Initialize WorkshopIconResolver
+                            var sourceAssets = new List<string>();
+                            foreach (var sourceAsset in configuration.Assets)
                             {
-                                sourceAssets.Add(sourceAsset.Id);
+                                if (sourceAsset.Id != "junction-system-asset" &&
+                                    (sourceAsset.Addons.Contains(addedAddonId) || sourceAsset.ContainsAllAddons()))
+                                {
+                                    sourceAssets.Add(sourceAsset.Id);
+                                }
+                            }
+
+                            if (sourceAssets.Count > 0)
+                            {
+                                configuration.JunctionHistory[addedAddonId] = sourceAssets;
+                            }
+
+                            // Initialize WorkshopIconResolver
+                            foreach (var otherAsset in configuration.Assets)
+                            {
+                                if (otherAsset.Id != "junction-system-asset")
+                                {
+                                    if (otherAsset.ContainsAllAddons())
+                                    {
+                                        // Initialize WorkshopIconResolver
+                                        otherAsset.AddonStates[addedAddonId] = AddonState.Excluded;
+                                    }
+                                    else
+                                    {
+                                        otherAsset.RemoveAddon(addedAddonId);
+                                    }
+                                }
                             }
                         }
 
-                        if (sourceAssets.Count > 0)
-                        {
-                            configuration.JunctionHistory[addedAddonId] = sourceAssets;
-                        }
-
-                        // Initialize WorkshopIconResolver
-                        foreach (var otherAsset in configuration.Assets)
-                        {
-                            if (otherAsset.Id != "junction-system-asset")
-                            {
-                                if (otherAsset.ContainsAllAddons())
-                                {
-                                    // Initialize WorkshopIconResolver
-                                    otherAsset.AddonStates[addedAddonId] = AddonState.Excluded;
-                                }
-                                else
-                                {
-                                    otherAsset.RemoveAddon(addedAddonId);
-                                }
-                            }
-                        }
+                        asset.AddAddon(addedAddonId, state);
+                        SaveConfigurationImmediatelySynchronously();
+                    }
+                    catch
+                    {
+                        RestoreConfigurationSafely(rollback, nameof(AddAddonToAsset));
+                        throw;
                     }
 
-                    asset.AddAddon(addedAddonId, state);
+                    undoManager.RecordAction(undoAction);
                 }
             }
             finally
@@ -533,27 +545,21 @@ namespace GmodAddonManager.Core.Services
                     AddonState = state
                 };
 
-                var total = addedAddonIds.Count;
-                progress?.Report((0, total));
-
-                var current = 0;
-                foreach (var id in addedAddonIds)
-                {
-                    asset.AddAddon(id, state);
-                    current++;
-                    progress?.Report((current, total));
-                }
-
+                var originalAddons = asset.Addons.ToList();
+                var originalAddonStates = new Dictionary<string, AddonState>(asset.AddonStates);
                 try
                 {
+                    foreach (var id in addedAddonIds)
+                    {
+                        asset.AddAddon(id, state);
+                    }
+
                     await Task.Run(SaveConfigurationImmediatelyAsync);
                 }
                 catch
                 {
-                    foreach (var addonId in addedAddonIds)
-                    {
-                        asset.RemoveAddon(addonId);
-                    }
+                    asset.Addons = originalAddons;
+                    asset.AddonStates = originalAddonStates;
                     throw;
                 }
 
@@ -562,6 +568,16 @@ namespace GmodAddonManager.Core.Services
             finally
             {
                 assetStatesGate.Release();
+            }
+
+            if (progress != null)
+            {
+                var total = addedAddonIds.Count;
+                progress.Report((0, total));
+                for (var current = 1; current <= total; current++)
+                {
+                    progress.Report((current, total));
+                }
             }
 
             try
@@ -631,6 +647,8 @@ namespace GmodAddonManager.Core.Services
             string? singleAddonId = null;
             var removedCount = 0;
 
+            var progressTotal = 0;
+
             assetStatesGate.Wait();
             try
             {
@@ -684,6 +702,7 @@ namespace GmodAddonManager.Core.Services
                 }
 
                 removedCount = removedAddonIds.Count;
+                progressTotal = normalizedAddonIds.Count;
                 string description;
                 string? addonName = null;
                 AddonState? singleAddonState = null;
@@ -719,10 +738,6 @@ namespace GmodAddonManager.Core.Services
                     PreviousAddonStates = previousStates
                 };
 
-                var total = normalizedAddonIds.Count;
-                progress?.Report((0, total));
-                var current = 0;
-
                 try
                 {
                     foreach (var addonId in normalizedAddonIds)
@@ -731,26 +746,15 @@ namespace GmodAddonManager.Core.Services
                         {
                             asset.RemoveAddon(addonId);
                         }
-
-                        current++;
-                        progress?.Report((current, total));
                     }
 
-                    try
-                    {
-                        SaveConfigurationImmediatelySynchronously();
-                    }
-                    catch
-                    {
-                        asset.Addons = originalAddons;
-                        asset.AddonStates = originalAddonStates;
-                        throw;
-                    }
-
+                    SaveConfigurationImmediatelySynchronously();
                     undoManager.RecordAction(undoAction);
                 }
                 catch (Exception ex)
                 {
+                    asset.Addons = originalAddons;
+                    asset.AddonStates = originalAddonStates;
                     stopwatch.Stop();
                     var afterSnapshot = CaptureState();
                     var afterHash = ComputeStateHash(afterSnapshot);
@@ -777,6 +781,15 @@ namespace GmodAddonManager.Core.Services
             finally
             {
                 assetStatesGate.Release();
+            }
+
+            if (progress != null && progressTotal > 0)
+            {
+                progress.Report((0, progressTotal));
+                for (var current = 1; current <= progressTotal; current++)
+                {
+                    progress.Report((current, progressTotal));
+                }
             }
 
             try
@@ -817,7 +830,6 @@ namespace GmodAddonManager.Core.Services
                 return;
             }
 
-            UndoAction? undoAction = null;
             await assetStatesGate.WaitAsync();
             try
             {
@@ -825,18 +837,18 @@ namespace GmodAddonManager.Core.Services
                 var asset = configuration.Assets.FirstOrDefault(a => a.Id == assetId);
                 if (asset == null) return;
 
-                // Initialize WorkshopIconResolver
                 var addonIds = asset.ContainsAllAddons()
                     ? configuration.AddonMetadata.Keys.Where(id => id != "*").ToList()
                     : asset.Addons.Where(id => id != "*").ToList();
 
-                // Undo記録
+                var previousEnabled = asset.Enabled;
+                var previousRawAddonStates = new Dictionary<string, AddonState>(asset.AddonStates, StringComparer.Ordinal);
                 var previousAddonStates = new Dictionary<string, AddonState>();
                 foreach (var addonId in addonIds)
                 {
                     previousAddonStates[addonId] = asset.GetAddonState(addonId);
                 }
-                undoAction = new UndoAction(UndoActionType.AssetEnabled, $"Enabled asset '{asset.Name}'")
+                var undoAction = new UndoAction(UndoActionType.AssetEnabled, $"Enabled asset '{asset.Name}'")
                 {
                     AssetId = assetId,
                     AssetName = asset.Name,
@@ -847,37 +859,36 @@ namespace GmodAddonManager.Core.Services
                     IsAssetToggle = true,
                     NewAddonState = AddonState.Enabled
                 };
-                undoManager.RecordAction(undoAction);
 
-                asset.Enabled = true;
-
-                foreach (var addonId in addonIds)
+                try
                 {
-                    // Initialize WorkshopIconResolver
-                    if (asset.GetAddonState(addonId) != AddonState.Excluded)
+                    asset.Enabled = true;
+                    foreach (var addonId in addonIds)
                     {
-                        asset.SetAddonState(addonId, AddonState.Enabled);
+                        if (asset.GetAddonState(addonId) != AddonState.Excluded)
+                        {
+                            asset.SetAddonState(addonId, AddonState.Enabled);
+                        }
                     }
+
+                    await SaveConfigurationImmediatelyAsync();
                 }
+                catch
+                {
+                    asset.Enabled = previousEnabled;
+                    asset.AddonStates = previousRawAddonStates;
+                    throw;
+                }
+
+                undoManager.RecordAction(undoAction);
             }
             finally
             {
                 assetStatesGate.Release();
             }
 
-            // Initialize WorkshopIconResolver
-            try
-            {
-                using var suppressRecording = undoManager.SuppressRecording();
-                await UpdateAddonStatesAsync(progress);
-            }
-            finally
-            {
-                if (undoAction != null)
-                {
-                    undoManager.MoveToTop(undoAction);
-                }
-            }
+            using var suppressRecording = undoManager.SuppressRecording();
+            await UpdateAddonStatesAsync(progress);
         }
 
         public async Task DisableAssetAsync(string assetId, IProgress<(int current, int total)>? progress = null)
@@ -888,7 +899,6 @@ namespace GmodAddonManager.Core.Services
                 return;
             }
 
-            UndoAction? undoAction = null;
             await assetStatesGate.WaitAsync();
             try
             {
@@ -896,18 +906,18 @@ namespace GmodAddonManager.Core.Services
                 var asset = configuration.Assets.FirstOrDefault(a => a.Id == assetId);
                 if (asset == null) return;
 
-                // Initialize WorkshopIconResolver
                 var addonIds = asset.ContainsAllAddons()
                     ? configuration.AddonMetadata.Keys.Where(id => id != "*").ToList()
                     : asset.Addons.Where(id => id != "*").ToList();
 
-                // Undo記録
+                var previousEnabled = asset.Enabled;
+                var previousRawAddonStates = new Dictionary<string, AddonState>(asset.AddonStates, StringComparer.Ordinal);
                 var previousAddonStates = new Dictionary<string, AddonState>();
                 foreach (var addonId in addonIds)
                 {
                     previousAddonStates[addonId] = asset.GetAddonState(addonId);
                 }
-                undoAction = new UndoAction(UndoActionType.AssetDisabled, $"Disabled asset '{asset.Name}'")
+                var undoAction = new UndoAction(UndoActionType.AssetDisabled, $"Disabled asset '{asset.Name}'")
                 {
                     AssetId = assetId,
                     AssetName = asset.Name,
@@ -918,37 +928,36 @@ namespace GmodAddonManager.Core.Services
                     IsAssetToggle = true,
                     NewAddonState = AddonState.Disabled
                 };
-                undoManager.RecordAction(undoAction);
 
-                asset.Enabled = true;
-
-                foreach (var addonId in addonIds)
+                try
                 {
-                    // Initialize WorkshopIconResolver
-                    if (asset.GetAddonState(addonId) != AddonState.Excluded)
+                    asset.Enabled = true;
+                    foreach (var addonId in addonIds)
                     {
-                        asset.SetAddonState(addonId, AddonState.Disabled);
+                        if (asset.GetAddonState(addonId) != AddonState.Excluded)
+                        {
+                            asset.SetAddonState(addonId, AddonState.Disabled);
+                        }
                     }
+
+                    await SaveConfigurationImmediatelyAsync();
                 }
+                catch
+                {
+                    asset.Enabled = previousEnabled;
+                    asset.AddonStates = previousRawAddonStates;
+                    throw;
+                }
+
+                undoManager.RecordAction(undoAction);
             }
             finally
             {
                 assetStatesGate.Release();
             }
 
-            // Initialize WorkshopIconResolver
-            try
-            {
-                using var suppressRecording = undoManager.SuppressRecording();
-                await UpdateAddonStatesAsync(progress);
-            }
-            finally
-            {
-                if (undoAction != null)
-                {
-                    undoManager.MoveToTop(undoAction);
-                }
-            }
+            using var suppressRecording = undoManager.SuppressRecording();
+            await UpdateAddonStatesAsync(progress);
         }
 
         public async Task SetAssetEnabledAsync(
@@ -963,7 +972,6 @@ namespace GmodAddonManager.Core.Services
                 return;
             }
 
-            UndoAction? undoAction = null;
             await assetStatesGate.WaitAsync();
             try
             {
@@ -974,20 +982,34 @@ namespace GmodAddonManager.Core.Services
                     return;
                 }
 
-                undoAction = new UndoAction(
+                var previousEnabled = asset.Enabled;
+                var undoAction = new UndoAction(
                     enabled ? UndoActionType.AssetEnabled : UndoActionType.AssetDisabled,
                     $"{(enabled ? "Activated" : "Deactivated")} asset '{asset.Name}'")
                 {
                     AssetId = assetId,
                     AssetName = asset.Name,
-                    PreviousEnabledState = asset.Enabled,
+                    PreviousEnabledState = previousEnabled,
                     PreviousDefaultAddonState = asset.DefaultAddonState,
                     IsAssetToggle = true,
                     NewAddonState = asset.DefaultAddonState
                 };
-                undoManager.RecordAction(undoAction);
 
                 asset.Enabled = enabled;
+                if (updateAddonStates)
+                {
+                    try
+                    {
+                        await SaveConfigurationImmediatelyAsync();
+                    }
+                    catch
+                    {
+                        asset.Enabled = previousEnabled;
+                        throw;
+                    }
+                }
+
+                undoManager.RecordAction(undoAction);
             }
             finally
             {
@@ -999,18 +1021,8 @@ namespace GmodAddonManager.Core.Services
                 return;
             }
 
-            try
-            {
-                using var suppressRecording = undoManager.SuppressRecording();
-                await UpdateAddonStatesAsync(progress);
-            }
-            finally
-            {
-                if (undoAction != null)
-                {
-                    undoManager.MoveToTop(undoAction);
-                }
-            }
+            using var suppressRecording = undoManager.SuppressRecording();
+            await UpdateAddonStatesAsync(progress);
         }
 
         public async Task ApplyAssetDefaultStateAsync(string assetId, AddonState newDefaultState, IProgress<(int current, int total)>? progress = null)
