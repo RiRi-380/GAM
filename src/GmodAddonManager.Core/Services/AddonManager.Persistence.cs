@@ -21,134 +21,179 @@ namespace GmodAddonManager.Core.Services
     {
         public async Task LoadConfigurationAsync()
         {
-            var backupPath = configPath + ".bak";
-            if (File.Exists(configPath) || File.Exists(backupPath))
+            string? backupRecoveredWarning = null;
+            string? migratedInfo = null;
+            Exception? loadException = null;
+
+            // Ordered exclusive reload boundary (L1 -> L2 -> L3) so no concurrent
+            // mutation, runtime apply, or in-flight save can interleave with reload.
+            await assetStatesGate.WaitAsync();
+            try
             {
+                await _runtimeReconcileGate.WaitAsync();
                 try
                 {
-                    (string Json, JObject Raw, Configuration Value) loaded;
-                    var recoveredConfigurationFromBackup = false;
+                    await _configurationSaveGate.WaitAsync();
                     try
                     {
-                        loaded = await ReadConfigurationFileAsync(configPath);
-                    }
-                    catch (UnsupportedConfigurationSchemaException)
-                    {
-                        // A newer GAM owns this profile. Falling back to an older
-                        // backup would silently discard its fields on the next save.
-                        throw;
-                    }
-                    catch (Exception primaryException) when (File.Exists(backupPath))
-                    {
-                        try
+                        var backupPath = configPath + ".bak";
+                        if (File.Exists(configPath) || File.Exists(backupPath))
                         {
-                            loaded = await ReadConfigurationFileAsync(backupPath);
+                            (string Json, JObject Raw, Configuration Value) loaded;
+                            var recoveredConfigurationFromBackup = false;
+                            try
+                            {
+                                loaded = await ReadConfigurationFileAsync(configPath);
+                            }
+                            catch (UnsupportedConfigurationSchemaException)
+                            {
+                                // A newer GAM owns this profile. Falling back to an older
+                                // backup would silently discard its fields on the next save.
+                                throw;
+                            }
+                            catch (Exception primaryException) when (File.Exists(backupPath))
+                            {
+                                try
+                                {
+                                    loaded = await ReadConfigurationFileAsync(backupPath);
+                                }
+                                catch (UnsupportedConfigurationSchemaException)
+                                {
+                                    throw;
+                                }
+                                catch (Exception backupException)
+                                {
+                                    throw new InvalidOperationException(
+                                        "Both the primary configuration and its backup are unreadable.",
+                                        new AggregateException(primaryException, backupException));
+                                }
+
+                                await RestoreConfigurationBackupAsync(backupPath);
+                                recoveredConfigurationFromBackup = true;
+                                backupRecoveredWarning =
+                                    "Recovered configuration from config.json.bak; the invalid primary was preserved.";
+                            }
+
+                            // Parse, migrate, and normalize into a detached Configuration before
+                            // publishing to live RAM or clearing any faulted rollback latch.
+                            var jsonObj = loaded.Raw;
+                            var detachedConfig = loaded.Value;
+
+                            // This marker was introduced after schema v2. An existing v2
+                            // profile without it is not a new profile and must not run the
+                            // one-time addonnomount import.
+                            var missingInitialRuntimeImportMarker =
+                                jsonObj.Property(
+                                    "initialRuntimeImportCompleted",
+                                    StringComparison.OrdinalIgnoreCase) == null;
+
+                            var rawSwitchSets = jsonObj.GetValue("switchSets", StringComparison.OrdinalIgnoreCase);
+                            var missingSwitchSets = rawSwitchSets == null || rawSwitchSets.Type == JTokenType.Null;
+                            var configurationNeedsSave = false;
+                            string? currentSchemaSnapshotBeforeNormalization = null;
+                            if (configurationMigrationService.RequiresMigration(jsonObj))
+                            {
+                                var migrationBackupPath =
+                                    configPath + $".pre-schema-{Configuration.CurrentSchemaVersion}.bak";
+                                if (!File.Exists(migrationBackupPath))
+                                {
+                                    File.Copy(configPath, migrationBackupPath, overwrite: false);
+                                }
+
+                                var migrationResult = configurationMigrationService.Migrate(
+                                    jsonObj,
+                                    detachedConfig,
+                                    removeLegacyJunctionAsset: DisableMode == DisableMode.Soft);
+                                migratedInfo =
+                                    $"Migrated configuration to schema {Configuration.CurrentSchemaVersion}. " +
+                                    $"Review assets: {migrationResult.NeedsReviewAssetIds.Count}.";
+                                configurationNeedsSave = true;
+                            }
+                            else
+                            {
+                                currentSchemaSnapshotBeforeNormalization =
+                                    JsonConvert.SerializeObject(detachedConfig);
+                                configurationMigrationService.NormalizeCurrentSchema(
+                                    detachedConfig,
+                                    removeLegacyJunctionAsset: DisableMode == DisableMode.Soft);
+                                MigrateSystemAssetNames(detachedConfig);
+
+                                if (missingInitialRuntimeImportMarker)
+                                {
+                                    detachedConfig.InitialRuntimeImportCompleted = true;
+                                    detachedConfig.InitialRuntimeImportCompletedAtUtc ??= DateTime.UtcNow;
+                                }
+                            }
+
+                            // Fix any invalid CurrentVersion values on detached instance.
+                            FixInvalidCurrentVersions(detachedConfig);
+                            detachedConfig.PathState ??= new PathState();
+
+                            if (currentSchemaSnapshotBeforeNormalization != null)
+                            {
+                                var currentSchemaWasNormalized = !string.Equals(
+                                    currentSchemaSnapshotBeforeNormalization,
+                                    JsonConvert.SerializeObject(detachedConfig),
+                                    StringComparison.Ordinal);
+                                // Preserve a byte-for-byte backup restore as recovery
+                                // evidence; the next ordinary load persists the same
+                                // idempotent current-schema repairs.
+                                configurationNeedsSave = missingInitialRuntimeImportMarker ||
+                                    ((currentSchemaWasNormalized || missingSwitchSets) &&
+                                     !recoveredConfigurationFromBackup);
+                            }
+
+                            // Atomically publish verified configuration and clear any prior faulted rollback latch.
+                            lock (_saveLock)
+                            {
+                                _saveDebounceTimer.Change(Timeout.Infinite, Timeout.Infinite);
+                                _saveRequested = false;
+                                configuration = detachedConfig;
+                                _provisionalRollbackBase = null;
+                                _provisionalTransactionId = 0;
+                                _provisionalCoversRuntimeFields = false;
+                                _configurationRollbackFaulted = false;
+                                Interlocked.Increment(ref _configMutationVersion);
+                            }
+
+                            if (configurationNeedsSave)
+                            {
+                                await SaveConfigurationCoreAsync(owningTransactionId: 0);
+                            }
                         }
-                        catch (UnsupportedConfigurationSchemaException)
-                        {
-                            throw;
-                        }
-                        catch (Exception backupException)
-                        {
-                            throw new InvalidOperationException(
-                                "Both the primary configuration and its backup are unreadable.",
-                                new AggregateException(primaryException, backupException));
-                        }
-
-                        await RestoreConfigurationBackupAsync(backupPath);
-                        recoveredConfigurationFromBackup = true;
-                        errorHandler.HandleWarning(
-                            "Recovered configuration from config.json.bak; the invalid primary was preserved.",
-                            "LoadConfiguration");
                     }
-
-                    var jsonObj = loaded.Raw;
-                    configuration = loaded.Value;
-
-                    // This marker was introduced after schema v2. An existing v2
-                    // profile without it is not a new profile and must not run the
-                    // one-time addonnomount import.
-                    var missingInitialRuntimeImportMarker =
-                        jsonObj.Property(
-                            "initialRuntimeImportCompleted",
-                            StringComparison.OrdinalIgnoreCase) == null;
-
-                    var rawSwitchSets = jsonObj.GetValue("switchSets", StringComparison.OrdinalIgnoreCase);
-                    var missingSwitchSets = rawSwitchSets == null || rawSwitchSets.Type == JTokenType.Null;
-                    var configurationNeedsSave = false;
-                    string? currentSchemaSnapshotBeforeNormalization = null;
-                    if (configurationMigrationService.RequiresMigration(jsonObj))
+                    finally
                     {
-                        var migrationBackupPath =
-                            configPath + $".pre-schema-{Configuration.CurrentSchemaVersion}.bak";
-                        if (!File.Exists(migrationBackupPath))
-                        {
-                            File.Copy(configPath, migrationBackupPath, overwrite: false);
-                        }
-
-                        var migrationResult = configurationMigrationService.Migrate(
-                            jsonObj,
-                            configuration,
-                            removeLegacyJunctionAsset: DisableMode == DisableMode.Soft);
-                        errorHandler.HandleInfo(
-                            $"Migrated configuration to schema {Configuration.CurrentSchemaVersion}. " +
-                            $"Review assets: {migrationResult.NeedsReviewAssetIds.Count}.",
-                            "LoadConfiguration");
-                        configurationNeedsSave = true;
-                    }
-                    else
-                    {
-                        currentSchemaSnapshotBeforeNormalization =
-                            JsonConvert.SerializeObject(configuration);
-                        configurationMigrationService.NormalizeCurrentSchema(
-                            configuration,
-                            removeLegacyJunctionAsset: DisableMode == DisableMode.Soft);
-                        MigrateSystemAssetNames();
-
-                        if (missingInitialRuntimeImportMarker)
-                        {
-                            configuration.InitialRuntimeImportCompleted = true;
-                            configuration.InitialRuntimeImportCompletedAtUtc ??= DateTime.UtcNow;
-                        }
-                    }
-
-                    // Fix any invalid CurrentVersion values
-                    FixInvalidCurrentVersions();
-                    configuration.PathState ??= new PathState();
-
-                    // Verified durable reload from disk clears any prior faulted rollback latch.
-                    lock (_saveLock)
-                    {
-                        _provisionalRollbackBase = null;
-                        _provisionalTransactionId = 0;
-                        _provisionalCoversRuntimeFields = false;
-                        _configurationRollbackFaulted = false;
-                    }
-
-                    if (currentSchemaSnapshotBeforeNormalization != null)
-                    {
-                        var currentSchemaWasNormalized = !string.Equals(
-                            currentSchemaSnapshotBeforeNormalization,
-                            JsonConvert.SerializeObject(configuration),
-                            StringComparison.Ordinal);
-                        // Preserve a byte-for-byte backup restore as recovery
-                        // evidence; the next ordinary load persists the same
-                        // idempotent current-schema repairs.
-                        configurationNeedsSave = missingInitialRuntimeImportMarker ||
-                            ((currentSchemaWasNormalized || missingSwitchSets) &&
-                             !recoveredConfigurationFromBackup);
-                    }
-
-                    if (configurationNeedsSave)
-                    {
-                        await SaveConfigurationImmediatelyAsync();
+                        _configurationSaveGate.Release();
                     }
                 }
-                catch (Exception ex)
+                finally
                 {
-                    errorHandler.HandleError(ex, "Failed to load configuration", ErrorSeverity.Error);
-                    throw;
+                    _runtimeReconcileGate.Release();
                 }
+            }
+            catch (Exception ex)
+            {
+                loadException = ex;
+            }
+            finally
+            {
+                assetStatesGate.Release();
+            }
+
+            // Invoke external error/log sinks strictly outside L1, L2, and L3.
+            if (backupRecoveredWarning != null)
+            {
+                SafeLogWarning(backupRecoveredWarning, "LoadConfiguration");
+            }
+            if (migratedInfo != null)
+            {
+                SafeLogInfo(migratedInfo, "LoadConfiguration");
+            }
+            if (loadException != null)
+            {
+                errorHandler.HandleError(loadException, "Failed to load configuration", ErrorSeverity.Error);
+                throw loadException;
             }
         }
 
@@ -227,10 +272,10 @@ namespace GmodAddonManager.Core.Services
             }
         }
         
-        private void MigrateSystemAssetNames()
+        private static void MigrateSystemAssetNames(Configuration target)
         {
             // Find and update Subscribe asset
-            var subscribeAsset = configuration.Assets.FirstOrDefault(a =>
+            var subscribeAsset = target.Assets.FirstOrDefault(a =>
                 a.IsSystem && (a.Name == "サブスクライブ" || a.Name == "サブスクライブアセット" || a.Name == "Subscribe" || a.Name == "Subscribe Asset"));
             if (subscribeAsset != null)
             {
@@ -242,7 +287,7 @@ namespace GmodAddonManager.Core.Services
             }
             
             // Find and update Junction asset  
-            var junctionAsset = configuration.Assets.FirstOrDefault(a =>
+            var junctionAsset = target.Assets.FirstOrDefault(a =>
                 a.IsSystem && (a.Name == "ジャンクション" || a.Name == "Junction"));
             if (junctionAsset != null)
             {
@@ -254,9 +299,9 @@ namespace GmodAddonManager.Core.Services
             }
         }
         
-        private void FixInvalidCurrentVersions()
+        private static void FixInvalidCurrentVersions(Configuration target)
         {
-            foreach (var asset in configuration.Assets)
+            foreach (var asset in target.Assets)
             {
                 // CurrentVersionが-1の場合、0に修正
                 if (asset.CurrentVersion == -1)

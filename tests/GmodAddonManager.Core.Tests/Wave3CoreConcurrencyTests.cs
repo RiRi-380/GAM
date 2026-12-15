@@ -1841,6 +1841,185 @@ public sealed class Wave3CoreConcurrencyTests : IDisposable
         }
     }
 
+    [Fact]
+    public async Task WorkshopScan_NonRetainModePreservesConcurrentlyReinsertedMetadataAndAssetReference()
+    {
+        var reinsertTriggered = false;
+        var rootNonRetain = Path.Combine(rootPath, "b3-nonretain");
+        var appNonRetain = Path.Combine(rootNonRetain, "appdata");
+        Directory.CreateDirectory(appNonRetain);
+
+        AddonManager? managerRef = null;
+        string? customAssetId = null;
+        var hookErrorHandler = new ConfigurableErrorHandler
+        {
+            OnHandleInfo = (msg, ctx) =>
+            {
+                if (!reinsertTriggered &&
+                    managerRef != null &&
+                    customAssetId != null &&
+                    ctx == "CleanupDeletedWorkshopAddons" &&
+                    msg.Contains("250"))
+                {
+                    reinsertTriggered = true;
+                    // Concurrently replace 250's metadata AND add 250 to customAsset during detached scan I/O.
+                    managerRef.GetConfiguration().AddonMetadata["250"] = new WorkshopAddon("250", Path.Combine(workshopPath, "250"))
+                    {
+                        Title = "Concurrently Reinserted NonRetain 250"
+                    };
+                    var liveAsset = managerRef.GetConfiguration().Assets.Single(a => a.Id == customAssetId);
+                    liveAsset.AddAddon("250");
+                }
+            }
+        };
+
+        using var manager = new AddonManager(new AddonManagerOptions
+        {
+            CustomWorkshopPath = workshopPath,
+            CustomAppDataPath = appNonRetain,
+            CustomGmodInstallPath = gmodRootPath,
+            CustomGmodCachePath = gmodCachePath,
+            CustomWorkshopCacheFilePaths = [manifestPath],
+            DisableCacheScan = true,
+            DisableMode = DisableMode.Soft,
+            ErrorHandler = hookErrorHandler,
+            ScanCacheTtl = TimeSpan.Zero
+        })
+        {
+            StateMatchTimeout = TimeSpan.Zero,
+            GmodRunningProvider = () => false
+        };
+        managerRef = manager;
+        await manager.InitializeAsync();
+
+        var customAsset = await manager.CreateAssetAsync("NonRetain Concurrent Asset");
+        customAssetId = customAsset.Id;
+        var cfg = manager.GetConfiguration();
+        Assert.False(cfg.RetainMissingAssetReferences);
+        cfg.AddonMetadata["250"] = new WorkshopAddon("250", Path.Combine(workshopPath, "250")) { Title = "Old 250" };
+        cfg.AddonMetadata["300"] = new WorkshopAddon("300", Path.Combine(workshopPath, "300")) { Title = "Stale 300" };
+        await manager.SaveConfigurationImmediatelyAsync();
+
+        await manager.ScanWorkshopFolderAsync();
+
+        Assert.True(reinsertTriggered);
+        // Even with RetainMissingAssetReferences == false, concurrently replaced metadata & newly added asset ref survive.
+        Assert.True(manager.GetConfiguration().AddonMetadata.ContainsKey("250"));
+        Assert.Equal("Concurrently Reinserted NonRetain 250", manager.GetConfiguration().AddonMetadata["250"].Title);
+        Assert.Contains("250", customAsset.Addons);
+        // Unchanged unsubscribed stale metadata 300 IS still pruned cleanly.
+        Assert.False(manager.GetConfiguration().AddonMetadata.ContainsKey("300"));
+    }
+
+    [Fact]
+    public async Task WorkshopScan_AtomicQuarantineRejectsReparsePointManagedDirectory()
+    {
+        using var manager = CreateManager();
+        await manager.InitializeAsync();
+
+        var addonsRoot = Path.Combine(manager.GetManagerPath(), "addons");
+        Directory.CreateDirectory(addonsRoot);
+        var victimDir = Path.Combine(rootPath, "external-victim-target");
+        Directory.CreateDirectory(victimDir);
+        var victimSentinel = Path.Combine(victimDir, "keep-me.txt");
+        await File.WriteAllTextAsync(victimSentinel, "must not be deleted");
+
+        var junctionPath = Path.Combine(addonsRoot, "500");
+        new JunctionService().CreateJunction(junctionPath, victimDir);
+        Assert.True((File.GetAttributes(junctionPath) & FileAttributes.ReparsePoint) != 0);
+
+        // Age timestamps so only the reparse-point check rejects quarantine.
+        var oldUtc = DateTime.UtcNow.AddMinutes(-5);
+        Directory.SetLastWriteTimeUtc(victimDir, oldUtc);
+        File.SetLastWriteTimeUtc(victimSentinel, oldUtc);
+
+        var cfg = manager.GetConfiguration();
+        cfg.AddonMetadata["500"] = new WorkshopAddon("500", Path.Combine(workshopPath, "500"))
+        {
+            Title = "Reparse Orphan 500",
+            IsGmaFile = true
+        };
+        await manager.SaveConfigurationImmediatelyAsync();
+
+        try
+        {
+            await manager.ScanWorkshopFolderAsync();
+
+            // Reparse point must NOT be quarantined or deleted, and victim target must remain untouched.
+            Assert.True(Directory.Exists(junctionPath));
+            Assert.True(File.Exists(victimSentinel));
+            Assert.Equal("must not be deleted", await File.ReadAllTextAsync(victimSentinel));
+        }
+        finally
+        {
+            if (Directory.Exists(junctionPath))
+            {
+                new JunctionService().RemoveJunction(junctionPath);
+            }
+        }
+    }
+
+    [Fact]
+    public async Task LoadConfigurationAsync_SerializesBehindActiveTransactionAndPreservesStateOnCorruptDisk()
+    {
+        using var manager = CreateManager();
+        await manager.InitializeAsync();
+        await manager.CreateAssetAsync("Initial Asset");
+        var configPath = Path.Combine(manager.GetManagerPath(), "config.json");
+        var backupPath = configPath + ".bak";
+
+        // Part 1: Concurrent LoadConfigurationAsync must serialize behind an in-flight CreateAssetAsync
+        // and observe the freshly committed asset rather than a stale pre-commit snapshot.
+        var savePaused = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseSave = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var pauseFirstSave = true;
+        manager.BeforeConfigurationSaveForTestingAsync = async () =>
+        {
+            if (pauseFirstSave)
+            {
+                pauseFirstSave = false;
+                savePaused.TrySetResult(true);
+                await releaseSave.Task.WaitAsync(TestWaitTimeout);
+            }
+        };
+
+        Task<Asset>? createTask = null;
+        Task? reloadTask = null;
+        try
+        {
+            createTask = manager.CreateAssetAsync("Committed Before Reload");
+            await savePaused.Task.WaitAsync(TestWaitTimeout);
+
+            reloadTask = manager.LoadConfigurationAsync();
+            // LoadConfigurationAsync must wait behind L1/L2/L3 while createTask is paused mid-save.
+            await Task.Delay(50);
+            Assert.False(reloadTask.IsCompleted);
+
+            releaseSave.TrySetResult(true);
+            await createTask.WaitAsync(TestWaitTimeout);
+            await reloadTask.WaitAsync(TestWaitTimeout);
+
+            Assert.Contains(manager.GetConfiguration().Assets, a => a.Name == "Committed Before Reload");
+        }
+        finally
+        {
+            releaseSave.TrySetResult(true);
+            manager.BeforeConfigurationSaveForTestingAsync = null;
+            if (createTask != null) { try { await createTask.WaitAsync(TestWaitTimeout); } catch { } }
+            if (reloadTask != null) { try { await reloadTask.WaitAsync(TestWaitTimeout); } catch { } }
+        }
+
+        // Part 2: Corrupt disk with no readable backup must fail detached parse and leave live RAM intact.
+        if (File.Exists(backupPath))
+        {
+            File.Delete(backupPath);
+        }
+        await File.WriteAllTextAsync(configPath, "{ not valid json");
+
+        await Assert.ThrowsAnyAsync<Exception>(() => manager.LoadConfigurationAsync());
+        Assert.Contains(manager.GetConfiguration().Assets, a => a.Name == "Committed Before Reload");
+    }
+
     private AddonManager CreateManager(IErrorHandler? errorHandler = null)
     {
         return new AddonManager(new AddonManagerOptions

@@ -167,6 +167,38 @@ namespace GmodAddonManager.Core.Services
             return false;
         }
 
+        private bool ShouldPreserveConcurrentEntry(
+            string addonId,
+            DetachedWorkshopScanResult scanResult,
+            Asset? referencingAsset = null)
+        {
+            if (referencingAsset != null)
+            {
+                if (!scanResult.BaselineAssetReferences.TryGetValue(addonId, out var baselineAssets) ||
+                    !baselineAssets.Contains(referencingAsset.Id))
+                {
+                    return true;
+                }
+            }
+
+            if (configuration.AddonMetadata.TryGetValue(addonId, out var liveMetadata))
+            {
+                if (!scanResult.BaselineSnapshot.TryGetValue(addonId, out var baselineMetadata) ||
+                    !scanResult.BaselineRefs.TryGetValue(addonId, out var baselineRef))
+                {
+                    return true;
+                }
+
+                if (!ReferenceEquals(liveMetadata, baselineRef) ||
+                    !HasSamePruneIdentity(liveMetadata, baselineMetadata))
+                {
+                    return true;
+                }
+            }
+
+            return false;
+        }
+
         private static bool IsPlaceholderAddonTitle(string addonId, string? title)
         {
             return string.IsNullOrWhiteSpace(title) ||
@@ -579,9 +611,13 @@ namespace GmodAddonManager.Core.Services
                                 {
                                     foreach (var addonId in missingIds)
                                     {
+                                        if (ShouldPreserveConcurrentEntry(addonId, scanResult, asset))
+                                        {
+                                            continue;
+                                        }
                                         asset.RemoveAddon(addonId);
+                                        changed = true;
                                     }
-                                    changed = true;
                                 }
                             }
 
@@ -601,6 +637,11 @@ namespace GmodAddonManager.Core.Services
                                     .ToList();
                                 foreach (var addonId in staleMetadataIds)
                                 {
+                                    if (ShouldPreserveConcurrentEntry(addonId, scanResult) ||
+                                        HasNewAssetReferenceSinceBaseline(addonId, scanResult.BaselineAssetReferences))
+                                    {
+                                        continue;
+                                    }
                                     configuration.AddonMetadata.Remove(addonId);
                                     changed = true;
                                 }

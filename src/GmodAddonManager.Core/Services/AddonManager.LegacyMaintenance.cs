@@ -2201,10 +2201,33 @@ namespace GmodAddonManager.Core.Services
             public bool HasWork => QuarantinedDirectories.Count > 0 || QuarantinedFiles.Count > 0;
         }
 
-        private static bool HasDirectoryEntryModifiedAfter(string directoryPath, DateTime thresholdUtc)
+        private static bool IsReparsePointPath(string path)
         {
             try
             {
+                if (!File.Exists(path) && !Directory.Exists(path))
+                {
+                    return false;
+                }
+
+                return (File.GetAttributes(path) & FileAttributes.ReparsePoint) != 0;
+            }
+            catch
+            {
+                // Treat unreadable/racing paths as unsafe reparse boundaries and skip quarantine.
+                return true;
+            }
+        }
+
+        private static bool IsUnsafeOrModifiedDirectory(string directoryPath, DateTime thresholdUtc)
+        {
+            try
+            {
+                if ((File.GetAttributes(directoryPath) & FileAttributes.ReparsePoint) != 0)
+                {
+                    return true;
+                }
+
                 if (Directory.GetLastWriteTimeUtc(directoryPath) > thresholdUtc)
                 {
                     return true;
@@ -2212,6 +2235,10 @@ namespace GmodAddonManager.Core.Services
 
                 foreach (var entry in Directory.EnumerateFileSystemEntries(directoryPath, "*", SearchOption.AllDirectories))
                 {
+                    if ((File.GetAttributes(entry) & FileAttributes.ReparsePoint) != 0)
+                    {
+                        return true;
+                    }
                     if (File.GetLastWriteTimeUtc(entry) > thresholdUtc)
                     {
                         return true;
@@ -2227,12 +2254,29 @@ namespace GmodAddonManager.Core.Services
             }
         }
 
+        private static bool IsUnsafeOrModifiedFile(string filePath, DateTime thresholdUtc)
+        {
+            try
+            {
+                if ((File.GetAttributes(filePath) & FileAttributes.ReparsePoint) != 0)
+                {
+                    return true;
+                }
+
+                return File.GetLastWriteTimeUtc(filePath) > thresholdUtc;
+            }
+            catch
+            {
+                return true;
+            }
+        }
+
         /// <summary>
         /// Caller must hold <see cref="assetStatesGate"/> (L1).
         /// Revalidates every pruned candidate against authoritative live Steam subscriptions,
-        /// live committed configuration, and filesystem write timestamps, then atomically
-        /// moves verified orphan paths into a uniquely named same-volume quarantine directory
-        /// while L1 is held so irreversible deletion can run safely outside all gates.
+        /// live committed configuration, reparse-point boundaries, and filesystem write timestamps,
+        /// then atomically moves verified orphan paths into a uniquely named same-volume quarantine
+        /// directory while L1 is held so irreversible deletion can run safely outside all gates.
         /// </summary>
         private QuarantinedCleanupBatch QuarantineDeletedWorkshopAddonFilesLocked(
             IEnumerable<string> deletedAddonIds,
@@ -2255,11 +2299,21 @@ namespace GmodAddonManager.Core.Services
             }
 
             var batch = new QuarantinedCleanupBatch();
+            var addonsRootUnsafe = IsReparsePointPath(addonsPath);
             var addonsQuarantineRoot = Path.Combine(addonsPath, CleanupQuarantineDirectoryName);
+            if (!addonsRootUnsafe && IsReparsePointPath(addonsQuarantineRoot))
+            {
+                addonsRootUnsafe = true;
+            }
             var thumbnailCachePath = GetThumbnailCachePath();
+            var thumbRootUnsafe = string.IsNullOrWhiteSpace(thumbnailCachePath) || IsReparsePointPath(thumbnailCachePath);
             var thumbQuarantineRoot = !string.IsNullOrWhiteSpace(thumbnailCachePath)
                 ? Path.Combine(thumbnailCachePath, CleanupQuarantineDirectoryName)
                 : null;
+            if (!thumbRootUnsafe && thumbQuarantineRoot != null && IsReparsePointPath(thumbQuarantineRoot))
+            {
+                thumbRootUnsafe = true;
+            }
 
             foreach (var addonId in candidates)
             {
@@ -2279,45 +2333,55 @@ namespace GmodAddonManager.Core.Services
                 }
 
                 var quarantinedAnyForAddon = false;
-                try
+                if (!addonsRootUnsafe)
                 {
-                    string managedDirPath = Path.Combine(addonsPath, addonId);
-                    if (Directory.Exists(managedDirPath) &&
-                        !HasDirectoryEntryModifiedAfter(managedDirPath, scanStartedAtUtc))
+                    try
                     {
-                        Directory.CreateDirectory(addonsQuarantineRoot);
-                        var destDir = Path.Combine(addonsQuarantineRoot, $"{addonId}_{Guid.NewGuid():N}_dir");
-                        Directory.Move(managedDirPath, destDir);
-                        batch.QuarantinedDirectories.Add(destDir);
-                        batch.QuarantineRoots.Add(addonsQuarantineRoot);
-                        quarantinedAnyForAddon = true;
-                    }
-
-                    string managedGmaPath = Path.Combine(addonsPath, $"{addonId}.gma");
-                    if (File.Exists(managedGmaPath))
-                    {
-                        if (File.GetLastWriteTimeUtc(managedGmaPath) <= scanStartedAtUtc)
+                        string managedDirPath = Path.Combine(addonsPath, addonId);
+                        if (Directory.Exists(managedDirPath) &&
+                            IsPathWithinRoot(Path.GetFullPath(managedDirPath), addonsPath) &&
+                            !IsUnsafeOrModifiedDirectory(managedDirPath, scanStartedAtUtc))
                         {
                             Directory.CreateDirectory(addonsQuarantineRoot);
-                            var destFile = Path.Combine(addonsQuarantineRoot, $"{addonId}_{Guid.NewGuid():N}.gma");
-                            File.Move(managedGmaPath, destFile);
-                            batch.QuarantinedFiles.Add(destFile);
-                            batch.QuarantineRoots.Add(addonsQuarantineRoot);
-                            quarantinedAnyForAddon = true;
+                            if (!IsReparsePointPath(addonsQuarantineRoot))
+                            {
+                                var destDir = Path.Combine(addonsQuarantineRoot, $"{addonId}_{Guid.NewGuid():N}_dir");
+                                Directory.Move(managedDirPath, destDir);
+                                batch.QuarantinedDirectories.Add(destDir);
+                                batch.QuarantineRoots.Add(addonsQuarantineRoot);
+                                quarantinedAnyForAddon = true;
+                            }
+                        }
+
+                        string managedGmaPath = Path.Combine(addonsPath, $"{addonId}.gma");
+                        if (File.Exists(managedGmaPath) &&
+                            IsPathWithinRoot(Path.GetFullPath(managedGmaPath), addonsPath) &&
+                            !IsUnsafeOrModifiedFile(managedGmaPath, scanStartedAtUtc))
+                        {
+                            Directory.CreateDirectory(addonsQuarantineRoot);
+                            if (!IsReparsePointPath(addonsQuarantineRoot))
+                            {
+                                var destFile = Path.Combine(addonsQuarantineRoot, $"{addonId}_{Guid.NewGuid():N}.gma");
+                                File.Move(managedGmaPath, destFile);
+                                batch.QuarantinedFiles.Add(destFile);
+                                batch.QuarantineRoots.Add(addonsQuarantineRoot);
+                                quarantinedAnyForAddon = true;
+                            }
                         }
                     }
-                }
-                catch (Exception ex)
-                {
-                    // Skip uncertain/locked entries rather than deleting blindly outside L1.
-                    SafeHandlePostCommitError(ex, $"Failed to quarantine managed files for addon {addonId}", ErrorSeverity.Warning);
+                    catch (Exception ex)
+                    {
+                        // Skip uncertain/locked entries rather than deleting blindly outside L1.
+                        SafeHandlePostCommitError(ex, $"Failed to quarantine managed files for addon {addonId}", ErrorSeverity.Warning);
+                    }
                 }
 
-                try
+                if (!thumbRootUnsafe &&
+                    !string.IsNullOrWhiteSpace(thumbnailCachePath) &&
+                    thumbQuarantineRoot != null &&
+                    Directory.Exists(thumbnailCachePath))
                 {
-                    if (!string.IsNullOrWhiteSpace(thumbnailCachePath) &&
-                        thumbQuarantineRoot != null &&
-                        Directory.Exists(thumbnailCachePath))
+                    try
                     {
                         string[] thumbnailPatterns = { $"{addonId}_thumb.jpg", $"{addonId}_thumb.png", $"{addonId}.*" };
                         var matchedFiles = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
@@ -2331,12 +2395,18 @@ namespace GmodAddonManager.Core.Services
 
                         foreach (var file in matchedFiles)
                         {
-                            if (!File.Exists(file) || File.GetLastWriteTimeUtc(file) > scanStartedAtUtc)
+                            if (!File.Exists(file) ||
+                                !IsPathWithinRoot(Path.GetFullPath(file), thumbnailCachePath) ||
+                                IsUnsafeOrModifiedFile(file, scanStartedAtUtc))
                             {
                                 continue;
                             }
 
                             Directory.CreateDirectory(thumbQuarantineRoot);
+                            if (IsReparsePointPath(thumbQuarantineRoot))
+                            {
+                                break;
+                            }
                             var destThumb = Path.Combine(thumbQuarantineRoot, $"{Guid.NewGuid():N}_{Path.GetFileName(file)}");
                             File.Move(file, destThumb);
                             batch.QuarantinedFiles.Add(destThumb);
@@ -2344,10 +2414,10 @@ namespace GmodAddonManager.Core.Services
                             quarantinedAnyForAddon = true;
                         }
                     }
-                }
-                catch (Exception ex)
-                {
-                    SafeHandlePostCommitError(ex, $"Failed to quarantine thumbnail cache for addon {addonId}", ErrorSeverity.Warning);
+                    catch (Exception ex)
+                    {
+                        SafeHandlePostCommitError(ex, $"Failed to quarantine thumbnail cache for addon {addonId}", ErrorSeverity.Warning);
+                    }
                 }
 
                 if (quarantinedAnyForAddon)
