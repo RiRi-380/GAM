@@ -74,6 +74,7 @@ namespace GmodAddonManager.Core.Services
                 return cached;
             }
 
+            FinalizeWorkshopInventoryOutcome outcome;
             await _workshopScanGate.WaitAsync();
             try
             {
@@ -84,14 +85,86 @@ namespace GmodAddonManager.Core.Services
                 }
 
                 var scanResult = await modeStrategy.ScanWorkshopFolderAsync(this);
-                var result = await FinalizeWorkshopInventoryAsync(scanResult);
-                StoreScanCache(result);
-                return result;
+                outcome = await FinalizeWorkshopInventoryCoreAsync(scanResult);
+                StoreScanCache(outcome.VisibleAddons);
             }
             finally
             {
                 _workshopScanGate.Release();
             }
+
+            // Perform irreversible quarantined file deletion and external runtime/membership
+            // callbacks strictly outside _workshopScanGate, L1, and L2.
+            if (outcome.QuarantinedCleanup.HasWork)
+            {
+                DeleteQuarantinedWorkshopAddonFiles(outcome.QuarantinedCleanup);
+            }
+
+            if (outcome.Snapshot.IsAuthoritative)
+            {
+                await ApplyMembershipChangesAsync(
+                    outcome.Snapshot,
+                    "FinalizeWorkshopInventory",
+                    outcome.SmartReconciliation,
+                    outcome.Observation);
+            }
+
+            return outcome.VisibleAddons;
+        }
+
+        private sealed class FinalizeWorkshopInventoryOutcome
+        {
+            public FinalizeWorkshopInventoryOutcome(
+                List<WorkshopAddon> visibleAddons,
+                SteamWorkshopSnapshot snapshot,
+                SubscriptionObservationResult observation,
+                SmartAssetReconciliationResult? smartReconciliation,
+                QuarantinedCleanupBatch quarantinedCleanup)
+            {
+                VisibleAddons = visibleAddons;
+                Snapshot = snapshot;
+                Observation = observation;
+                SmartReconciliation = smartReconciliation;
+                QuarantinedCleanup = quarantinedCleanup;
+            }
+
+            public List<WorkshopAddon> VisibleAddons { get; }
+            public SteamWorkshopSnapshot Snapshot { get; }
+            public SubscriptionObservationResult Observation { get; }
+            public SmartAssetReconciliationResult? SmartReconciliation { get; }
+            public QuarantinedCleanupBatch QuarantinedCleanup { get; }
+        }
+
+        private static bool HasSamePruneIdentity(WorkshopAddon live, WorkshopAddon baseline)
+        {
+            return live.IsLocal == baseline.IsLocal &&
+                   live.IsGmaFile == baseline.IsGmaFile &&
+                   live.IsAvailable == baseline.IsAvailable &&
+                   live.Size == baseline.Size &&
+                   live.LastUpdated == baseline.LastUpdated &&
+                   live.WorkshopUpdatedAtUtc == baseline.WorkshopUpdatedAtUtc &&
+                   string.Equals(live.FolderPath, baseline.FolderPath, StringComparison.Ordinal) &&
+                   string.Equals(live.Title, baseline.Title, StringComparison.Ordinal) &&
+                   string.Equals(live.LocalMountPath, baseline.LocalMountPath, StringComparison.Ordinal) &&
+                   string.Equals(live.LocalManagedPath, baseline.LocalManagedPath, StringComparison.Ordinal);
+        }
+
+        private bool HasNewAssetReferenceSinceBaseline(
+            string addonId,
+            IReadOnlyDictionary<string, HashSet<string>> baselineAssetReferences)
+        {
+            baselineAssetReferences.TryGetValue(addonId, out var baselineAssets);
+            foreach (var asset in configuration.Assets)
+            {
+                if (asset.Addons.Contains(addonId) || asset.AddonStates.ContainsKey(addonId))
+                {
+                    if (baselineAssets == null || !baselineAssets.Contains(asset.Id))
+                    {
+                        return true;
+                    }
+                }
+            }
+            return false;
         }
 
         private static bool IsPlaceholderAddonTitle(string addonId, string? title)
@@ -256,261 +329,315 @@ namespace GmodAddonManager.Core.Services
             return changed;
         }
 
-        private async Task<List<WorkshopAddon>> FinalizeWorkshopInventoryAsync(
+        private async Task<FinalizeWorkshopInventoryOutcome> FinalizeWorkshopInventoryCoreAsync(
             DetachedWorkshopScanResult scanResult)
         {
             var snapshot = GetWorkshopSnapshotFromCache();
             List<WorkshopAddon> visibleAddons;
             SubscriptionObservationResult observation;
             SmartAssetReconciliationResult? smartReconciliation = null;
+            var prunedDeletedWorkshopIds = new List<string>();
+            var quarantinedCleanup = QuarantinedCleanupBatch.Empty;
 
             await assetStatesGate.WaitAsync();
             try
             {
-                using var tx = BeginConfigurationTransaction();
-                var previousPendingDownloadCount = PendingDownloadCount;
-                try
+                int computedPendingDownloadCount;
+                using (var tx = BeginConfigurationTransaction())
                 {
-                    var changed = scanResult.CacheTagsUpdated;
-
-                    if (scanResult.EnsureSubscribeAssetNormalized)
+                    try
                     {
-                        var subscribeAsset = configuration.Assets.FirstOrDefault(a => a.Id == SubscribeSystemAssetId);
-                        if (subscribeAsset == null)
+                        var changed = scanResult.CacheTagsUpdated;
+
+                        if (scanResult.EnsureSubscribeAssetNormalized)
                         {
-                            subscribeAsset = new Asset("Subscribe Asset", true)
+                            var subscribeAsset = configuration.Assets.FirstOrDefault(a => a.Id == SubscribeSystemAssetId);
+                            if (subscribeAsset == null)
                             {
-                                Id = SubscribeSystemAssetId
-                            };
-                            configuration.Assets.Insert(0, subscribeAsset);
-                            changed = true;
-                        }
-
-                        var needsSubscribeFix =
-                            subscribeAsset.Name != "Subscribe Asset" ||
-                            !subscribeAsset.IsSystem ||
-                            subscribeAsset.IsFavorite ||
-                            !subscribeAsset.ContainsAllAddons() ||
-                            subscribeAsset.Addons.Count != 1 ||
-                            subscribeAsset.AddonStates.Count > 0;
-                        if (needsSubscribeFix)
-                        {
-                            subscribeAsset.Name = "Subscribe Asset";
-                            subscribeAsset.IsSystem = true;
-                            subscribeAsset.IsFavorite = false;
-                            subscribeAsset.SetAllAddons();
-                            subscribeAsset.AddonStates.Clear();
-                            changed = true;
-                        }
-                    }
-
-                    foreach (var deletedId in scanResult.DeletedWorkshopIds)
-                    {
-                        // Only prune entries that existed in the scan baseline (never erase
-                        // an addon concurrently inserted after the scan snapshot was taken).
-                        if (!scanResult.BaselineSnapshot.ContainsKey(deletedId))
-                        {
-                            continue;
-                        }
-                        if (configuration.AddonMetadata.ContainsKey(deletedId) ||
-                            configuration.Assets.Any(a => a.Addons.Contains(deletedId) || a.AddonStates.ContainsKey(deletedId)))
-                        {
-                            RemoveAddonFromCurrentInventory(deletedId);
-                            changed = true;
-                        }
-                    }
-
-                    foreach (var missingSubscribedId in scanResult.MissingSubscribedWorkshopIds)
-                    {
-                        if (configuration.AddonMetadata.TryGetValue(missingSubscribedId, out var liveMissing))
-                        {
-                            if (liveMissing.IsEnabled || !liveMissing.NeedsTitleUpdate)
-                            {
-                                liveMissing.IsEnabled = false;
-                                liveMissing.NeedsTitleUpdate = true;
+                                subscribeAsset = new Asset("Subscribe Asset", true)
+                                {
+                                    Id = SubscribeSystemAssetId
+                                };
+                                configuration.Assets.Insert(0, subscribeAsset);
                                 changed = true;
                             }
-                        }
-                    }
 
-                    foreach (var removedLocalId in scanResult.RemovedLocalAddonIds)
-                    {
-                        if (!scanResult.BaselineSnapshot.ContainsKey(removedLocalId))
-                        {
-                            continue;
-                        }
-                        if (configuration.AddonMetadata.Remove(removedLocalId))
-                        {
-                            changed = true;
-                        }
-                        foreach (var asset in configuration.Assets)
-                        {
-                            if (asset.ContainsAllAddons() || asset.Addons.Contains(removedLocalId))
+                            var needsSubscribeFix =
+                                subscribeAsset.Name != "Subscribe Asset" ||
+                                !subscribeAsset.IsSystem ||
+                                subscribeAsset.IsFavorite ||
+                                !subscribeAsset.ContainsAllAddons() ||
+                                subscribeAsset.Addons.Count != 1 ||
+                                subscribeAsset.AddonStates.Count > 0;
+                            if (needsSubscribeFix)
                             {
-                                asset.RemoveAddon(removedLocalId);
-                                asset.AddonStates.Remove(removedLocalId);
-                                changed = true;
-                            }
-                        }
-                        if (configuration.JunctionHistory.Remove(removedLocalId))
-                        {
-                            changed = true;
-                        }
-                    }
-
-                    var appliedAddons = new List<WorkshopAddon>(scanResult.Addons.Count);
-                    foreach (var scannedAddon in scanResult.Addons)
-                    {
-                        if (configuration.AddonMetadata.TryGetValue(scannedAddon.Id, out var liveAddon))
-                        {
-                            scanResult.BaselineSnapshot.TryGetValue(scannedAddon.Id, out var baselineAddon);
-                            changed |= ApplyScannedAddonMetadataLocked(liveAddon, scannedAddon, baselineAddon);
-                            appliedAddons.Add(liveAddon);
-                        }
-                        else
-                        {
-                            configuration.AddonMetadata[scannedAddon.Id] = scannedAddon;
-                            changed = true;
-                            appliedAddons.Add(scannedAddon);
-                        }
-                    }
-
-                    observation = ObserveSubscriptions(configuration, snapshot);
-                    changed |= observation.Changed;
-
-                    if (!snapshot.IsAuthoritative)
-                    {
-                        PendingDownloadCount = 0;
-                        if (changed)
-                        {
-                            await SaveConfigurationFromTransactionAsync(tx);
-                        }
-                        visibleAddons = appliedAddons;
-                    }
-                    else
-                    {
-                        var subscribedIds = new HashSet<string>(snapshot.SubscribedIds, StringComparer.Ordinal);
-                        visibleAddons = appliedAddons
-                            .Where(addon => addon.IsLocal || subscribedIds.Contains(addon.Id))
-                            .GroupBy(addon => addon.Id, StringComparer.Ordinal)
-                            .Select(group => group.First())
-                            .ToList();
-                        var visibleWorkshopIds = new HashSet<string>(
-                            visibleAddons.Where(addon => !addon.IsLocal).Select(addon => addon.Id),
-                            StringComparer.Ordinal);
-                        var availableReferenceIds = new HashSet<string>(
-                            subscribedIds,
-                            StringComparer.Ordinal);
-                        availableReferenceIds.UnionWith(visibleAddons
-                            .Where(addon => addon.IsLocal && !string.IsNullOrWhiteSpace(addon.Id))
-                            .Select(addon => addon.Id));
-
-                        PendingDownloadCount = subscribedIds.Except(visibleWorkshopIds, StringComparer.Ordinal).Count();
-
-                        foreach (var addon in visibleAddons.Where(addon => !addon.IsLocal))
-                        {
-                            if (!addon.IsAvailable || addon.IsDownloadPending)
-                            {
-                                addon.IsAvailable = true;
-                                addon.IsDownloadPending = false;
-                                changed = true;
-                            }
-                            if (configuration.SubscriptionFirstSeenAtUtc.TryGetValue(addon.Id, out var firstSeen) &&
-                                addon.FirstSeenSubscribedAtUtc != firstSeen)
-                            {
-                                addon.FirstSeenSubscribedAtUtc = firstSeen;
+                                subscribeAsset.Name = "Subscribe Asset";
+                                subscribeAsset.IsSystem = true;
+                                subscribeAsset.IsFavorite = false;
+                                subscribeAsset.SetAllAddons();
+                                subscribeAsset.AddonStates.Clear();
                                 changed = true;
                             }
                         }
 
-                        foreach (var asset in configuration.Assets.Where(asset => !IsSystemInventoryAsset(asset)))
+                        var authoritativeSubscribedIds = snapshot.IsAuthoritative
+                            ? new HashSet<string>(snapshot.SubscribedIds, StringComparer.Ordinal)
+                            : null;
+
+                        foreach (var deletedId in scanResult.DeletedWorkshopIds)
                         {
-                            var missingIds = asset.Addons
-                                .Where(id => id != "*" && !availableReferenceIds.Contains(id))
-                                .ToList();
-                            if (missingIds.Count == 0)
+                            // Never prune an addon that re-subscribed, was replaced/updated
+                            // concurrently, or gained a new asset reference during detached scan I/O.
+                            if (authoritativeSubscribedIds != null && authoritativeSubscribedIds.Contains(deletedId))
+                            {
+                                continue;
+                            }
+                            if (!scanResult.BaselineSnapshot.TryGetValue(deletedId, out var baselineAddon) ||
+                                !scanResult.BaselineRefs.TryGetValue(deletedId, out var baselineRef))
+                            {
+                                continue;
+                            }
+                            if (configuration.AddonMetadata.TryGetValue(deletedId, out var liveAddon))
+                            {
+                                if (!ReferenceEquals(liveAddon, baselineRef) ||
+                                    !HasSamePruneIdentity(liveAddon, baselineAddon))
+                                {
+                                    continue;
+                                }
+                            }
+                            if (HasNewAssetReferenceSinceBaseline(deletedId, scanResult.BaselineAssetReferences))
                             {
                                 continue;
                             }
 
-                            if (configuration.RetainMissingAssetReferences ||
-                                asset.RetainMissingReferences)
+                            if (configuration.AddonMetadata.ContainsKey(deletedId) ||
+                                configuration.Assets.Any(a => a.Addons.Contains(deletedId) || a.AddonStates.ContainsKey(deletedId)))
                             {
-                                foreach (var addonId in missingIds)
+                                RemoveAddonFromCurrentInventory(deletedId);
+                                prunedDeletedWorkshopIds.Add(deletedId);
+                                changed = true;
+                            }
+                        }
+
+                        foreach (var missingSubscribedId in scanResult.MissingSubscribedWorkshopIds)
+                        {
+                            if (configuration.AddonMetadata.TryGetValue(missingSubscribedId, out var liveMissing))
+                            {
+                                if (liveMissing.IsEnabled || !liveMissing.NeedsTitleUpdate)
                                 {
-                                    if (configuration.AddonMetadata.TryGetValue(addonId, out var metadata))
-                                    {
-                                        if (metadata.IsAvailable || metadata.IsDownloadPending)
-                                        {
-                                            changed = true;
-                                        }
-                                        metadata.IsAvailable = false;
-                                        metadata.IsDownloadPending = false;
-                                    }
-                                    else
-                                    {
-                                        configuration.AddonMetadata[addonId] = new WorkshopAddon(addonId, string.Empty)
-                                        {
-                                            Title = $"Workshop-{addonId}",
-                                            NeedsTitleUpdate = true,
-                                            IsAvailable = false,
-                                            IsDownloadPending = false
-                                        };
-                                        changed = true;
-                                    }
+                                    liveMissing.IsEnabled = false;
+                                    liveMissing.NeedsTitleUpdate = true;
+                                    changed = true;
                                 }
+                            }
+                        }
+
+                        foreach (var removedLocalId in scanResult.RemovedLocalAddonIds)
+                        {
+                            if (!scanResult.BaselineSnapshot.TryGetValue(removedLocalId, out var baselineLocal) ||
+                                !scanResult.BaselineRefs.TryGetValue(removedLocalId, out var baselineLocalRef))
+                            {
+                                continue;
+                            }
+                            if (configuration.AddonMetadata.TryGetValue(removedLocalId, out var liveLocal))
+                            {
+                                if (!ReferenceEquals(liveLocal, baselineLocalRef) ||
+                                    !liveLocal.IsLocal ||
+                                    !HasSamePruneIdentity(liveLocal, baselineLocal) ||
+                                    LocalAddonExistsOnDisk(liveLocal))
+                                {
+                                    continue;
+                                }
+                            }
+                            if (HasNewAssetReferenceSinceBaseline(removedLocalId, scanResult.BaselineAssetReferences))
+                            {
+                                continue;
+                            }
+
+                            if (configuration.AddonMetadata.Remove(removedLocalId))
+                            {
+                                changed = true;
+                            }
+                            foreach (var asset in configuration.Assets)
+                            {
+                                if (asset.ContainsAllAddons() || asset.Addons.Contains(removedLocalId))
+                                {
+                                    asset.RemoveAddon(removedLocalId);
+                                    asset.AddonStates.Remove(removedLocalId);
+                                    changed = true;
+                                }
+                            }
+                            if (configuration.JunctionHistory.Remove(removedLocalId))
+                            {
+                                changed = true;
+                            }
+                        }
+
+                        var appliedAddons = new List<WorkshopAddon>(scanResult.Addons.Count);
+                        foreach (var scannedAddon in scanResult.Addons)
+                        {
+                            if (configuration.AddonMetadata.TryGetValue(scannedAddon.Id, out var liveAddon))
+                            {
+                                scanResult.BaselineSnapshot.TryGetValue(scannedAddon.Id, out var baselineAddon);
+                                changed |= ApplyScannedAddonMetadataLocked(liveAddon, scannedAddon, baselineAddon);
+                                appliedAddons.Add(liveAddon);
                             }
                             else
                             {
-                                foreach (var addonId in missingIds)
-                                {
-                                    asset.RemoveAddon(addonId);
-                                }
+                                configuration.AddonMetadata[scannedAddon.Id] = scannedAddon;
                                 changed = true;
+                                appliedAddons.Add(scannedAddon);
                             }
                         }
 
-                        if (!configuration.RetainMissingAssetReferences)
+                        observation = ObserveSubscriptions(configuration, snapshot);
+                        changed |= observation.Changed;
+
+                        if (!snapshot.IsAuthoritative)
                         {
-                            var referencedIds = new HashSet<string>(
-                                configuration.Assets
-                                    .Where(asset => !IsSystemInventoryAsset(asset))
-                                    .SelectMany(asset => asset.Addons)
-                                    .Where(id => id != "*"),
-                                StringComparer.Ordinal);
-                            var staleMetadataIds = configuration.AddonMetadata
-                                .Where(kvp => !kvp.Value.IsLocal &&
-                                              !subscribedIds.Contains(kvp.Key) &&
-                                              !referencedIds.Contains(kvp.Key))
-                                .Select(kvp => kvp.Key)
-                                .ToList();
-                            foreach (var addonId in staleMetadataIds)
+                            computedPendingDownloadCount = 0;
+                            if (changed)
                             {
-                                configuration.AddonMetadata.Remove(addonId);
-                                changed = true;
+                                await SaveConfigurationFromTransactionAsync(tx);
+                            }
+                            visibleAddons = appliedAddons;
+                        }
+                        else
+                        {
+                            var subscribedIds = authoritativeSubscribedIds!;
+                            visibleAddons = appliedAddons
+                                .Where(addon => addon.IsLocal || subscribedIds.Contains(addon.Id))
+                                .GroupBy(addon => addon.Id, StringComparer.Ordinal)
+                                .Select(group => group.First())
+                                .ToList();
+                            var visibleWorkshopIds = new HashSet<string>(
+                                visibleAddons.Where(addon => !addon.IsLocal).Select(addon => addon.Id),
+                                StringComparer.Ordinal);
+                            var availableReferenceIds = new HashSet<string>(
+                                subscribedIds,
+                                StringComparer.Ordinal);
+                            availableReferenceIds.UnionWith(visibleAddons
+                                .Where(addon => addon.IsLocal && !string.IsNullOrWhiteSpace(addon.Id))
+                                .Select(addon => addon.Id));
+
+                            computedPendingDownloadCount = subscribedIds.Except(visibleWorkshopIds, StringComparer.Ordinal).Count();
+
+                            foreach (var addon in visibleAddons.Where(addon => !addon.IsLocal))
+                            {
+                                if (!addon.IsAvailable || addon.IsDownloadPending)
+                                {
+                                    addon.IsAvailable = true;
+                                    addon.IsDownloadPending = false;
+                                    changed = true;
+                                }
+                                if (configuration.SubscriptionFirstSeenAtUtc.TryGetValue(addon.Id, out var firstSeen) &&
+                                    addon.FirstSeenSubscribedAtUtc != firstSeen)
+                                {
+                                    addon.FirstSeenSubscribedAtUtc = firstSeen;
+                                    changed = true;
+                                }
+                            }
+
+                            foreach (var asset in configuration.Assets.Where(asset => !IsSystemInventoryAsset(asset)))
+                            {
+                                var missingIds = asset.Addons
+                                    .Where(id => id != "*" && !availableReferenceIds.Contains(id))
+                                    .ToList();
+                                if (missingIds.Count == 0)
+                                {
+                                    continue;
+                                }
+
+                                if (configuration.RetainMissingAssetReferences ||
+                                    asset.RetainMissingReferences)
+                                {
+                                    foreach (var addonId in missingIds)
+                                    {
+                                        if (configuration.AddonMetadata.TryGetValue(addonId, out var metadata))
+                                        {
+                                            if (metadata.IsAvailable || metadata.IsDownloadPending)
+                                            {
+                                                changed = true;
+                                            }
+                                            metadata.IsAvailable = false;
+                                            metadata.IsDownloadPending = false;
+                                        }
+                                        else
+                                        {
+                                            configuration.AddonMetadata[addonId] = new WorkshopAddon(addonId, string.Empty)
+                                            {
+                                                Title = $"Workshop-{addonId}",
+                                                NeedsTitleUpdate = true,
+                                                IsAvailable = false,
+                                                IsDownloadPending = false
+                                            };
+                                            changed = true;
+                                        }
+                                    }
+                                }
+                                else
+                                {
+                                    foreach (var addonId in missingIds)
+                                    {
+                                        asset.RemoveAddon(addonId);
+                                    }
+                                    changed = true;
+                                }
+                            }
+
+                            if (!configuration.RetainMissingAssetReferences)
+                            {
+                                var referencedIds = new HashSet<string>(
+                                    configuration.Assets
+                                        .Where(asset => !IsSystemInventoryAsset(asset))
+                                        .SelectMany(asset => asset.Addons)
+                                        .Where(id => id != "*"),
+                                    StringComparer.Ordinal);
+                                var staleMetadataIds = configuration.AddonMetadata
+                                    .Where(kvp => !kvp.Value.IsLocal &&
+                                                  !subscribedIds.Contains(kvp.Key) &&
+                                                  !referencedIds.Contains(kvp.Key))
+                                    .Select(kvp => kvp.Key)
+                                    .ToList();
+                                foreach (var addonId in staleMetadataIds)
+                                {
+                                    configuration.AddonMetadata.Remove(addonId);
+                                    changed = true;
+                                }
+                            }
+
+                            if (configuration.Assets.Any(asset => asset.IsSmart))
+                            {
+                                changed |= RefreshClassificationMetadataForIds(subscribedIds);
+                                smartReconciliation = smartAssetReconciliationService.Reconcile(
+                                    configuration,
+                                    subscribedIds);
+                                changed |= smartReconciliation.ConfigurationChanged;
+                            }
+
+                            if (changed)
+                            {
+                                await SaveConfigurationFromTransactionAsync(tx);
                             }
                         }
 
-                        if (configuration.Assets.Any(asset => asset.IsSmart))
-                        {
-                            changed |= RefreshClassificationMetadataForIds(subscribedIds);
-                            smartReconciliation = smartAssetReconciliationService.Reconcile(
-                                configuration,
-                                subscribedIds);
-                            changed |= smartReconciliation.ConfigurationChanged;
-                        }
-
-                        if (changed)
-                        {
-                            await SaveConfigurationFromTransactionAsync(tx);
-                        }
+                        // Publish PendingDownloadCount only after durable commit succeeds so a
+                        // rolled-back scan can never overwrite a concurrent observation.
+                        PublishPendingDownloadCount(computedPendingDownloadCount);
+                    }
+                    catch
+                    {
+                        RollbackConfigurationTransaction(tx, nameof(FinalizeWorkshopInventoryCoreAsync));
+                        throw;
                     }
                 }
-                catch
+
+                // Atomically quarantine only actually-pruned orphan paths while L1 is still held.
+                if (prunedDeletedWorkshopIds.Count > 0)
                 {
-                    RollbackConfigurationTransaction(tx, nameof(FinalizeWorkshopInventoryAsync));
-                    PendingDownloadCount = previousPendingDownloadCount;
-                    throw;
+                    quarantinedCleanup = QuarantineDeletedWorkshopAddonFilesLocked(
+                        prunedDeletedWorkshopIds,
+                        scanResult.ScanStartedAtUtc);
                 }
             }
             finally
@@ -518,21 +645,12 @@ namespace GmodAddonManager.Core.Services
                 assetStatesGate.Release();
             }
 
-            if (scanResult.DeletedWorkshopIds.Count > 0)
-            {
-                await CleanupDeletedWorkshopAddonFilesAsync(scanResult.DeletedWorkshopIds);
-            }
-
-            if (snapshot.IsAuthoritative)
-            {
-                await ApplyMembershipChangesAsync(
-                    snapshot,
-                    "FinalizeWorkshopInventory",
-                    smartReconciliation,
-                    observation);
-            }
-
-            return visibleAddons;
+            return new FinalizeWorkshopInventoryOutcome(
+                visibleAddons,
+                snapshot,
+                observation,
+                smartReconciliation,
+                quarantinedCleanup);
         }
 
         internal async Task<DetachedWorkshopScanResult> ScanWorkshopFolderHardAsync()
@@ -544,11 +662,8 @@ namespace GmodAddonManager.Core.Services
                 throw new InvalidOperationException("Configuration not initialized.");
             }
 
-            var metadataSnapshot = await CloneAddonMetadataSnapshotAsync();
-            var baselineSnapshot = metadataSnapshot.ToDictionary(
-                pair => pair.Key,
-                pair => CloneWorkshopAddon(pair.Value),
-                StringComparer.Ordinal);
+            var scanBaseline = await CaptureScanBaselineSnapshotAsync();
+            var metadataSnapshot = scanBaseline.WorkingMetadata;
             
             errorHandler.HandleInfo($"Starting ScanWorkshopFolderAsync - gmodCacheAddonsPath: {gmodCacheAddonsPath ?? "null"}", "ScanWorkshopFolderAsync");
             
@@ -560,6 +675,12 @@ namespace GmodAddonManager.Core.Services
                 foreach (var directory in directories)
                 {
                     string addonId = Path.GetFileName(directory);
+                    if (string.IsNullOrWhiteSpace(addonId) ||
+                        addonId.StartsWith(".", StringComparison.Ordinal) ||
+                        string.Equals(addonId, CleanupQuarantineDirectoryName, StringComparison.OrdinalIgnoreCase))
+                    {
+                        continue;
+                    }
                     processedIds.Add(addonId);
                     
                     // 保存されているメタデータがある場合は優先的に使用（デタッチ済みクローンを編集）
@@ -717,7 +838,10 @@ namespace GmodAddonManager.Core.Services
             var updatedFromCache = ApplyWorkshopCacheTags(addons);
             return new DetachedWorkshopScanResult(
                 addons,
-                baselineSnapshot,
+                scanBaseline.BaselineClones,
+                scanBaseline.BaselineRefs,
+                scanBaseline.BaselineAssetReferences,
+                scanBaseline.ScanStartedAtUtc,
                 deletedAddonIds,
                 missingSubscribedIds,
                 removedLocalIds,
@@ -734,11 +858,8 @@ namespace GmodAddonManager.Core.Services
                 throw new InvalidOperationException("Configuration not initialized.");
             }
 
-            var metadataSnapshot = await CloneAddonMetadataSnapshotAsync();
-            var baselineSnapshot = metadataSnapshot.ToDictionary(
-                pair => pair.Key,
-                pair => CloneWorkshopAddon(pair.Value),
-                StringComparer.Ordinal);
+            var scanBaseline = await CaptureScanBaselineSnapshotAsync();
+            var metadataSnapshot = scanBaseline.WorkingMetadata;
             var disabledAddonIds = CaptureDisabledAddonIdsForScan();
             var invalidWorkshopIds = new List<string>();
             var emptyCachePlaceholderCount = 0;
@@ -1003,7 +1124,10 @@ namespace GmodAddonManager.Core.Services
             var updatedFromCache = ApplyWorkshopCacheTags(addons);
             return new DetachedWorkshopScanResult(
                 addons,
-                baselineSnapshot,
+                scanBaseline.BaselineClones,
+                scanBaseline.BaselineRefs,
+                scanBaseline.BaselineAssetReferences,
+                scanBaseline.ScanStartedAtUtc,
                 deletedAddonIds,
                 missingSubscribedIds,
                 removedLocalIds,
@@ -1038,9 +1162,6 @@ namespace GmodAddonManager.Core.Services
             try
             {
                 var snapshot = GetWorkshopSnapshotFromCache();
-                PendingDownloadCount = snapshot.SubscribedIds
-                    .Except(snapshot.InstalledIds, StringComparer.Ordinal)
-                    .Count();
                 if (!snapshot.IsAuthoritative)
                 {
                     return false;
@@ -1051,7 +1172,7 @@ namespace GmodAddonManager.Core.Services
             }
             catch (Exception ex)
             {
-                errorHandler.HandleWarning($"Failed to read Steam Workshop subscription cache: {ex.Message}", operationName);
+                SafeLogWarning($"Failed to read Steam Workshop subscription cache: {ex.Message}", operationName);
                 return false;
             }
         }
@@ -1150,18 +1271,29 @@ namespace GmodAddonManager.Core.Services
         /// </summary>
         public async Task<List<WorkshopAddon>> ScanForNewAddonsAsync()
         {
+            (List<WorkshopAddon> Added, SteamWorkshopSnapshot Snapshot, SmartAssetReconciliationResult? SmartReconciliation, SubscriptionObservationResult Observation) scanOutcome;
             await _workshopScanGate.WaitAsync();
             try
             {
-                return await ScanForNewAddonsCoreAsync();
+                scanOutcome = await ScanForNewAddonsCoreAsync();
             }
             finally
             {
                 _workshopScanGate.Release();
             }
+
+            // Apply membership/runtime follow-up strictly outside _workshopScanGate so
+            // external callbacks can never deadlock by re-entering a scan.
+            await ApplyMembershipChangesAsync(
+                scanOutcome.Snapshot,
+                "ScanForNewAddons",
+                scanOutcome.SmartReconciliation,
+                scanOutcome.Observation);
+
+            return scanOutcome.Added;
         }
 
-        private async Task<List<WorkshopAddon>> ScanForNewAddonsCoreAsync()
+        private async Task<(List<WorkshopAddon> Added, SteamWorkshopSnapshot Snapshot, SmartAssetReconciliationResult? SmartReconciliation, SubscriptionObservationResult Observation)> ScanForNewAddonsCoreAsync()
         {
             var newAddons = new List<WorkshopAddon>();
             var config = configuration ?? throw new InvalidOperationException("Configuration not initialized.");
@@ -1307,11 +1439,10 @@ namespace GmodAddonManager.Core.Services
             try
             {
                 using var tx = BeginConfigurationTransaction();
-                var previousPendingDownloadCount = PendingDownloadCount;
                 try
                 {
                     observation = ObserveSubscriptions(config, workshopSnapshot);
-                    PendingDownloadCount = subscriptionTruthAvailable
+                    var computedPendingDownloadCount = subscriptionTruthAvailable
                         ? cachedAddonIds.Except(downloadedAddonIds, StringComparer.Ordinal).Count()
                         : 0;
                     foreach (var addon in newAddons)
@@ -1345,11 +1476,12 @@ namespace GmodAddonManager.Core.Services
                     {
                         await SaveConfigurationFromTransactionAsync(tx);
                     }
+
+                    PublishPendingDownloadCount(computedPendingDownloadCount);
                 }
                 catch
                 {
                     RollbackConfigurationTransaction(tx, nameof(ScanForNewAddonsAsync));
-                    PendingDownloadCount = previousPendingDownloadCount;
                     throw;
                 }
             }
@@ -1358,13 +1490,7 @@ namespace GmodAddonManager.Core.Services
                 assetStatesGate.Release();
             }
 
-            await ApplyMembershipChangesAsync(
-                workshopSnapshot,
-                "ScanForNewAddons",
-                smartReconciliation,
-                observation);
-
-            return addedInTransaction;
+            return (addedInTransaction, workshopSnapshot, smartReconciliation, observation);
         }
 
         public Task<WorkshopAddon?> ScanAddonAsync(string addonPath)
@@ -2468,11 +2594,37 @@ namespace GmodAddonManager.Core.Services
 
     }
 
+    internal sealed class ScanBaselineSnapshot
+    {
+        public ScanBaselineSnapshot(
+            Dictionary<string, WorkshopAddon> workingMetadata,
+            Dictionary<string, WorkshopAddon> baselineClones,
+            Dictionary<string, WorkshopAddon> baselineRefs,
+            Dictionary<string, HashSet<string>> baselineAssetReferences,
+            DateTime scanStartedAtUtc)
+        {
+            WorkingMetadata = workingMetadata;
+            BaselineClones = baselineClones;
+            BaselineRefs = baselineRefs;
+            BaselineAssetReferences = baselineAssetReferences;
+            ScanStartedAtUtc = scanStartedAtUtc;
+        }
+
+        public Dictionary<string, WorkshopAddon> WorkingMetadata { get; }
+        public Dictionary<string, WorkshopAddon> BaselineClones { get; }
+        public Dictionary<string, WorkshopAddon> BaselineRefs { get; }
+        public Dictionary<string, HashSet<string>> BaselineAssetReferences { get; }
+        public DateTime ScanStartedAtUtc { get; }
+    }
+
     internal sealed class DetachedWorkshopScanResult
     {
         public DetachedWorkshopScanResult(
             List<WorkshopAddon> addons,
             Dictionary<string, WorkshopAddon> baselineSnapshot,
+            Dictionary<string, WorkshopAddon> baselineRefs,
+            Dictionary<string, HashSet<string>> baselineAssetReferences,
+            DateTime scanStartedAtUtc,
             HashSet<string> deletedWorkshopIds,
             HashSet<string> missingSubscribedWorkshopIds,
             List<string> removedLocalAddonIds,
@@ -2481,6 +2633,9 @@ namespace GmodAddonManager.Core.Services
         {
             Addons = addons;
             BaselineSnapshot = baselineSnapshot;
+            BaselineRefs = baselineRefs;
+            BaselineAssetReferences = baselineAssetReferences;
+            ScanStartedAtUtc = scanStartedAtUtc;
             DeletedWorkshopIds = deletedWorkshopIds;
             MissingSubscribedWorkshopIds = missingSubscribedWorkshopIds;
             RemovedLocalAddonIds = removedLocalAddonIds;
@@ -2490,6 +2645,9 @@ namespace GmodAddonManager.Core.Services
 
         public List<WorkshopAddon> Addons { get; }
         public Dictionary<string, WorkshopAddon> BaselineSnapshot { get; }
+        public Dictionary<string, WorkshopAddon> BaselineRefs { get; }
+        public Dictionary<string, HashSet<string>> BaselineAssetReferences { get; }
+        public DateTime ScanStartedAtUtc { get; }
         public HashSet<string> DeletedWorkshopIds { get; }
         public HashSet<string> MissingSubscribedWorkshopIds { get; }
         public List<string> RemovedLocalAddonIds { get; }

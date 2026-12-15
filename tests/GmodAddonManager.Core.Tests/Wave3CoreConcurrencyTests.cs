@@ -1046,10 +1046,12 @@ public sealed class Wave3CoreConcurrencyTests : IDisposable
 
         var nonOwnerSavePaused = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
         var releaseNonOwnerSave = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var resetProvisionalStaged = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
         var resetOwnerSaveEntered = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
         var releaseResetToFail = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
         var saveCount = 0;
 
+        manager.OnProvisionalSaveQueuedForTesting = () => resetProvisionalStaged.TrySetResult(true);
         manager.BeforeConfigurationSaveForTestingAsync = async () =>
         {
             var current = Interlocked.Increment(ref saveCount);
@@ -1076,14 +1078,10 @@ public sealed class Wave3CoreConcurrencyTests : IDisposable
             await nonOwnerSavePaused.Task.WaitAsync(TestWaitTimeout);
 
             // Start ResetManagerAsync: it takes L1+L2, clears PendingGamRuntimeWrite/GmodAttributionMigrationPending
-            // and replaces Assets in live RAM, then waits behind L3 for the non-owning save.
+            // and replaces Assets in live RAM, then hits the explicit barrier before waiting on L3.
             resetTask = manager.ResetManagerAsync();
-            var deadline = DateTime.UtcNow + TestWaitTimeout;
-            while (manager.GetConfiguration().PendingGamRuntimeWrite != null)
-            {
-                Assert.True(DateTime.UtcNow < deadline, "Timed out waiting for provisional Reset runtime mutation.");
-                await Task.Delay(5);
-            }
+            await resetProvisionalStaged.Task.WaitAsync(TestWaitTimeout);
+            Assert.Null(manager.GetConfiguration().PendingGamRuntimeWrite);
 
             // Release the non-owning save while Reset's provisional runtime fields are staged in live RAM.
             releaseNonOwnerSave.TrySetResult(true);
@@ -1117,6 +1115,7 @@ public sealed class Wave3CoreConcurrencyTests : IDisposable
         {
             releaseNonOwnerSave.TrySetResult(true);
             releaseResetToFail.TrySetResult(true);
+            manager.OnProvisionalSaveQueuedForTesting = null;
             manager.BeforeConfigurationSaveForTestingAsync = null;
             if (nonOwnerSaveTask != null) { try { await nonOwnerSaveTask.WaitAsync(TestWaitTimeout); } catch { } }
             if (resetTask != null) { try { await resetTask.WaitAsync(TestWaitTimeout); } catch { } }
@@ -1328,11 +1327,517 @@ public sealed class Wave3CoreConcurrencyTests : IDisposable
             var undoAction = manager.GetUndoManager().PeekLastAction();
             Assert.NotNull(undoAction);
             Assert.Empty(undoAction!.AffectedAddonIds ?? new List<string>());
+
+            // Durable config.json must reload cleanly with the committed import intact.
+            using var reloaded = CreateManager();
+            await reloaded.InitializeAsync();
+            Assert.True(reloaded.AssetNameExists("Imported Safe Asset"));
         }
         finally
         {
             throwPostCommit = false;
             manager.RuntimeWriteObserver = null;
+        }
+    }
+
+    [Fact]
+    public async Task GamImport_ConsumedUndoMidFlightAndThrowingPostCommitSink_DoesNotMutatePoppedUndoAndReloadsCleanly()
+    {
+        var throwPostCommit = false;
+        var errorHandler = new ConfigurableErrorHandler
+        {
+            OnHandleInfo = (_, _) =>
+            {
+                if (throwPostCommit)
+                {
+                    throw new InvalidOperationException("Simulated throwing info sink after .gam import commit");
+                }
+            },
+            OnHandleWarning = (_, _) =>
+            {
+                if (throwPostCommit)
+                {
+                    throw new InvalidOperationException("Simulated throwing warning sink after .gam import commit");
+                }
+            }
+        };
+
+        using var manager = CreateManager(errorHandler);
+        await manager.InitializeAsync();
+        new GmodAddonStateStore(gmodRootPath).WriteDisabledIds([]);
+
+        var gamPath = Path.Combine(rootPath, "consumed-undo-import.gam");
+        await new GamAssetFileService().WriteAsync(
+            gamPath,
+            new GamAssetDocument(
+                "Consumed Undo Asset",
+                GamAssetDocumentState.Excluded,
+                GamAssetDocumentMembership.Fixed(["100"])));
+        var preview = await manager.PreviewGamFileImportAsync(gamPath);
+        var impact = manager.PreviewGamImportRuntimeImpact(preview);
+        Assert.Single(impact.Changes);
+
+        UndoAction? poppedUndoAction = null;
+        manager.RuntimeWriteObserver = _ =>
+        {
+            // Simulate Undo being consumed while post-commit runtime apply is in flight.
+            poppedUndoAction = manager.GetUndoManager().PopLastAction();
+            throwPostCommit = true;
+        };
+
+        try
+        {
+            var result = await manager.ImportGamFileAsync(preview, singleAssetName: null, confirmedImpact: impact);
+            Assert.False(result.RuntimeApplySkipped);
+            Assert.Single(result.Assets);
+            Assert.NotNull(poppedUndoAction);
+            // ContainsAction guard must prevent post-apply mutation of the already-popped UndoAction.
+            Assert.Empty(poppedUndoAction!.AffectedAddonIds ?? new List<string>());
+
+            using var reloaded = CreateManager();
+            await reloaded.InitializeAsync();
+            Assert.True(reloaded.AssetNameExists("Consumed Undo Asset"));
+        }
+        finally
+        {
+            throwPostCommit = false;
+            manager.RuntimeWriteObserver = null;
+        }
+    }
+
+    [Fact]
+    public async Task ResetManagerAsync_PreSavePreparationFailure_RollsBackAndRestoresPendingDebounce()
+    {
+        using var manager = CreateManager();
+        await manager.InitializeAsync();
+        var customAsset = await manager.CreateAssetAsync("Survives Reset Prep Failure");
+        var pendingIntent = new GmodDisabledAddonReconciliationService().CreatePendingWrite(
+            new Dictionary<string, bool> { ["100"] = false },
+            new Dictionary<string, bool> { ["100"] = true },
+            DateTime.UtcNow,
+            new GmodAddonStateStore(gmodRootPath).NoMountFilePath);
+        manager.GetConfiguration().PendingGamRuntimeWrite = pendingIntent;
+        manager.GetConfiguration().AddonMetadata["100"] = new WorkshopAddon("100", Path.Combine(workshopPath, "100"))
+        {
+            Title = "Favorite Addon",
+            IsFavorite = true
+        };
+        await manager.SaveConfigurationImmediatelyAsync();
+
+        // Schedule a pending debounced save (with a marker mutation) so Reset's full-config
+        // transaction cancels it and must re-arm it upon rollback.
+        var debouncedSaveFired = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        manager.BeforeConfigurationSaveForTestingAsync = () =>
+        {
+            debouncedSaveFired.TrySetResult(true);
+            return Task.CompletedTask;
+        };
+        await manager.SaveConfigurationAsync();
+
+        manager.BeforeResetSavePreparationForTesting = () =>
+            throw new InvalidOperationException("Simulated failure during Reset preparation");
+
+        try
+        {
+            await Assert.ThrowsAsync<InvalidOperationException>(() => manager.ResetManagerAsync());
+
+            // Pre-save preparation failure must trigger full RAM rollback (not bare Dispose release).
+            Assert.Contains(manager.GetConfiguration().Assets, a => a.Id == customAsset.Id);
+            Assert.NotNull(manager.GetConfiguration().PendingGamRuntimeWrite);
+            Assert.Equal(pendingIntent.OperationId, manager.GetConfiguration().PendingGamRuntimeWrite!.OperationId);
+            Assert.True(manager.GetConfiguration().AddonMetadata["100"].IsFavorite);
+
+            // Canceled pending debounced save must be re-armed and eventually fire.
+            await debouncedSaveFired.Task.WaitAsync(TestWaitTimeout);
+        }
+        finally
+        {
+            manager.BeforeResetSavePreparationForTesting = null;
+            manager.BeforeConfigurationSaveForTestingAsync = null;
+        }
+    }
+
+    [Fact]
+    public async Task ConfigurationRollbackFault_PreservesImmutableBaselineRejectsNewWritersAndRecoversOnlyOnReload()
+    {
+        using var manager = CreateManager();
+        await manager.InitializeAsync();
+        var baselineAsset = await manager.CreateAssetAsync("Clean Baseline Asset");
+        var configPath = Path.Combine(manager.GetManagerPath(), "config.json");
+
+        // Cause save failure AND rollback failure so _configurationRollbackFaulted latches.
+        var failNextSave = true;
+        manager.BeforeConfigurationSaveForTestingAsync = () =>
+        {
+            if (failNextSave)
+            {
+                failNextSave = false;
+                throw new IOException("Simulated owner save failure");
+            }
+            return Task.CompletedTask;
+        };
+        manager.BeforeRollbackRestoreForTesting = () =>
+            throw new InvalidOperationException("Simulated rollback failure");
+
+        try
+        {
+            await Assert.ThrowsAsync<IOException>(() => manager.CreateAssetAsync("Dirty Uncommitted Asset"));
+            manager.BeforeRollbackRestoreForTesting = null;
+
+            // Dirty asset remains in RAM because rollback threw, but fault latch must reject new mutations.
+            Assert.Contains(manager.GetConfiguration().Assets, a => a.Name == "Dirty Uncommitted Asset");
+            await Assert.ThrowsAsync<InvalidOperationException>(() => manager.CreateAssetAsync("Second Writer Blocked"));
+            await Assert.ThrowsAsync<InvalidOperationException>(() => manager.ResetManagerAsync());
+
+            // A non-owning save must serialize the immutable clean baseline overlay and NOT clear the fault latch.
+            await manager.SaveConfigurationImmediatelyAsync();
+            var diskAfterNonOwner = JsonConvert.DeserializeObject<Configuration>(await File.ReadAllTextAsync(configPath))!;
+            Assert.Contains(diskAfterNonOwner.Assets, a => a.Id == baselineAsset.Id);
+            Assert.DoesNotContain(diskAfterNonOwner.Assets, a => a.Name == "Dirty Uncommitted Asset");
+
+            // Fault latch must STILL reject new writers until verified reload from disk.
+            await Assert.ThrowsAsync<InvalidOperationException>(() => manager.CreateAssetAsync("Still Blocked After Non-Owner Save"));
+
+            // Verified durable reload clears the fault latch and restores clean baseline into RAM.
+            await manager.LoadConfigurationAsync();
+            Assert.DoesNotContain(manager.GetConfiguration().Assets, a => a.Name == "Dirty Uncommitted Asset");
+            var recoveredAsset = await manager.CreateAssetAsync("Recovered After Reload");
+            Assert.Contains(manager.GetConfiguration().Assets, a => a.Id == recoveredAsset.Id);
+        }
+        finally
+        {
+            manager.BeforeRollbackRestoreForTesting = null;
+            manager.BeforeConfigurationSaveForTestingAsync = null;
+        }
+    }
+
+    [Fact]
+    public async Task CaptureRuntimeApplyGenerationProvider_AndScanMembershipCallbacks_ReenterWithoutDeadlock()
+    {
+        // Part 1: CaptureRuntimeApplyGenerationProvider re-entering L1 & L2 during Reset, UpdateAddonStates, and ApplyPendingRuntimeStates.
+        using (var manager = CreateManager())
+        {
+            await manager.InitializeAsync();
+            var asset = await manager.CreateAssetAsync("Capture Provider Asset");
+            await manager.AddAddonsToAssetBatchAsync(asset.Id, ["100"]);
+            await manager.ApplyAssetDefaultStateAsync(asset.Id, AddonState.Enabled);
+
+            var captureCalls = 0;
+            var markerGuid = Guid.NewGuid();
+            manager.CaptureRuntimeApplyGenerationProvider = () =>
+            {
+                if (Interlocked.Increment(ref captureCalls) <= 3)
+                {
+                    manager.CreateAsset($"Capture Reentry {captureCalls}");
+                }
+                return markerGuid;
+            };
+
+            try
+            {
+                await manager.ResetManagerAsync().WaitAsync(TestWaitTimeout);
+                Assert.True(captureCalls >= 1);
+
+                var updateResult = await manager.UpdateAddonStatesWithResultAsync().WaitAsync(TestWaitTimeout);
+                Assert.True(updateResult.Succeeded);
+                Assert.Contains(manager.GetConfiguration().Assets, a => a.Name.StartsWith("Capture Reentry", StringComparison.Ordinal));
+
+                var pendingAttempt = await manager.ApplyPendingRuntimeStatesAsync(Guid.NewGuid(), null).WaitAsync(TestWaitTimeout);
+                Assert.Null(pendingAttempt);
+                Assert.True(captureCalls >= 3);
+            }
+            finally
+            {
+                manager.CaptureRuntimeApplyGenerationProvider = null;
+            }
+        }
+
+        // Part 2: QueueRuntimeApplyProvider invoked by ScanWorkshopFolderAsync & ScanForNewAddonsAsync re-entering scan gate.
+        using (var manager = CreateManager())
+        {
+            await manager.InitializeAsync();
+            // Establish a subscription baseline with only "100" known so "200" is observed as newly subscribed.
+            manager.GetConfiguration().SubscriptionBaselineInitialized = true;
+            manager.GetConfiguration().KnownSubscribedAddonIds = ["100"];
+            await manager.SaveConfigurationImmediatelyAsync();
+            manager.GmodRunningProvider = () => true;
+
+            var reenteredScan = false;
+            var queueCalled = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            manager.QueueRuntimeApplyProvider = () =>
+            {
+                if (!reenteredScan)
+                {
+                    reenteredScan = true;
+                    // Re-entering both ScanForNewAddonsAsync and ScanWorkshopFolderAsync must NOT deadlock on _workshopScanGate.
+                    manager.InvalidateWorkshopScanCache();
+                    manager.ScanForNewAddonsAsync().WaitAsync(TestWaitTimeout).GetAwaiter().GetResult();
+                    manager.ScanWorkshopFolderAsync().WaitAsync(TestWaitTimeout).GetAwaiter().GetResult();
+                    queueCalled.TrySetResult(true);
+                }
+            };
+
+            try
+            {
+                await manager.ScanWorkshopFolderAsync().WaitAsync(TestWaitTimeout);
+                await queueCalled.Task.WaitAsync(TestWaitTimeout);
+                Assert.True(reenteredScan);
+            }
+            finally
+            {
+                manager.QueueRuntimeApplyProvider = null;
+                manager.GmodRunningProvider = () => false;
+            }
+        }
+    }
+
+    [Fact]
+    public async Task WorkshopScan_IdentityMismatchSkipsPruningAndAtomicQuarantineCleansOnlyVerifiedOrphans()
+    {
+        // Addon 250 (unsubscribed): concurrently replaced in AddonMetadata during detached scan (identity mismatch -> must NOT be pruned or deleted).
+        // Addon 300 (unsubscribed): genuine unsubscribed orphan with old empty managed dir + thumbnail -> MUST be quarantined under L1 & deleted outside L1.
+        // Addon 400 (unsubscribed): unsubscribed orphan whose managed file is written AFTER scan starts -> uncertain timestamp -> must NOT be deleted.
+        var oldUtc = DateTime.UtcNow.AddMinutes(-5);
+        var reinsertTriggered = false;
+        var root2 = Path.Combine(rootPath, "b3-e2e");
+        var app2 = Path.Combine(root2, "appdata");
+        Directory.CreateDirectory(app2);
+
+        AddonManager? managerRef = null;
+        string? gma400Path = null;
+        var hookErrorHandler = new ConfigurableErrorHandler
+        {
+            OnHandleInfo = (msg, ctx) =>
+            {
+                if (!reinsertTriggered &&
+                    managerRef != null &&
+                    gma400Path != null &&
+                    ctx == "CleanupDeletedWorkshopAddons" &&
+                    msg.Contains("250"))
+                {
+                    reinsertTriggered = true;
+                    managerRef.GetConfiguration().AddonMetadata["250"] = new WorkshopAddon("250", Path.Combine(workshopPath, "250"))
+                    {
+                        Title = "Concurrently Reinserted 250"
+                    };
+                    File.WriteAllBytes(gma400Path, [7, 8, 9]);
+                    File.SetLastWriteTimeUtc(gma400Path, DateTime.UtcNow.AddSeconds(10));
+                }
+            }
+        };
+
+        using var manager2 = new AddonManager(new AddonManagerOptions
+        {
+            CustomWorkshopPath = workshopPath,
+            CustomAppDataPath = app2,
+            CustomGmodInstallPath = gmodRootPath,
+            CustomGmodCachePath = gmodCachePath,
+            CustomWorkshopCacheFilePaths = [manifestPath],
+            DisableCacheScan = true,
+            DisableMode = DisableMode.Soft,
+            ErrorHandler = hookErrorHandler,
+            ScanCacheTtl = TimeSpan.Zero
+        })
+        {
+            StateMatchTimeout = TimeSpan.Zero,
+            GmodRunningProvider = () => false
+        };
+        managerRef = manager2;
+        await manager2.InitializeAsync();
+
+        var addonsRoot2 = Path.Combine(manager2.GetManagerPath(), "addons");
+        var thumbRoot2 = Path.Combine(manager2.GetManagerPath(), "thumbnails");
+        Directory.CreateDirectory(addonsRoot2);
+        Directory.CreateDirectory(thumbRoot2);
+        var dir250 = Path.Combine(addonsRoot2, "250");
+        var dir300_2 = Path.Combine(addonsRoot2, "300");
+        gma400Path = Path.Combine(addonsRoot2, "400.gma");
+        var thumb300_2 = Path.Combine(thumbRoot2, "300_thumb.jpg");
+        Directory.CreateDirectory(dir250);
+        Directory.CreateDirectory(dir300_2);
+        await File.WriteAllBytesAsync(thumb300_2, [1, 2, 3]);
+        Directory.SetLastWriteTimeUtc(dir300_2, oldUtc);
+        File.SetLastWriteTimeUtc(thumb300_2, oldUtc);
+
+        var cfg2 = manager2.GetConfiguration();
+        cfg2.RetainMissingAssetReferences = true;
+        cfg2.AddonMetadata["250"] = new WorkshopAddon("250", Path.Combine(workshopPath, "250")) { Title = "Old 250" };
+        cfg2.AddonMetadata["300"] = new WorkshopAddon("300", Path.Combine(workshopPath, "300")) { Title = "Orphan 300" };
+        cfg2.AddonMetadata["400"] = new WorkshopAddon("400", Path.Combine(workshopPath, "400")) { Title = "Uncertain 400" };
+        await manager2.SaveConfigurationImmediatelyAsync();
+
+        await manager2.ScanWorkshopFolderAsync();
+
+        Assert.True(reinsertTriggered);
+        // 250 had identity change -> NOT pruned, managed dir preserved.
+        Assert.True(manager2.GetConfiguration().AddonMetadata.ContainsKey("250"));
+        Assert.Equal("Concurrently Reinserted 250", manager2.GetConfiguration().AddonMetadata["250"].Title);
+        Assert.True(Directory.Exists(dir250));
+        // 300 was a verified old orphan -> pruned, quarantined under L1, deleted outside L1, no leftover quarantine folder.
+        Assert.False(manager2.GetConfiguration().AddonMetadata.ContainsKey("300"));
+        Assert.False(Directory.Exists(dir300_2));
+        Assert.False(File.Exists(thumb300_2));
+        Assert.False(Directory.Exists(Path.Combine(addonsRoot2, AddonManager.CleanupQuarantineDirectoryName)));
+        // 400.gma had a timestamp newer than scan start -> skipped as uncertain and preserved on disk.
+        Assert.True(File.Exists(gma400Path));
+    }
+
+    [Fact]
+    public async Task TryGetSubscribedAddonIdSet_IsPure_AndFailedScanRollbackNeverClobbersNewerPendingDownloadObservation()
+    {
+        using var manager = CreateManager();
+        await manager.InitializeAsync();
+        await manager.ScanWorkshopFolderAsync();
+        // Fixture manifest lists 100 & 200 in SubscribedIds (none downloaded on disk -> 2 pending downloads).
+        Assert.Equal(2, manager.PendingDownloadCount);
+
+        // Update workshop manifest to list 4 subscribed addons with only 100 installed in ACF (3 pending in ACF).
+        await File.WriteAllTextAsync(
+            manifestPath,
+            """
+            "AppWorkshop"
+            {
+                "WorkshopItemsInstalled"
+                {
+                    "100" { "size" "1" }
+                }
+                "WorkshopItemDetails"
+                {
+                    "100" { "subscribedby" "76561198000000000" }
+                    "200" { "subscribedby" "76561198000000000" }
+                    "300" { "subscribedby" "76561198000000000" }
+                    "400" { "subscribedby" "76561198000000000" }
+                }
+            }
+            """);
+
+        // Pure subscription query via CaptureState (TryGetSubscribedAddonIdSet) must NOT mutate PendingDownloadCount.
+        _ = manager.CaptureState();
+        Assert.Equal(2, manager.PendingDownloadCount);
+
+        // While the failing scan is inside its L1 transaction (before acquiring L3), run
+        // RefreshGmodDisabledAddonsFromRuntimeAsync (L2->L3) to publish the newer ACF observation (3),
+        // then fail the scan save and verify rollback NEVER overwrites PendingDownloadCount back to 2.
+        var concurrentRefreshRan = false;
+        var failScanSave = false;
+        manager.OnProvisionalSaveQueuedForTesting = () =>
+        {
+            if (!concurrentRefreshRan)
+            {
+                concurrentRefreshRan = true;
+                manager.RefreshGmodDisabledAddonsFromRuntimeAsync().WaitAsync(TestWaitTimeout).GetAwaiter().GetResult();
+                Assert.Equal(3, manager.PendingDownloadCount);
+                failScanSave = true;
+            }
+        };
+        manager.BeforeConfigurationSaveForTestingAsync = () =>
+        {
+            if (failScanSave)
+            {
+                failScanSave = false;
+                throw new IOException("Simulated scan save failure");
+            }
+            return Task.CompletedTask;
+        };
+
+        try
+        {
+            manager.InvalidateWorkshopScanCache();
+            await Assert.ThrowsAsync<IOException>(() => manager.ScanWorkshopFolderAsync());
+            Assert.True(concurrentRefreshRan);
+            Assert.Equal(3, manager.PendingDownloadCount);
+        }
+        finally
+        {
+            manager.OnProvisionalSaveQueuedForTesting = null;
+            manager.BeforeConfigurationSaveForTestingAsync = null;
+        }
+
+        // A committed scan publishes the authoritative pending download count (4 when none are installed in ACF or on disk).
+        await File.WriteAllTextAsync(
+            manifestPath,
+            """
+            "AppWorkshop"
+            {
+                "WorkshopItemsInstalled"
+                {
+                }
+                "WorkshopItemDetails"
+                {
+                    "100" { "subscribedby" "76561198000000000" }
+                    "200" { "subscribedby" "76561198000000000" }
+                    "300" { "subscribedby" "76561198000000000" }
+                    "400" { "subscribedby" "76561198000000000" }
+                }
+            }
+            """);
+        manager.InvalidateWorkshopScanCache();
+        await manager.ScanWorkshopFolderAsync();
+        Assert.Equal(4, manager.PendingDownloadCount);
+    }
+
+    [Fact]
+    public async Task TryQueueRecoveredRuntimeApplyAsync_StaleRecoveryClearsOwnMarkerAndPreservesNewerBreadcrumb()
+    {
+        using var manager = CreateManager();
+        await manager.InitializeAsync();
+        var store = new GmodAddonStateStore(gmodRootPath);
+        store.WriteDisabledIds([]);
+
+        var reconciliation = new GmodDisabledAddonReconciliationService();
+        var op1 = reconciliation.CreatePendingWrite(
+            new Dictionary<string, bool> { ["100"] = false },
+            new Dictionary<string, bool> { ["100"] = true },
+            DateTime.UtcNow,
+            store.NoMountFilePath);
+        manager.GetConfiguration().PendingGamRuntimeWrite = op1;
+        await manager.SaveConfigurationImmediatelyAsync();
+
+        var staleGuid = Guid.NewGuid();
+        var clearedGuids = new List<Guid>();
+        var queueEntered = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseQueue = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        manager.QueueRuntimeApplyTrackedProvider = _ =>
+        {
+            queueEntered.TrySetResult(true);
+            releaseQueue.Task.WaitAsync(TestWaitTimeout).GetAwaiter().GetResult();
+            return staleGuid;
+        };
+        manager.ClearRuntimeApplyIfGenerationProvider = guid =>
+        {
+            clearedGuids.Add(guid);
+            return true;
+        };
+
+        Task<bool>? refreshTask = null;
+        try
+        {
+            refreshTask = Task.Run(() => manager.RefreshGmodDisabledAddonsFromRuntimeAsync());
+            await queueEntered.Task.WaitAsync(TestWaitTimeout);
+
+            // Replace op1 with a newer op2 while op1's recovery queue callback is paused outside L2.
+            var op2 = reconciliation.CreatePendingWrite(
+                new Dictionary<string, bool> { ["100"] = true },
+                new Dictionary<string, bool> { ["100"] = false },
+                DateTime.UtcNow,
+                store.NoMountFilePath);
+            manager.GetConfiguration().PendingGamRuntimeWrite = op2;
+
+            releaseQueue.TrySetResult(true);
+            await refreshTask.WaitAsync(TestWaitTimeout);
+
+            // Stale op1 recovery must CAS-clear its own staleGuid AND leave newer op2 intact.
+            Assert.Contains(staleGuid, clearedGuids);
+            Assert.NotNull(manager.GetConfiguration().PendingGamRuntimeWrite);
+            Assert.Equal(op2.OperationId, manager.GetConfiguration().PendingGamRuntimeWrite!.OperationId);
+        }
+        finally
+        {
+            releaseQueue.TrySetResult(true);
+            manager.QueueRuntimeApplyTrackedProvider = null;
+            manager.ClearRuntimeApplyIfGenerationProvider = null;
+            if (refreshTask != null) { try { await refreshTask.WaitAsync(TestWaitTimeout); } catch { } }
         }
     }
 

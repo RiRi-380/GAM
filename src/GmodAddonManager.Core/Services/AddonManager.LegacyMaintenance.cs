@@ -782,18 +782,22 @@ namespace GmodAddonManager.Core.Services
             }
         }
         
+        internal Action? BeforeResetSavePreparationForTesting { get; set; }
+
         public async Task ResetManagerAsync()
         {
             RequireNoActiveTrial();
             string? deferredQueueOperation = null;
-            (Guid? Marker, long? Deferred) pendingAtStart = default;
+            // Capture external marker generation strictly outside L1/L2 to prevent re-entrant lock inversion.
+            var pendingAtStart = CapturePendingRuntimeApply();
             StateMatchResult? resetResult = null;
             await assetStatesGate.WaitAsync();
             var assetGateHeld = true;
             try
             {
                 RequireNoActiveTrial();
-                pendingAtStart = CapturePendingRuntimeApply();
+                // Refresh only the local deferred generation (pure _saveLock read, no external callbacks).
+                pendingAtStart = (pendingAtStart.Marker, CaptureDeferredRuntimeApplyGeneration());
                 await _runtimeReconcileGate.WaitAsync();
                 try
                 {
@@ -803,80 +807,81 @@ namespace GmodAddonManager.Core.Services
             var originalAssetGroups = configuration.AssetGroups;
             var originalSwitchSets = configuration.SwitchSets;
             using var tx = BeginConfigurationTransaction(coversRuntimeFields: true);
-            var existingSubscribeAsset = configuration.Assets
-                .FirstOrDefault(asset => asset.Id == SubscribeSystemAssetId);
-            var subscribeAsset = existingSubscribeAsset;
-            if (subscribeAsset == null)
-            {
-                subscribeAsset = new Asset("Subscribe Asset", true)
-                {
-                    Id = SubscribeSystemAssetId
-                };
-            }
-
-            subscribeAsset.Name = "Subscribe Asset";
-            subscribeAsset.IsSystem = true;
-            subscribeAsset.IsFavorite = false;
-            subscribeAsset.ParentGroupId = null;
-            subscribeAsset.SortOrder = 0;
-            subscribeAsset.ImagePath = null;
-            subscribeAsset.VersionHistory.Clear();
-            subscribeAsset.CurrentVersion = 0;
-            subscribeAsset.SetAllAddons();
-            subscribeAsset.SetWholeState(AddonState.Enabled);
-
-            var gmodDisabledAsset = new Asset(
-                SystemAssetDefinitions.GmodDisabledName,
-                isSystem: true)
-            {
-                Id = SystemAssetDefinitions.GmodDisabledId
-            };
-            gmodDisabledAsset.SetWholeState(
-                SystemAssetDefinitions.GmodDisabledDefaultState);
-            gmodDisabledAsset.SortOrder = 1;
-
-            configuration.Assets = new List<Asset>
-            {
-                subscribeAsset,
-                gmodDisabledAsset
-            };
-            configuration.AssetGroups = new List<AssetGroup>();
-            configuration.SwitchSets = new List<SwitchSet>();
-            configuration.InitialRuntimeImportCompleted = true;
-            configuration.InitialRuntimeImportCompletedAtUtc = DateTime.UtcNow;
-            configuration.GamAppliedRuntimeBaselineInitialized = false;
-            configuration.LastGamAppliedAddonStates.Clear();
-            configuration.LastGamAppliedRuntimeAtUtc = null;
-            configuration.LastGamAppliedStateStorePath = null;
-            configuration.PendingGamRuntimeWrite = null;
-            configuration.GmodAttributionMigrationPending = false;
-
-            // Reset intentionally discards prior external deltas. A valid current
-            // snapshot is acknowledged before a possible GMod-running defer, so
-            // the old OFF state cannot be re-imported into the freshly empty Asset.
-            if (TryCaptureCurrentSubscribedRuntimeStates(out var resetActualStates))
-            {
-                configuration.GmodObservationBaselineInitialized = true;
-                configuration.LastObservedGmodAddonStates = resetActualStates;
-                configuration.LastObservedGmodRuntimeAtUtc = DateTime.UtcNow;
-                configuration.LastObservedGmodStateStorePath =
-                    gmodAddonStateStore?.NoMountFilePath;
-            }
-            else
-            {
-                configuration.GmodObservationBaselineInitialized = false;
-                configuration.LastObservedGmodAddonStates.Clear();
-                configuration.LastObservedGmodRuntimeAtUtc = null;
-                configuration.LastObservedGmodStateStorePath = null;
-            }
-
-            foreach (var addon in configuration.AddonMetadata.Values)
-            {
-                addon.IsFavorite = false;
-            }
-
             try
             {
+                var existingSubscribeAsset = configuration.Assets
+                    .FirstOrDefault(asset => asset.Id == SubscribeSystemAssetId);
+                var subscribeAsset = existingSubscribeAsset;
+                if (subscribeAsset == null)
+                {
+                    subscribeAsset = new Asset("Subscribe Asset", true)
+                    {
+                        Id = SubscribeSystemAssetId
+                    };
+                }
+
+                subscribeAsset.Name = "Subscribe Asset";
+                subscribeAsset.IsSystem = true;
+                subscribeAsset.IsFavorite = false;
+                subscribeAsset.ParentGroupId = null;
+                subscribeAsset.SortOrder = 0;
+                subscribeAsset.ImagePath = null;
+                subscribeAsset.VersionHistory.Clear();
+                subscribeAsset.CurrentVersion = 0;
+                subscribeAsset.SetAllAddons();
+                subscribeAsset.SetWholeState(AddonState.Enabled);
+
+                var gmodDisabledAsset = new Asset(
+                    SystemAssetDefinitions.GmodDisabledName,
+                    isSystem: true)
+                {
+                    Id = SystemAssetDefinitions.GmodDisabledId
+                };
+                gmodDisabledAsset.SetWholeState(
+                    SystemAssetDefinitions.GmodDisabledDefaultState);
+                gmodDisabledAsset.SortOrder = 1;
+
+                configuration.Assets = new List<Asset>
+                {
+                    subscribeAsset,
+                    gmodDisabledAsset
+                };
+                configuration.AssetGroups = new List<AssetGroup>();
+                configuration.SwitchSets = new List<SwitchSet>();
+                configuration.InitialRuntimeImportCompleted = true;
+                configuration.InitialRuntimeImportCompletedAtUtc = DateTime.UtcNow;
+                configuration.GamAppliedRuntimeBaselineInitialized = false;
+                configuration.LastGamAppliedAddonStates.Clear();
+                configuration.LastGamAppliedRuntimeAtUtc = null;
+                configuration.LastGamAppliedStateStorePath = null;
+                configuration.PendingGamRuntimeWrite = null;
+                configuration.GmodAttributionMigrationPending = false;
+
+                // Reset intentionally discards prior external deltas. A valid current
+                // snapshot is acknowledged before a possible GMod-running defer, so
+                // the old OFF state cannot be re-imported into the freshly empty Asset.
+                if (TryCaptureCurrentSubscribedRuntimeStates(out var resetActualStates))
+                {
+                    configuration.GmodObservationBaselineInitialized = true;
+                    configuration.LastObservedGmodAddonStates = resetActualStates;
+                    configuration.LastObservedGmodRuntimeAtUtc = DateTime.UtcNow;
+                    configuration.LastObservedGmodStateStorePath =
+                        gmodAddonStateStore?.NoMountFilePath;
+                }
+                else
+                {
+                    configuration.GmodObservationBaselineInitialized = false;
+                    configuration.LastObservedGmodAddonStates.Clear();
+                    configuration.LastObservedGmodRuntimeAtUtc = null;
+                    configuration.LastObservedGmodStateStorePath = null;
+                }
+
+                foreach (var addon in configuration.AddonMetadata.Values)
+                {
+                    addon.IsFavorite = false;
+                }
+
+                BeforeResetSavePreparationForTesting?.Invoke();
                 await SaveConfigurationFromTransactionAsync(tx);
             }
             catch
@@ -909,7 +914,14 @@ namespace GmodAddonManager.Core.Services
                         logEvents: true,
                         parentOperationId: null,
                         progress: null,
-                        observeExternalChanges: false);
+                        observeExternalChanges: false,
+                        runtimeApplyAlreadyQueued: pendingAtStart.Marker != null);
+                    if (resetResult.Succeeded && resetResult.AppliedFullConfiguration)
+                    {
+                        RecordCompletedFullApplyLocked(
+                            pendingAtStart.Marker,
+                            resetResult.RecoveredMarkerGeneration);
+                    }
                     if (!resetResult.Succeeded)
                     {
                         deferredQueueOperation = resetResult.FailureCode == "gmod_running_deferred"
@@ -2177,7 +2189,54 @@ namespace GmodAddonManager.Core.Services
             return (deletedAddonIds, missingSubscribedAddonIds);
         }
 
-        private async Task CleanupDeletedWorkshopAddonFilesAsync(IEnumerable<string> deletedAddonIds)
+        internal const string CleanupQuarantineDirectoryName = ".cleanup-quarantine";
+
+        private sealed class QuarantinedCleanupBatch
+        {
+            public static readonly QuarantinedCleanupBatch Empty = new QuarantinedCleanupBatch();
+            public List<string> QuarantinedDirectories { get; } = new List<string>();
+            public List<string> QuarantinedFiles { get; } = new List<string>();
+            public HashSet<string> QuarantineRoots { get; } = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            public int QuarantinedAddonCount { get; set; }
+            public bool HasWork => QuarantinedDirectories.Count > 0 || QuarantinedFiles.Count > 0;
+        }
+
+        private static bool HasDirectoryEntryModifiedAfter(string directoryPath, DateTime thresholdUtc)
+        {
+            try
+            {
+                if (Directory.GetLastWriteTimeUtc(directoryPath) > thresholdUtc)
+                {
+                    return true;
+                }
+
+                foreach (var entry in Directory.EnumerateFileSystemEntries(directoryPath, "*", SearchOption.AllDirectories))
+                {
+                    if (File.GetLastWriteTimeUtc(entry) > thresholdUtc)
+                    {
+                        return true;
+                    }
+                }
+
+                return false;
+            }
+            catch
+            {
+                // Treat unreadable/racing directories as uncertain and skip quarantine.
+                return true;
+            }
+        }
+
+        /// <summary>
+        /// Caller must hold <see cref="assetStatesGate"/> (L1).
+        /// Revalidates every pruned candidate against authoritative live Steam subscriptions,
+        /// live committed configuration, and filesystem write timestamps, then atomically
+        /// moves verified orphan paths into a uniquely named same-volume quarantine directory
+        /// while L1 is held so irreversible deletion can run safely outside all gates.
+        /// </summary>
+        private QuarantinedCleanupBatch QuarantineDeletedWorkshopAddonFilesLocked(
+            IEnumerable<string> deletedAddonIds,
+            DateTime scanStartedAtUtc)
         {
             var candidates = deletedAddonIds
                 .Where(id => !string.IsNullOrWhiteSpace(id))
@@ -2185,99 +2244,182 @@ namespace GmodAddonManager.Core.Services
                 .ToList();
             if (candidates.Count == 0)
             {
-                return;
+                return QuarantinedCleanupBatch.Empty;
             }
 
-            // Revalidate each candidate against latest committed configuration and
-            // Steam subscriptions under L1 before deleting any managed/cache file.
-            var verifiedOrphans = new List<string>(candidates.Count);
-            var subscriptionTruthAvailable = TryGetSubscribedAddonIdSet(
-                "CleanupDeletedWorkshopAddons",
-                out var liveSubscribedIds);
-            if (!subscriptionTruthAvailable)
+            if (!TryGetSubscribedAddonIdSet(
+                    "CleanupDeletedWorkshopAddons",
+                    out var liveSubscribedIds))
             {
-                return;
+                return QuarantinedCleanupBatch.Empty;
             }
 
-            await assetStatesGate.WaitAsync();
-            try
+            var batch = new QuarantinedCleanupBatch();
+            var addonsQuarantineRoot = Path.Combine(addonsPath, CleanupQuarantineDirectoryName);
+            var thumbnailCachePath = GetThumbnailCachePath();
+            var thumbQuarantineRoot = !string.IsNullOrWhiteSpace(thumbnailCachePath)
+                ? Path.Combine(thumbnailCachePath, CleanupQuarantineDirectoryName)
+                : null;
+
+            foreach (var addonId in candidates)
             {
-                foreach (var addonId in candidates)
+                if (liveSubscribedIds.Contains(addonId))
                 {
-                    if (liveSubscribedIds.Contains(addonId))
-                    {
-                        continue;
-                    }
-                    if (configuration.AddonMetadata.ContainsKey(addonId))
-                    {
-                        continue;
-                    }
-                    if (configuration.Assets.Any(asset =>
-                            asset.Addons.Contains(addonId) ||
-                            asset.AddonStates.ContainsKey(addonId)))
-                    {
-                        continue;
-                    }
-                    verifiedOrphans.Add(addonId);
+                    continue;
                 }
-            }
-            finally
-            {
-                assetStatesGate.Release();
-            }
+                if (configuration.AddonMetadata.ContainsKey(addonId))
+                {
+                    continue;
+                }
+                if (configuration.Assets.Any(asset =>
+                        asset.Addons.Contains(addonId) ||
+                        asset.AddonStates.ContainsKey(addonId)))
+                {
+                    continue;
+                }
 
-            var removedCount = 0;
-            foreach (var addonId in verifiedOrphans)
-            {
-                removedCount++;
+                var quarantinedAnyForAddon = false;
                 try
                 {
                     string managedDirPath = Path.Combine(addonsPath, addonId);
-                    if (Directory.Exists(managedDirPath))
+                    if (Directory.Exists(managedDirPath) &&
+                        !HasDirectoryEntryModifiedAfter(managedDirPath, scanStartedAtUtc))
                     {
-                        Directory.Delete(managedDirPath, true);
-                        SafeLogInfo($"Deleted managed directory: {managedDirPath}", "CleanupDeletedWorkshopAddons");
+                        Directory.CreateDirectory(addonsQuarantineRoot);
+                        var destDir = Path.Combine(addonsQuarantineRoot, $"{addonId}_{Guid.NewGuid():N}_dir");
+                        Directory.Move(managedDirPath, destDir);
+                        batch.QuarantinedDirectories.Add(destDir);
+                        batch.QuarantineRoots.Add(addonsQuarantineRoot);
+                        quarantinedAnyForAddon = true;
                     }
 
                     string managedGmaPath = Path.Combine(addonsPath, $"{addonId}.gma");
                     if (File.Exists(managedGmaPath))
                     {
-                        File.Delete(managedGmaPath);
-                        SafeLogInfo($"Deleted managed GMA file: {managedGmaPath}", "CleanupDeletedWorkshopAddons");
-                    }
-                }
-                catch (Exception ex)
-                {
-                    SafeHandlePostCommitError(ex, $"Failed to delete managed files for addon {addonId}", ErrorSeverity.Warning);
-                }
-
-                try
-                {
-                    string thumbnailCachePath = GetThumbnailCachePath();
-                    if (Directory.Exists(thumbnailCachePath))
-                    {
-                        string[] thumbnailPatterns = { $"{addonId}_thumb.jpg", $"{addonId}_thumb.png", $"{addonId}.*" };
-
-                        foreach (var pattern in thumbnailPatterns)
+                        if (File.GetLastWriteTimeUtc(managedGmaPath) <= scanStartedAtUtc)
                         {
-                            var files = Directory.GetFiles(thumbnailCachePath, pattern);
-                            foreach (var file in files)
-                            {
-                                File.Delete(file);
-                                SafeLogInfo($"Deleted thumbnail cache: {file}", "CleanupDeletedWorkshopAddons");
-                            }
+                            Directory.CreateDirectory(addonsQuarantineRoot);
+                            var destFile = Path.Combine(addonsQuarantineRoot, $"{addonId}_{Guid.NewGuid():N}.gma");
+                            File.Move(managedGmaPath, destFile);
+                            batch.QuarantinedFiles.Add(destFile);
+                            batch.QuarantineRoots.Add(addonsQuarantineRoot);
+                            quarantinedAnyForAddon = true;
                         }
                     }
                 }
                 catch (Exception ex)
                 {
-                    SafeHandlePostCommitError(ex, $"Failed to delete thumbnail cache for addon {addonId}", ErrorSeverity.Warning);
+                    // Skip uncertain/locked entries rather than deleting blindly outside L1.
+                    SafeHandlePostCommitError(ex, $"Failed to quarantine managed files for addon {addonId}", ErrorSeverity.Warning);
+                }
+
+                try
+                {
+                    if (!string.IsNullOrWhiteSpace(thumbnailCachePath) &&
+                        thumbQuarantineRoot != null &&
+                        Directory.Exists(thumbnailCachePath))
+                    {
+                        string[] thumbnailPatterns = { $"{addonId}_thumb.jpg", $"{addonId}_thumb.png", $"{addonId}.*" };
+                        var matchedFiles = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                        foreach (var pattern in thumbnailPatterns)
+                        {
+                            foreach (var file in Directory.GetFiles(thumbnailCachePath, pattern))
+                            {
+                                matchedFiles.Add(file);
+                            }
+                        }
+
+                        foreach (var file in matchedFiles)
+                        {
+                            if (!File.Exists(file) || File.GetLastWriteTimeUtc(file) > scanStartedAtUtc)
+                            {
+                                continue;
+                            }
+
+                            Directory.CreateDirectory(thumbQuarantineRoot);
+                            var destThumb = Path.Combine(thumbQuarantineRoot, $"{Guid.NewGuid():N}_{Path.GetFileName(file)}");
+                            File.Move(file, destThumb);
+                            batch.QuarantinedFiles.Add(destThumb);
+                            batch.QuarantineRoots.Add(thumbQuarantineRoot);
+                            quarantinedAnyForAddon = true;
+                        }
+                    }
+                }
+                catch (Exception ex)
+                {
+                    SafeHandlePostCommitError(ex, $"Failed to quarantine thumbnail cache for addon {addonId}", ErrorSeverity.Warning);
+                }
+
+                if (quarantinedAnyForAddon)
+                {
+                    batch.QuarantinedAddonCount++;
                 }
             }
 
-            if (removedCount > 0)
+            return batch;
+        }
+
+        /// <summary>
+        /// Deletes uniquely named paths previously quarantined under L1.
+        /// Must run strictly outside L1, L2, and _workshopScanGate.
+        /// </summary>
+        private void DeleteQuarantinedWorkshopAddonFiles(QuarantinedCleanupBatch batch)
+        {
+            if (!batch.HasWork)
             {
-                SafeLogInfo($"Cleaned up {removedCount} deleted workshop addons", "CleanupDeletedWorkshopAddons");
+                return;
+            }
+
+            foreach (var dir in batch.QuarantinedDirectories)
+            {
+                try
+                {
+                    if (Directory.Exists(dir))
+                    {
+                        Directory.Delete(dir, true);
+                        SafeLogInfo($"Deleted quarantined managed directory: {dir}", "CleanupDeletedWorkshopAddons");
+                    }
+                }
+                catch (Exception ex)
+                {
+                    SafeHandlePostCommitError(ex, $"Failed to delete quarantined managed directory {dir}", ErrorSeverity.Warning);
+                }
+            }
+
+            foreach (var file in batch.QuarantinedFiles)
+            {
+                try
+                {
+                    if (File.Exists(file))
+                    {
+                        File.Delete(file);
+                        SafeLogInfo($"Deleted quarantined file: {file}", "CleanupDeletedWorkshopAddons");
+                    }
+                }
+                catch (Exception ex)
+                {
+                    SafeHandlePostCommitError(ex, $"Failed to delete quarantined file {file}", ErrorSeverity.Warning);
+                }
+            }
+
+            foreach (var root in batch.QuarantineRoots)
+            {
+                try
+                {
+                    if (Directory.Exists(root) && !Directory.EnumerateFileSystemEntries(root).Any())
+                    {
+                        Directory.Delete(root, false);
+                    }
+                }
+                catch
+                {
+                    // Best-effort cleanup of empty quarantine directory.
+                }
+            }
+
+            if (batch.QuarantinedAddonCount > 0)
+            {
+                SafeLogInfo($"Cleaned up {batch.QuarantinedAddonCount} deleted workshop addons", "CleanupDeletedWorkshopAddons");
             }
         }
         

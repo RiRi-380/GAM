@@ -60,14 +60,13 @@ namespace GmodAddonManager.Core.Services
                     throw new InvalidOperationException($"Asset name already exists: {normalizedName}");
                 }
 
-                errorHandler.HandleInfo($"CreateAsset: Creating asset with name: {normalizedName}", "CreateAsset");
+                SafeLogInfo($"CreateAsset: Creating asset with name: {normalizedName}", "CreateAsset");
                 using var tx = BeginConfigurationTransaction();
                 var created = new Asset(normalizedName);
-                var undoAction = assetGroupService.AddNewAsset(configuration, created);
-                errorHandler.HandleInfo($"CreateAsset: Asset created with ID: {created.Id}, Total assets: {configuration.Assets.Count}", "CreateAsset");
-
+                UndoAction undoAction;
                 try
                 {
+                    undoAction = assetGroupService.AddNewAsset(configuration, created);
                     await SaveConfigurationFromTransactionAsync(tx);
                 }
                 catch
@@ -80,6 +79,7 @@ namespace GmodAddonManager.Core.Services
                 }
 
                 undoManager.RecordAction(undoAction);
+                SafeLogInfo($"CreateAsset: Asset created with ID: {created.Id}, Total assets: {configuration.Assets.Count}", "CreateAsset");
                 return created;
             }
             finally

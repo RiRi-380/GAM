@@ -528,8 +528,17 @@ namespace GmodAddonManager.Core.Services
                 return;
 
             var marker = result.RecoveredMarkerGeneration ?? pending.Marker;
-            if ((marker == null && pending.Deferred == null) || IsGmodCurrentlyRunning())
+            if (marker == null && pending.Deferred == null)
                 return;
+
+            if (IsGmodCurrentlyRunning())
+            {
+                if (marker.HasValue)
+                {
+                    UnretireApplyMarkerGeneration(marker.Value);
+                }
+                return;
+            }
 
             // Removing the marker raises ChangeApplied. A listener may reload
             // the queue immediately, so persist fallback cleanup first.
@@ -544,6 +553,8 @@ namespace GmodAddonManager.Core.Services
                 }
                 catch (Exception ex)
                 {
+                    // Allow an explicit user retry if durable marker cleanup failed.
+                    UnretireApplyMarkerGeneration(marker.Value);
                     // The runtime write succeeded. Do not queue another generation
                     // when it was the removal of the old one that failed.
                     SafeLogWarning(

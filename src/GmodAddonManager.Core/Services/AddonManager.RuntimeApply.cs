@@ -88,7 +88,15 @@ namespace GmodAddonManager.Core.Services
                         progress: detachedProgress,
                         observeExternalChanges: true,
                         allowConflictSupersede: allowConflictSupersede,
-                        approvedImportImpact: approvedImportImpact, allowDeferral: allowDeferral);
+                        approvedImportImpact: approvedImportImpact,
+                        allowDeferral: allowDeferral,
+                        runtimeApplyAlreadyQueued: pendingAtStart.Marker != null);
+                    if (result.Succeeded && result.AppliedFullConfiguration)
+                    {
+                        RecordCompletedFullApplyLocked(
+                            pendingAtStart.Marker,
+                            result.RecoveredMarkerGeneration);
+                    }
                     if (!result.Succeeded)
                     {
                         // A conflict is an intentional fail-closed stop. Re-queueing
@@ -1190,7 +1198,14 @@ namespace GmodAddonManager.Core.Services
                     parentOperationId,
                     detachedProgress,
                     observeExternalChanges,
-                    allowConflictSupersede);
+                    allowConflictSupersede,
+                    runtimeApplyAlreadyQueued: pendingAtStart.Marker != null);
+                if (result.Succeeded && result.AppliedFullConfiguration)
+                {
+                    RecordCompletedFullApplyLocked(
+                        pendingAtStart.Marker,
+                        result.RecoveredMarkerGeneration);
+                }
                 if (!result.Succeeded && result.FailureCode == "gmod_running_deferred")
                 {
                     shouldDeferQueue = true;
@@ -1242,7 +1257,8 @@ namespace GmodAddonManager.Core.Services
             bool allowConflictSupersede = true,
             GamImportRuntimeImpact? approvedImportImpact = null,
             ISet<string>? runtimeScope = null,
-            bool allowDeferral = true)
+            bool allowDeferral = true,
+            bool runtimeApplyAlreadyQueued = false)
         {
             if (HasActiveTrial)
                 throw new InvalidOperationException("Restore the addon trial before applying addon states.");
@@ -1278,7 +1294,7 @@ namespace GmodAddonManager.Core.Services
                 var (observation, observationFailure) = await ReconcileRuntimeWithResultAsync(
                     "UpdateAddonStates",
                     subscribedAddonIds,
-                    runtimeApplyAlreadyQueued: CaptureRuntimeApplyGenerationProvider?.Invoke() != null);
+                    runtimeApplyAlreadyQueued: runtimeApplyAlreadyQueued);
                 if (observation == null && !allowConflictSupersede)
                 {
                     // A later valid pre-write snapshot cannot classify the old

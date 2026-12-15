@@ -116,6 +116,15 @@ namespace GmodAddonManager.Core.Services
                     FixInvalidCurrentVersions();
                     configuration.PathState ??= new PathState();
 
+                    // Verified durable reload from disk clears any prior faulted rollback latch.
+                    lock (_saveLock)
+                    {
+                        _provisionalRollbackBase = null;
+                        _provisionalTransactionId = 0;
+                        _provisionalCoversRuntimeFields = false;
+                        _configurationRollbackFaulted = false;
+                    }
+
                     if (currentSchemaSnapshotBeforeNormalization != null)
                     {
                         var currentSchemaWasNormalized = !string.Equals(
@@ -308,25 +317,31 @@ namespace GmodAddonManager.Core.Services
             SafeLogInfo("SaveConfigurationImmediatelyAsync: Save completed", "SaveConfiguration");
         }
 
+        internal Action? BeforeRollbackRestoreForTesting { get; set; }
+        internal Action? OnProvisionalSaveQueuedForTesting { get; set; }
+
         private readonly struct ConfigurationTransaction : IDisposable
         {
             private readonly AddonManager _owner;
             public long Id { get; }
             public Configuration RollbackSnapshot { get; }
+            public bool CanceledPendingDebounce { get; }
 
             public ConfigurationTransaction(
                 AddonManager owner,
                 long id,
-                Configuration rollbackSnapshot)
+                Configuration rollbackSnapshot,
+                bool canceledPendingDebounce)
             {
                 _owner = owner;
                 Id = id;
                 RollbackSnapshot = rollbackSnapshot;
+                CanceledPendingDebounce = canceledPendingDebounce;
             }
 
             public void Dispose()
             {
-                _owner?.ReleaseProvisionalTransactionIfActive(Id);
+                _owner?.ReleaseProvisionalTransactionIfActive(Id, CanceledPendingDebounce);
             }
         }
 
@@ -336,8 +351,20 @@ namespace GmodAddonManager.Core.Services
         {
             Configuration rollback;
             long txId;
+            bool canceledPendingDebounce = false;
             lock (_saveLock)
             {
+                if (_configurationRollbackFaulted)
+                {
+                    throw new InvalidOperationException(
+                        "Configuration rollback previously faulted; reload configuration before starting new mutations.");
+                }
+                if (_provisionalTransactionId != 0)
+                {
+                    throw new InvalidOperationException(
+                        "A provisional configuration transaction is already active.");
+                }
+
                 rollback = preCapturedRollback ?? CloneConfiguration(configuration);
                 txId = Interlocked.Increment(ref _nextTransactionId);
                 _provisionalRollbackBase = rollback;
@@ -346,14 +373,15 @@ namespace GmodAddonManager.Core.Services
                 if (coversRuntimeFields)
                 {
                     _saveDebounceTimer.Change(Timeout.Infinite, Timeout.Infinite);
+                    canceledPendingDebounce = _saveRequested;
                     _saveRequested = false;
                 }
             }
 
-            return new ConfigurationTransaction(this, txId, rollback);
+            return new ConfigurationTransaction(this, txId, rollback, canceledPendingDebounce);
         }
 
-        private void ReleaseProvisionalTransactionIfActive(long transactionId)
+        private void ReleaseProvisionalTransactionIfActive(long transactionId, bool restoreCanceledDebounce = false)
         {
             if (transactionId == 0)
             {
@@ -369,17 +397,24 @@ namespace GmodAddonManager.Core.Services
                     _provisionalRollbackBase = null;
                     _provisionalTransactionId = 0;
                     _provisionalCoversRuntimeFields = false;
+                    if (restoreCanceledDebounce && !_saveRequested)
+                    {
+                        _saveRequested = true;
+                        _saveDebounceTimer.Change(_saveDebounceMilliseconds, Timeout.Infinite);
+                    }
                 }
             }
         }
 
         private Task SaveConfigurationFromTransactionAsync(ConfigurationTransaction transaction)
         {
+            OnProvisionalSaveQueuedForTesting?.Invoke();
             return SaveConfigurationImmediatelyCoreAsync(transaction.Id);
         }
 
         private void SaveConfigurationFromTransactionSynchronously(ConfigurationTransaction transaction)
         {
+            OnProvisionalSaveQueuedForTesting?.Invoke();
             Task.Run(() => SaveConfigurationImmediatelyCoreAsync(transaction.Id))
                 .GetAwaiter()
                 .GetResult();
@@ -396,6 +431,7 @@ namespace GmodAddonManager.Core.Services
                 var rollbackSucceeded = false;
                 try
                 {
+                    BeforeRollbackRestoreForTesting?.Invoke();
                     if (customInPlaceRollback != null)
                     {
                         customInPlaceRollback();
@@ -425,6 +461,11 @@ namespace GmodAddonManager.Core.Services
                         _provisionalTransactionId = 0;
                         _provisionalCoversRuntimeFields = false;
                         _configurationRollbackFaulted = false;
+                        if (transaction.CanceledPendingDebounce && !_saveRequested)
+                        {
+                            _saveRequested = true;
+                            _saveDebounceTimer.Change(_saveDebounceMilliseconds, Timeout.Infinite);
+                        }
                     }
                 }
             }
@@ -616,6 +657,70 @@ namespace GmodAddonManager.Core.Services
             return JsonConvert.DeserializeObject<WorkshopAddon>(json) ?? new WorkshopAddon();
         }
 
+        private async Task<ScanBaselineSnapshot> CaptureScanBaselineSnapshotAsync()
+        {
+            await assetStatesGate.WaitAsync();
+            try
+            {
+                lock (_saveLock)
+                {
+                    var working = new Dictionary<string, WorkshopAddon>(
+                        configuration.AddonMetadata.Count,
+                        StringComparer.Ordinal);
+                    var baselineClones = new Dictionary<string, WorkshopAddon>(
+                        configuration.AddonMetadata.Count,
+                        StringComparer.Ordinal);
+                    var baselineRefs = new Dictionary<string, WorkshopAddon>(
+                        configuration.AddonMetadata.Count,
+                        StringComparer.Ordinal);
+                    foreach (var pair in configuration.AddonMetadata)
+                    {
+                        if (pair.Value != null)
+                        {
+                            working[pair.Key] = CloneWorkshopAddon(pair.Value);
+                            baselineClones[pair.Key] = CloneWorkshopAddon(pair.Value);
+                            baselineRefs[pair.Key] = pair.Value;
+                        }
+                    }
+
+                    var baselineAssetReferences = new Dictionary<string, HashSet<string>>(StringComparer.Ordinal);
+                    foreach (var asset in configuration.Assets)
+                    {
+                        foreach (var addonId in asset.Addons)
+                        {
+                            if (addonId == "*") continue;
+                            if (!baselineAssetReferences.TryGetValue(addonId, out var set))
+                            {
+                                set = new HashSet<string>(StringComparer.Ordinal);
+                                baselineAssetReferences[addonId] = set;
+                            }
+                            set.Add(asset.Id);
+                        }
+                        foreach (var addonId in asset.AddonStates.Keys)
+                        {
+                            if (!baselineAssetReferences.TryGetValue(addonId, out var set))
+                            {
+                                set = new HashSet<string>(StringComparer.Ordinal);
+                                baselineAssetReferences[addonId] = set;
+                            }
+                            set.Add(asset.Id);
+                        }
+                    }
+
+                    return new ScanBaselineSnapshot(
+                        working,
+                        baselineClones,
+                        baselineRefs,
+                        baselineAssetReferences,
+                        DateTime.UtcNow);
+                }
+            }
+            finally
+            {
+                assetStatesGate.Release();
+            }
+        }
+
         private async Task<Dictionary<string, WorkshopAddon>> CloneAddonMetadataSnapshotAsync()
         {
             await assetStatesGate.WaitAsync();
@@ -729,6 +834,7 @@ namespace GmodAddonManager.Core.Services
             const int maxRetries = 3;
             string? json = null;
             var savedAssetCount = 0;
+            var serializedOwningTransaction = false;
 
             for (int attempt = 0; attempt < maxRetries; attempt++)
             {
@@ -746,6 +852,7 @@ namespace GmodAddonManager.Core.Services
                             owningTransactionId != 0 &&
                             owningTransactionId == _provisionalTransactionId &&
                             !_configurationRollbackFaulted;
+                        serializedOwningTransaction = isOwningTransaction;
                         var useProvisionalOverlay = !isOwningTransaction && _provisionalRollbackBase != null;
                         var userGraphSource = useProvisionalOverlay
                             ? _provisionalRollbackBase!
@@ -901,12 +1008,14 @@ namespace GmodAddonManager.Core.Services
                 committed = true;
                 lock (_saveLock)
                 {
-                    if (owningTransactionId != 0 && owningTransactionId == _provisionalTransactionId)
+                    if (serializedOwningTransaction &&
+                        owningTransactionId != 0 &&
+                        owningTransactionId == _provisionalTransactionId &&
+                        !_configurationRollbackFaulted)
                     {
                         _provisionalRollbackBase = null;
                         _provisionalTransactionId = 0;
                         _provisionalCoversRuntimeFields = false;
-                        _configurationRollbackFaulted = false;
                         Interlocked.Increment(ref _configMutationVersion);
                     }
                 }
