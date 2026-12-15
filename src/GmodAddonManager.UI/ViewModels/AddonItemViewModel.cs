@@ -340,9 +340,10 @@ public sealed class AddonItemViewModel : ViewModelBase, IDisposable
             }
 
             var previous = thumbnailBitmap;
+            thumbnailBitmap = value;
             try
             {
-                SetAndRaise(ref thumbnailBitmap, value);
+                this.RaisePropertyChanged(nameof(ThumbnailBitmap));
             }
             finally
             {

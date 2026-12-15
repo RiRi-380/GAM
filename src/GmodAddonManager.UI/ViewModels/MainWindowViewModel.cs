@@ -569,18 +569,28 @@ public sealed class MainWindowViewModel : ViewModelBase, IDisposable
 
     private void OnRuntimeStatesRefreshed()
     {
-        if (disposed || !isInitialized)
+        if (disposed)
         {
             return;
         }
 
+        void ApplyStatisticsUpdate()
+        {
+            if (disposed || !isInitialized)
+            {
+                return;
+            }
+
+            UpdateAddonStatisticsCore(refreshDashboard: false);
+        }
+
         if (Dispatcher.UIThread.CheckAccess())
         {
-            UpdateAddonStatisticsCore(refreshDashboard: false);
+            ApplyStatisticsUpdate();
         }
         else
         {
-            Dispatcher.UIThread.Post(() => UpdateAddonStatisticsCore(refreshDashboard: false));
+            Dispatcher.UIThread.Post(ApplyStatisticsUpdate);
         }
     }
 

@@ -621,8 +621,10 @@ public class AssetItemViewModel : ViewModelBase, IDisposable
         int generation,
         AssetImageVersionKey? committedKey)
     {
+        var handoffCompleted = false;
         void ApplyOnUiThread()
         {
+            handoffCompleted = true;
             if (disposedValue || generation != Volatile.Read(ref assetImageLoadGeneration))
             {
                 bitmap?.Dispose();
@@ -646,7 +648,17 @@ public class AssetItemViewModel : ViewModelBase, IDisposable
             return;
         }
 
-        await Dispatcher.UIThread.InvokeAsync(ApplyOnUiThread);
+        try
+        {
+            await Dispatcher.UIThread.InvokeAsync(ApplyOnUiThread);
+        }
+        finally
+        {
+            if (!handoffCompleted)
+            {
+                bitmap?.Dispose();
+            }
+        }
     }
 
     public void RefreshFromModel(Asset updatedAsset)

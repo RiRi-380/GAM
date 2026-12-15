@@ -13,6 +13,8 @@ namespace GmodAddonManager.Core.Tests;
 
 public sealed class Wave2RegressionCoreTests : IDisposable
 {
+    private static readonly TimeSpan TestWaitTimeout = TimeSpan.FromSeconds(10);
+
     private readonly string rootPath = Path.Combine(
         Path.GetTempPath(),
         "GAM_Wave2Core_" + Guid.NewGuid().ToString("N"));
@@ -57,9 +59,9 @@ public sealed class Wave2RegressionCoreTests : IDisposable
         asset.AddonStates["100"] = AddonState.Enabled;
         asset.AddonStates["200"] = AddonState.Disabled;
         var configPath = Path.Combine(manager.GetManagerPath(), "config.json");
-        var configBeforeFailure = await File.ReadAllTextAsync(configPath);
+        var configBytesBeforeFailure = await File.ReadAllBytesAsync(configPath);
 
-        // Fail cleanly before writing config.json so we prove the product itself keeps disk untouched.
+        // Fail cleanly before writing config.json so we prove the product keeps disk bytes identical.
         manager.BeforeConfigurationSaveForTestingAsync = () =>
             throw new IOException("Simulated pre-write configuration save failure");
         try
@@ -73,7 +75,7 @@ public sealed class Wave2RegressionCoreTests : IDisposable
             Assert.Equal(AddonState.Enabled, asset.AddonStates["100"]);
             Assert.Equal(AddonState.Disabled, asset.AddonStates["200"]);
             Assert.Same(priorUndo, manager.GetUndoManager().PeekLastAction());
-            Assert.Equal(configBeforeFailure, await File.ReadAllTextAsync(configPath));
+            Assert.Equal(configBytesBeforeFailure, await File.ReadAllBytesAsync(configPath));
         }
         finally
         {
@@ -104,7 +106,7 @@ public sealed class Wave2RegressionCoreTests : IDisposable
         manager.GetUndoManager().Clear();
 
         var configPath = Path.Combine(manager.GetManagerPath(), "config.json");
-        var configSnapshot = await File.ReadAllTextAsync(configPath);
+        var configBytesSnapshot = await File.ReadAllBytesAsync(configPath);
 
         // Case 1: Membership validation fails (assetInB already belongs to Group B).
         // Name and memo must NOT partially commit in memory, on disk, or in Undo.
@@ -121,10 +123,10 @@ public sealed class Wave2RegressionCoreTests : IDisposable
         Assert.Equal(groupA.Id, assetInA.ParentGroupId);
         Assert.Equal(groupB.Id, assetInB.ParentGroupId);
         Assert.False(manager.GetUndoManager().CanUndo);
-        Assert.Equal(configSnapshot, await File.ReadAllTextAsync(configPath));
+        Assert.Equal(configBytesSnapshot, await File.ReadAllBytesAsync(configPath));
 
         // Case 2: Persistence failure rolls back name, memo, membership, and Undo atomically
-        // without touching config.json on disk.
+        // while keeping config.json byte-for-byte unchanged on disk.
         manager.BeforeConfigurationSaveForTestingAsync = () =>
             throw new IOException("Simulated pre-write save failure");
         try
@@ -142,7 +144,7 @@ public sealed class Wave2RegressionCoreTests : IDisposable
             Assert.Equal(groupA.Id, assetInA.ParentGroupId);
             Assert.Null(looseAsset.ParentGroupId);
             Assert.False(manager.GetUndoManager().CanUndo);
-            Assert.Equal(configSnapshot, await File.ReadAllTextAsync(configPath));
+            Assert.Equal(configBytesSnapshot, await File.ReadAllBytesAsync(configPath));
         }
         finally
         {
@@ -193,47 +195,56 @@ public sealed class Wave2RegressionCoreTests : IDisposable
     {
         using var manager = CreateManager();
         await manager.InitializeAsync();
+        await manager.SetMaxNestedGroupDepthAsync(2);
 
         var assetX = await manager.CreateAssetAsync("Asset X");
         var assetY = await manager.CreateAssetAsync("Asset Y");
         var group = await manager.CreateAssetGroupAsync("SinglePass Group", [assetX.Id]);
+        var siblingGroup = await manager.CreateAssetGroupAsync("Child Candidate", Array.Empty<string>());
         manager.GetUndoManager().Clear();
 
-        // Membership-only update with a single-pass sequence that exhausts after first iteration.
-        var singlePassMembershipOnly = new SinglePassEnumerable<string>([assetX.Id, assetY.Id]);
+        // Membership-only update with non-empty single-pass sequences for BOTH assets and child groups.
+        var singlePassAssets = new SinglePassEnumerable<string>([assetX.Id, assetY.Id]);
+        var singlePassChildGroups = new SinglePassEnumerable<string>([siblingGroup.Id]);
         Assert.True(await manager.UpdateAssetGroupDetailsAsync(
             group.Id,
             group.Name,
             group.Memo,
-            singlePassMembershipOnly,
-            new SinglePassEnumerable<string>(Array.Empty<string>())));
+            singlePassAssets,
+            singlePassChildGroups));
 
         Assert.Equal(group.Id, assetX.ParentGroupId);
         Assert.Equal(group.Id, assetY.ParentGroupId);
-        Assert.Equal(1, singlePassMembershipOnly.EnumerationCount);
+        Assert.Equal(group.Id, siblingGroup.ParentGroupId);
+        Assert.Equal(1, singlePassAssets.EnumerationCount);
+        Assert.Equal(1, singlePassChildGroups.EnumerationCount);
 
-        // Multi-field update (name + memo + membership) with single-pass sequence & legacy null memo.
+        // Multi-field update (name + memo + asset/child-group membership) with single-pass sequences & legacy null memo.
         group.Memo = null!;
-        var singlePassCombined = new SinglePassEnumerable<string>([assetX.Id]);
+        var singlePassCombinedAssets = new SinglePassEnumerable<string>([assetX.Id]);
+        var singlePassCombinedChildren = new SinglePassEnumerable<string>([siblingGroup.Id]);
         Assert.True(await manager.UpdateAssetGroupDetailsAsync(
             group.Id,
             "SinglePass Renamed",
             "combined memo",
-            singlePassCombined,
-            new SinglePassEnumerable<string>(Array.Empty<string>())));
+            singlePassCombinedAssets,
+            singlePassCombinedChildren));
 
         Assert.Equal("SinglePass Renamed", group.Name);
         Assert.Equal("combined memo", group.Memo);
         Assert.Equal(group.Id, assetX.ParentGroupId);
         Assert.Null(assetY.ParentGroupId);
-        Assert.Equal(1, singlePassCombined.EnumerationCount);
+        Assert.Equal(group.Id, siblingGroup.ParentGroupId);
+        Assert.Equal(1, singlePassCombinedAssets.EnumerationCount);
+        Assert.Equal(1, singlePassCombinedChildren.EnumerationCount);
 
-        // Single Undo restores name, normalized empty memo, and removed member Y.
+        // Single Undo restores name, normalized empty memo, and removed member Y while keeping siblingGroup nested.
         Assert.True(await manager.UndoLastActionAsync());
         Assert.Equal("SinglePass Group", group.Name);
         Assert.Equal(string.Empty, group.Memo);
         Assert.Equal(group.Id, assetX.ParentGroupId);
         Assert.Equal(group.Id, assetY.ParentGroupId);
+        Assert.Equal(group.Id, siblingGroup.ParentGroupId);
     }
 
     [Fact]
@@ -249,47 +260,61 @@ public sealed class Wave2RegressionCoreTests : IDisposable
         var saveAEntered = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
         var releaseSaveA = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
         var saveCallCount = 0;
+        var observedOrder = new List<string>();
 
         manager.BeforeConfigurationSaveForTestingAsync = async () =>
         {
             var call = Interlocked.Increment(ref saveCallCount);
             if (call == 1)
             {
+                lock (observedOrder) observedOrder.Add("A_save_started");
                 saveAEntered.TrySetResult(true);
-                await releaseSaveA.Task;
+                await releaseSaveA.Task.WaitAsync(TestWaitTimeout);
                 throw new IOException("Simulated failure on Group A save");
             }
+
+            lock (observedOrder) observedOrder.Add("B_save_started");
         };
 
+        Task<bool>? taskA = null;
+        Task<bool>? taskB = null;
         try
         {
             // Start Group A edit and pause it inside save.
-            var taskA = manager.UpdateAssetGroupDetailsAsync(
+            taskA = manager.UpdateAssetGroupDetailsAsync(
                 groupA.Id,
                 "Should Rollback A",
                 "rollback memo",
                 Array.Empty<string>(),
                 Array.Empty<string>());
-            await saveAEntered.Task;
+            await saveAEntered.Task.WaitAsync(TestWaitTimeout);
 
-            // Launch Group B edit concurrently; it must wait behind assetStatesGate,
-            // NOT mutate shared configuration before Group A rolls back.
-            var taskB = manager.UpdateAssetGroupMemoAsync(groupB.Id, "must survive");
-            await Task.Delay(50);
+            // Launch Group B edit concurrently; it must block at assetStatesGate before mutating Group B.
+            taskB = manager.UpdateAssetGroupMemoAsync(groupB.Id, "must survive");
             Assert.False(taskB.IsCompleted);
             Assert.Equal(string.Empty, groupB.Memo);
 
             // Release Group A to fail and roll back; then Group B must proceed and persist cleanly.
-            releaseSaveA.SetResult(true);
-            await Assert.ThrowsAsync<IOException>(() => taskA);
-            Assert.True(await taskB);
+            releaseSaveA.TrySetResult(true);
+            await Assert.ThrowsAsync<IOException>(() => taskA.WaitAsync(TestWaitTimeout));
+            Assert.True(await taskB.WaitAsync(TestWaitTimeout));
 
+            Assert.Equal(["A_save_started", "B_save_started"], observedOrder);
             Assert.Equal("Concurrent A", groupA.Name);
             Assert.Equal(string.Empty, groupA.Memo);
             Assert.Equal("must survive", groupB.Memo);
         }
         finally
         {
+            releaseSaveA.TrySetResult(true);
+            if (taskA != null)
+            {
+                try { await taskA.WaitAsync(TestWaitTimeout); } catch { }
+            }
+            if (taskB != null)
+            {
+                try { await taskB.WaitAsync(TestWaitTimeout); } catch { }
+            }
             manager.BeforeConfigurationSaveForTestingAsync = null;
         }
 
@@ -304,6 +329,85 @@ public sealed class Wave2RegressionCoreTests : IDisposable
         Assert.Equal("Concurrent A", reloadedA.Name);
         Assert.Equal(string.Empty, reloadedA.Memo);
         Assert.Equal("must survive", reloadedB.Memo);
+    }
+
+    [Fact]
+    public async Task UpdateAssetGroupDetailsAsync_RollbackDoesNotResurrectConcurrentlyDeletedAsset()
+    {
+        using var manager = CreateManager();
+        await manager.InitializeAsync();
+
+        var groupA = await manager.CreateAssetGroupAsync("Group A", Array.Empty<string>());
+        var unrelatedAsset = await manager.CreateAssetAsync("Unrelated Asset");
+        manager.GetUndoManager().Clear();
+
+        var saveAEntered = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseSaveA = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var saveCallCount = 0;
+
+        manager.BeforeConfigurationSaveForTestingAsync = async () =>
+        {
+            var call = Interlocked.Increment(ref saveCallCount);
+            if (call == 1)
+            {
+                saveAEntered.TrySetResult(true);
+                await releaseSaveA.Task.WaitAsync(TestWaitTimeout);
+                throw new IOException("Simulated failure on Group A save");
+            }
+        };
+
+        Task<bool>? taskGroupEdit = null;
+        Task<bool>? taskDeleteAsset = null;
+        try
+        {
+            taskGroupEdit = manager.UpdateAssetGroupDetailsAsync(
+                groupA.Id,
+                "Rolled Back Group A",
+                "rolled back memo",
+                Array.Empty<string>(),
+                Array.Empty<string>());
+            await saveAEntered.Task.WaitAsync(TestWaitTimeout);
+
+            // Launch unrelated DeleteAssetAsync concurrently while Group A is inside save.
+            taskDeleteAsset = manager.DeleteAssetAsync(unrelatedAsset.Id);
+            Assert.False(taskDeleteAsset.IsCompleted);
+            Assert.Contains(manager.GetConfiguration().Assets, a => a.Id == unrelatedAsset.Id);
+
+            // Fail & roll back Group A; DeleteAssetAsync must then succeed without resurrection.
+            releaseSaveA.TrySetResult(true);
+            await Assert.ThrowsAsync<IOException>(() => taskGroupEdit.WaitAsync(TestWaitTimeout));
+            Assert.True(await taskDeleteAsset.WaitAsync(TestWaitTimeout));
+
+            Assert.Equal("Group A", groupA.Name);
+            Assert.Equal(string.Empty, groupA.Memo);
+            Assert.DoesNotContain(manager.GetConfiguration().Assets, a => a.Id == unrelatedAsset.Id);
+            var topUndo = manager.GetUndoManager().PeekLastAction();
+            Assert.NotNull(topUndo);
+            Assert.Equal(UndoActionType.AssetDeleted, topUndo!.Type);
+            Assert.Equal(unrelatedAsset.Id, topUndo.AssetId);
+        }
+        finally
+        {
+            releaseSaveA.TrySetResult(true);
+            if (taskGroupEdit != null)
+            {
+                try { await taskGroupEdit.WaitAsync(TestWaitTimeout); } catch { }
+            }
+            if (taskDeleteAsset != null)
+            {
+                try { await taskDeleteAsset.WaitAsync(TestWaitTimeout); } catch { }
+            }
+            manager.BeforeConfigurationSaveForTestingAsync = null;
+        }
+
+        using var reloaded = CreateManager();
+        await reloaded.InitializeAsync();
+        Assert.DoesNotContain(reloaded.GetConfiguration().Assets, a => a.Id == unrelatedAsset.Id);
+        var reloadedGroup = Assert.Single(
+            reloaded.GetConfiguration().AssetGroups,
+            candidate => candidate.Id == groupA.Id);
+        Assert.Equal("Group A", reloadedGroup.Name);
+        Assert.Equal(string.Empty, reloadedGroup.Memo);
     }
 
     private AddonManager CreateManager()

@@ -467,6 +467,10 @@ public sealed class AddonGridViewModel : ViewModelBase, IDisposable
                     .ToList();
             });
         }
+        catch (OperationCanceledException) when (disposed || token.IsCancellationRequested)
+        {
+            return;
+        }
         catch (Exception ex)
         {
             if (!metadataSupplementUiSnapshotErrorLogged)

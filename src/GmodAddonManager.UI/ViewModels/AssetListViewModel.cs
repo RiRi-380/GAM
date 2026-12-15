@@ -559,11 +559,17 @@ public sealed class AssetListViewModel : ViewModelBase, IDisposable
         catch (Exception ex)
         {
             SafeFileLogger.TryLogException("AssetListViewModel.ExportShareSelection", ex);
-            ShareErrorText = L.Format("GamShare.ExportFailed", ex.Message);
+            if (!disposed)
+            {
+                ShareErrorText = L.Format("GamShare.ExportFailed", ex.Message);
+            }
         }
         finally
         {
-            IsShareExporting = false;
+            if (!disposed)
+            {
+                IsShareExporting = false;
+            }
         }
     }
 
@@ -902,37 +908,52 @@ public sealed class AssetListViewModel : ViewModelBase, IDisposable
         }
         catch (GamImportRuntimeImpactChangedException)
         {
-            await dialogService.ShowWarningAsync(
-                L.Get("GamAssetFile.ImportRuntimeTitle"),
-                L.Get("GamAssetFile.ImportRuntimeChanged"));
+            if (!disposed)
+            {
+                await dialogService.ShowWarningAsync(
+                    L.Get("GamAssetFile.ImportRuntimeTitle"),
+                    L.Get("GamAssetFile.ImportRuntimeChanged"));
+            }
         }
         catch (GamAssetDocumentException ex)
         {
             SafeFileLogger.TryLogException("AssetListViewModel.ImportGamAsset", ex);
-            await dialogService.ShowErrorAsync(
-                L.Get("Error.Title"),
-                L.Format("GamAssetFile.ImportFailedDetail", ex.Message));
+            if (!disposed)
+            {
+                await dialogService.ShowErrorAsync(
+                    L.Get("Error.Title"),
+                    L.Format("GamAssetFile.ImportFailedDetail", ex.Message));
+            }
         }
         catch (IOException ex)
         {
             SafeFileLogger.TryLogException("AssetListViewModel.ImportGamAsset", ex);
-            await dialogService.ShowErrorAsync(
-                L.Get("Error.Title"),
-                L.Format("GamAssetFile.ImportFailedDetail", ex.Message));
+            if (!disposed)
+            {
+                await dialogService.ShowErrorAsync(
+                    L.Get("Error.Title"),
+                    L.Format("GamAssetFile.ImportFailedDetail", ex.Message));
+            }
         }
         catch (UnauthorizedAccessException ex)
         {
             SafeFileLogger.TryLogException("AssetListViewModel.ImportGamAsset", ex);
-            await dialogService.ShowErrorAsync(
-                L.Get("Error.Title"),
-                L.Format("GamAssetFile.ImportFailedDetail", ex.Message));
+            if (!disposed)
+            {
+                await dialogService.ShowErrorAsync(
+                    L.Get("Error.Title"),
+                    L.Format("GamAssetFile.ImportFailedDetail", ex.Message));
+            }
         }
         catch (Exception ex)
         {
             SafeFileLogger.TryLogException("AssetListViewModel.ImportGamAsset", ex);
-            await dialogService.ShowErrorAsync(
-                L.Get("Error.Title"),
-                L.Get("GamAssetFile.ImportFailed"));
+            if (!disposed)
+            {
+                await dialogService.ShowErrorAsync(
+                    L.Get("Error.Title"),
+                    L.Get("GamAssetFile.ImportFailed"));
+            }
         }
     }
 

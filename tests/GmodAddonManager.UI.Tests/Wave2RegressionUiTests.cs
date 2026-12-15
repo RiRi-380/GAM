@@ -351,9 +351,13 @@ public sealed class Wave2RegressionUiTests : IDisposable
                 initialSettings: new AppSettings { CollapseGmodDisabledAddons = true });
 
             await main.InitializeAsync();
-            main.AssetListViewModel.NavigateToGroup(emptyGroup.Id);
-            Assert.Null(main.AssetListViewModel.SelectedAsset);
-            Assert.Null(main.AddonGridViewModel.CurrentAsset);
+            // Browse the left pane into the empty group while the grid still displays Subscribe,
+            // simulating an out-of-container CurrentAsset before AllOff runs.
+            Assert.NotNull(main.AddonGridViewModel.CurrentAsset);
+            Assert.Equal(SystemAssetDefinitions.SubscribeId, main.AddonGridViewModel.CurrentAsset!.Id);
+            main.AssetListViewModel.BrowseAddonDropDestinations(emptyGroup.Id);
+            Assert.Equal(emptyGroup.Id, main.AssetListViewModel.CurrentGroupId);
+            Assert.NotNull(main.AddonGridViewModel.CurrentAsset);
 
             await ExecuteAsync(main.AllOffCommand);
 

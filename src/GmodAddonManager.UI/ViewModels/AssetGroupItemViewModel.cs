@@ -490,8 +490,10 @@ public sealed class AssetGroupItemViewModel : ViewModelBase, IDisposable
         int generation,
         AssetImageVersionKey? committedKey)
     {
+        var handoffCompleted = false;
         void ApplyOnUiThread()
         {
+            handoffCompleted = true;
             if (disposed || generation != Volatile.Read(ref imageLoadGeneration))
             {
                 bitmap?.Dispose();
@@ -515,7 +517,17 @@ public sealed class AssetGroupItemViewModel : ViewModelBase, IDisposable
             return;
         }
 
-        await Dispatcher.UIThread.InvokeAsync(ApplyOnUiThread);
+        try
+        {
+            await Dispatcher.UIThread.InvokeAsync(ApplyOnUiThread);
+        }
+        finally
+        {
+            if (!handoffCompleted)
+            {
+                bitmap?.Dispose();
+            }
+        }
     }
 
     private static HashSet<string> GetSubtreeGroupIds(

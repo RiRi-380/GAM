@@ -51,44 +51,62 @@ namespace GmodAddonManager.Core.Services
                 return false;
             }
 
-            var asset = configuration.Assets.FirstOrDefault(a => a.Id == assetId && !a.IsSystem);
-            if (asset == null)
-            {
-                return false;
-            }
-
-            var assetIndex = configuration.Assets.IndexOf(asset);
-            DeleteAsset(assetId);
-            var undoAction = undoManager.PeekLastAction();
+            await assetStatesGate.WaitAsync();
             try
             {
-                await SaveConfigurationImmediatelyAsync();
-            }
-            catch
-            {
-                if (configuration.Assets.All(current => current.Id != asset.Id))
+                RequireNoActiveTrial();
+                var asset = configuration.Assets.FirstOrDefault(a => a.Id == assetId && !a.IsSystem);
+                if (asset == null)
                 {
-                    configuration.Assets.Insert(
-                        Math.Min(assetIndex, configuration.Assets.Count),
-                        asset);
+                    return false;
                 }
-                undoManager.RemoveAction(undoAction);
-                throw;
-            }
 
-            try
-            {
-                await UpdateAddonStatesAsync();
+                var assetIndex = configuration.Assets.IndexOf(asset);
+                var undoAction = new UndoAction(UndoActionType.AssetDeleted, $"Asset '{asset.Name}' deleted")
+                {
+                    AssetId = asset.Id,
+                    AssetName = asset.Name,
+                    DeletedAsset = asset,
+                    AffectedAddonIds = new List<string>(asset.Addons),
+                    PreviousAddonStates = new Dictionary<string, AddonState>(asset.AddonStates)
+                };
+
+                configuration.Assets.RemoveAt(assetIndex);
+                try
+                {
+                    await SaveConfigurationImmediatelyAsync();
+                }
+                catch
+                {
+                    if (configuration.Assets.All(current => current.Id != asset.Id))
+                    {
+                        configuration.Assets.Insert(
+                            Math.Min(assetIndex, configuration.Assets.Count),
+                            asset);
+                    }
+                    throw;
+                }
+
+                undoManager.RecordAction(undoAction);
+
+                try
+                {
+                    await UpdateAddonStatesAsync();
+                }
+                catch (Exception ex)
+                {
+                    QueueRuntimeApplyOrRemember("DeleteAssetAsync");
+                    errorHandler.HandleError(
+                        ex,
+                        "Asset deletion was saved; runtime reconciliation was queued",
+                        ErrorSeverity.Warning);
+                }
+                return true;
             }
-            catch (Exception ex)
+            finally
             {
-                QueueRuntimeApplyOrRemember("DeleteAssetAsync");
-                errorHandler.HandleError(
-                    ex,
-                    "Asset deletion was saved; runtime reconciliation was queued",
-                    ErrorSeverity.Warning);
+                assetStatesGate.Release();
             }
-            return true;
         }
 
         public Task SetAllOffAsync() => TrySetAllOffAsync(expected: null);

@@ -37,24 +37,37 @@ namespace GmodAddonManager.Core.Services
         public async Task<Asset> CreateAssetAsync(string name)
         {
             RequireNoActiveTrial();
-            var previousIds = new HashSet<string>(
-                configuration.Assets.Select(asset => asset.Id),
-                StringComparer.Ordinal);
-            CreateAsset(name);
-            var created = configuration.Assets
-                .Single(asset => !previousIds.Contains(asset.Id));
-            var undoAction = undoManager.PeekLastAction();
-
+            var normalizedName = NormalizeGamAssetName(name);
+            await assetStatesGate.WaitAsync();
             try
             {
-                await SaveConfigurationImmediatelyAsync();
+                RequireNoActiveTrial();
+                if (AssetNameExists(normalizedName))
+                {
+                    throw new InvalidOperationException($"Asset name already exists: {normalizedName}");
+                }
+
+                errorHandler.HandleInfo($"CreateAsset: Creating asset with name: {normalizedName}", "CreateAsset");
+                var created = new Asset(normalizedName);
+                var undoAction = assetGroupService.AddNewAsset(configuration, created);
+                errorHandler.HandleInfo($"CreateAsset: Asset created with ID: {created.Id}, Total assets: {configuration.Assets.Count}", "CreateAsset");
+
+                try
+                {
+                    await SaveConfigurationImmediatelyAsync();
+                }
+                catch
+                {
+                    configuration.Assets.Remove(created);
+                    throw;
+                }
+
+                undoManager.RecordAction(undoAction);
                 return created;
             }
-            catch
+            finally
             {
-                configuration.Assets.Remove(created);
-                undoManager.RemoveAction(undoAction);
-                throw;
+                assetStatesGate.Release();
             }
         }
 
@@ -261,7 +274,8 @@ namespace GmodAddonManager.Core.Services
                     undoAction,
                     rollback,
                     requiresRuntimeReconcile: false,
-                    "Asset creation inside an Asset Group");
+                    "Asset creation inside an Asset Group",
+                    useScopedUndoRollback: reconciliation == null);
             }
             finally
             {
@@ -514,7 +528,8 @@ namespace GmodAddonManager.Core.Services
             UndoAction? undoAction,
             Configuration rollback,
             bool requiresRuntimeReconcile,
-            string operationName)
+            string operationName,
+            bool useScopedUndoRollback = true)
         {
             if (undoAction == null)
             {
@@ -527,7 +542,11 @@ namespace GmodAddonManager.Core.Services
             }
             catch
             {
-                RestoreConfigurationInPlace(configuration, rollback);
+                if (!useScopedUndoRollback ||
+                    !assetGroupService.TryUndo(configuration, undoAction, out _))
+                {
+                    RestoreConfigurationInPlace(configuration, rollback);
+                }
                 throw;
             }
 
