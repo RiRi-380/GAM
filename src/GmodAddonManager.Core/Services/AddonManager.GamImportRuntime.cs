@@ -139,13 +139,13 @@ namespace GmodAddonManager.Core.Services
                     approvedImportImpact: impact);
                 if (result.FailureCode == GamImportImpactChangedFailureCode)
                 {
-                    errorHandler.HandleWarning(
+                    SafeLogWarning(
                         "The import was saved, but its runtime changes were skipped because the confirmed state changed.",
                         "ImportGamFile");
                 }
                 else if (!result.Succeeded && result.FailureCode != "gmod_running_deferred")
                 {
-                    errorHandler.HandleWarning(
+                    SafeLogWarning(
                         "The import was saved, but its confirmed runtime changes could not be applied.",
                         "ImportGamFile");
                 }
@@ -155,8 +155,9 @@ namespace GmodAddonManager.Core.Services
             catch (Exception ex)
             {
                 // No unguarded fallback: applying a newly computed state would
-                // bypass the import confirmation.
-                errorHandler.HandleError(
+                // bypass the import confirmation. Post-commit error sinks must
+                // never turn a committed import into a thrown failure.
+                SafeHandlePostCommitError(
                     ex,
                     "The import was saved, but applying its runtime changes failed.",
                     ErrorSeverity.Warning);

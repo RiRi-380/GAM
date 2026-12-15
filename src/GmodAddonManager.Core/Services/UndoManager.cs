@@ -153,6 +153,16 @@ namespace GmodAddonManager.Core.Services
             undoStack.Clear();
         }
 
+        public bool ContainsAction(UndoAction? action)
+        {
+            if (action == null)
+            {
+                return false;
+            }
+
+            return undoStack.Any(item => ReferenceEquals(item, action));
+        }
+
         public bool RemoveAction(UndoAction? action)
         {
             if (action == null)

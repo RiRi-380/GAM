@@ -331,7 +331,8 @@ namespace GmodAddonManager.Core.Services
         }
 
         private ConfigurationTransaction BeginConfigurationTransaction(
-            Configuration? preCapturedRollback = null)
+            Configuration? preCapturedRollback = null,
+            bool coversRuntimeFields = false)
         {
             Configuration rollback;
             long txId;
@@ -341,6 +342,12 @@ namespace GmodAddonManager.Core.Services
                 txId = Interlocked.Increment(ref _nextTransactionId);
                 _provisionalRollbackBase = rollback;
                 _provisionalTransactionId = txId;
+                _provisionalCoversRuntimeFields = coversRuntimeFields;
+                if (coversRuntimeFields)
+                {
+                    _saveDebounceTimer.Change(Timeout.Infinite, Timeout.Infinite);
+                    _saveRequested = false;
+                }
             }
 
             return new ConfigurationTransaction(this, txId, rollback);
@@ -355,10 +362,13 @@ namespace GmodAddonManager.Core.Services
 
             lock (_saveLock)
             {
-                if (_provisionalTransactionId == transactionId)
+                // Preserve the rollback overlay while faulted so non-owning saves
+                // never serialize partially rolled-back RAM.
+                if (_provisionalTransactionId == transactionId && !_configurationRollbackFaulted)
                 {
                     _provisionalRollbackBase = null;
                     _provisionalTransactionId = 0;
+                    _provisionalCoversRuntimeFields = false;
                 }
             }
         }
@@ -383,6 +393,7 @@ namespace GmodAddonManager.Core.Services
         {
             lock (_saveLock)
             {
+                var rollbackSucceeded = false;
                 try
                 {
                     if (customInPlaceRollback != null)
@@ -397,19 +408,23 @@ namespace GmodAddonManager.Core.Services
                     {
                         RestoreUserGraphInPlace(configuration, transaction.RollbackSnapshot);
                     }
+                    rollbackSucceeded = true;
                 }
                 catch (Exception rollbackEx)
                 {
+                    _configurationRollbackFaulted = true;
                     SafeLogWarning(
                         $"Failed to restore in-memory configuration after {operationName} error: {rollbackEx.Message}",
                         operationName);
                 }
                 finally
                 {
-                    if (_provisionalTransactionId == transaction.Id)
+                    if (rollbackSucceeded && _provisionalTransactionId == transaction.Id)
                     {
                         _provisionalRollbackBase = null;
                         _provisionalTransactionId = 0;
+                        _provisionalCoversRuntimeFields = false;
+                        _configurationRollbackFaulted = false;
                     }
                 }
             }
@@ -420,7 +435,11 @@ namespace GmodAddonManager.Core.Services
             lock (_saveLock)
             {
                 var userGraphSource = _provisionalRollbackBase ?? configuration;
-                return BuildMergedAssetsLocked(userGraphSource, configuration);
+                var runtimeSource = (_provisionalCoversRuntimeFields || _configurationRollbackFaulted) &&
+                    _provisionalRollbackBase != null
+                    ? _provisionalRollbackBase
+                    : configuration;
+                return BuildMergedAssetsLocked(userGraphSource, runtimeSource);
             }
         }
 
@@ -722,12 +741,18 @@ namespace GmodAddonManager.Core.Services
 
                         // Non-owning saves (e.g., L2 runtime journal saves or debounce flushes)
                         // must never persist an uncommitted provisional Level-1 user-graph mutation
-                        // that has not yet passed atomic replacement.
+                        // or Reset's full-configuration provisional runtime fields before atomic replace.
                         var isOwningTransaction =
                             owningTransactionId != 0 &&
-                            owningTransactionId == _provisionalTransactionId;
-                        var userGraphSource = !isOwningTransaction && _provisionalRollbackBase != null
-                            ? _provisionalRollbackBase
+                            owningTransactionId == _provisionalTransactionId &&
+                            !_configurationRollbackFaulted;
+                        var useProvisionalOverlay = !isOwningTransaction && _provisionalRollbackBase != null;
+                        var userGraphSource = useProvisionalOverlay
+                            ? _provisionalRollbackBase!
+                            : configuration;
+                        var runtimeSource = useProvisionalOverlay &&
+                            (_provisionalCoversRuntimeFields || _configurationRollbackFaulted)
+                            ? _provisionalRollbackBase!
                             : configuration;
 
                         var addonMetadataSnapshot = userGraphSource.AddonMetadata.Keys.ToArray()
@@ -748,7 +773,7 @@ namespace GmodAddonManager.Core.Services
                                 return v?.ToList() ?? new List<string>();
                             });
 
-                        var assetsSnapshot = BuildMergedAssetsLocked(userGraphSource, configuration);
+                        var assetsSnapshot = BuildMergedAssetsLocked(userGraphSource, runtimeSource);
                         savedAssetCount = assetsSnapshot.Count;
 
                         var configCopy = new Configuration
@@ -764,9 +789,9 @@ namespace GmodAddonManager.Core.Services
                             JunctionHistory = junctionHistorySnapshot,
                             PathState = ClonePathStateForSerializationLocked(
                                 userGraphSource.PathState,
-                                configuration.PathState),
-                            InitialRuntimeImportCompleted = configuration.InitialRuntimeImportCompleted,
-                            InitialRuntimeImportCompletedAtUtc = configuration.InitialRuntimeImportCompletedAtUtc,
+                                runtimeSource.PathState),
+                            InitialRuntimeImportCompleted = runtimeSource.InitialRuntimeImportCompleted,
+                            InitialRuntimeImportCompletedAtUtc = runtimeSource.InitialRuntimeImportCompletedAtUtc,
                             SubscriptionBaselineInitialized = userGraphSource.SubscriptionBaselineInitialized,
                             KnownSubscribedAddonIds = userGraphSource.KnownSubscribedAddonIds?.ToList() ?? new List<string>(),
                             SubscriptionFirstSeenAtUtc =
@@ -777,53 +802,53 @@ namespace GmodAddonManager.Core.Services
                                     : new Dictionary<string, DateTime>(StringComparer.Ordinal),
                             RetainMissingAssetReferences = userGraphSource.RetainMissingAssetReferences,
                             GamAppliedRuntimeBaselineInitialized =
-                                configuration.GamAppliedRuntimeBaselineInitialized,
+                                runtimeSource.GamAppliedRuntimeBaselineInitialized,
                             LastGamAppliedAddonStates =
                                 new Dictionary<string, bool>(
-                                    configuration.LastGamAppliedAddonStates ??
+                                    runtimeSource.LastGamAppliedAddonStates ??
                                     new Dictionary<string, bool>(),
                                     StringComparer.Ordinal),
                             LastGamAppliedRuntimeAtUtc =
-                                configuration.LastGamAppliedRuntimeAtUtc,
+                                runtimeSource.LastGamAppliedRuntimeAtUtc,
                             LastGamAppliedStateStorePath =
-                                configuration.LastGamAppliedStateStorePath,
+                                runtimeSource.LastGamAppliedStateStorePath,
                             GmodObservationBaselineInitialized =
-                                configuration.GmodObservationBaselineInitialized,
+                                runtimeSource.GmodObservationBaselineInitialized,
                             LastObservedGmodAddonStates =
                                 new Dictionary<string, bool>(
-                                    configuration.LastObservedGmodAddonStates ??
+                                    runtimeSource.LastObservedGmodAddonStates ??
                                     new Dictionary<string, bool>(),
                                     StringComparer.Ordinal),
                             LastObservedGmodRuntimeAtUtc =
-                                configuration.LastObservedGmodRuntimeAtUtc,
+                                runtimeSource.LastObservedGmodRuntimeAtUtc,
                             LastObservedGmodStateStorePath =
-                                configuration.LastObservedGmodStateStorePath,
+                                runtimeSource.LastObservedGmodStateStorePath,
                             PendingGamRuntimeWrite =
-                                configuration.PendingGamRuntimeWrite == null
+                                runtimeSource.PendingGamRuntimeWrite == null
                                     ? null
                                     : new PendingGamRuntimeWrite
                                     {
-                                        OperationId = configuration.PendingGamRuntimeWrite.OperationId,
+                                        OperationId = runtimeSource.PendingGamRuntimeWrite.OperationId,
                                         TargetStates = new Dictionary<string, bool>(
-                                            configuration.PendingGamRuntimeWrite.TargetStates ??
+                                            runtimeSource.PendingGamRuntimeWrite.TargetStates ??
                                             new Dictionary<string, bool>(),
                                             StringComparer.Ordinal),
                                         PreviousStates = new Dictionary<string, bool>(
-                                            configuration.PendingGamRuntimeWrite.PreviousStates ??
+                                            runtimeSource.PendingGamRuntimeWrite.PreviousStates ??
                                             new Dictionary<string, bool>(),
                                             StringComparer.Ordinal),
-                                        CreatedAtUtc = configuration.PendingGamRuntimeWrite.CreatedAtUtc,
-                                        StateStorePath = configuration.PendingGamRuntimeWrite.StateStorePath,
-                                        IsOneTimeApply = configuration.PendingGamRuntimeWrite.IsOneTimeApply,
+                                        CreatedAtUtc = runtimeSource.PendingGamRuntimeWrite.CreatedAtUtc,
+                                        StateStorePath = runtimeSource.PendingGamRuntimeWrite.StateStorePath,
+                                        IsOneTimeApply = runtimeSource.PendingGamRuntimeWrite.IsOneTimeApply,
                                         ConflictDetected =
-                                            configuration.PendingGamRuntimeWrite.ConflictDetected
+                                            runtimeSource.PendingGamRuntimeWrite.ConflictDetected
                                     },
                             PendingRuntimeApplyRequired =
-                                configuration.PendingRuntimeApplyRequired,
+                                runtimeSource.PendingRuntimeApplyRequired,
                             PendingRuntimeApplyStateStorePath =
-                                configuration.PendingRuntimeApplyStateStorePath,
+                                runtimeSource.PendingRuntimeApplyStateStorePath,
                             GmodAttributionMigrationPending =
-                                configuration.GmodAttributionMigrationPending
+                                runtimeSource.GmodAttributionMigrationPending
                         };
 
                         json = JsonConvert.SerializeObject(configCopy, Formatting.Indented);
@@ -880,6 +905,8 @@ namespace GmodAddonManager.Core.Services
                     {
                         _provisionalRollbackBase = null;
                         _provisionalTransactionId = 0;
+                        _provisionalCoversRuntimeFields = false;
+                        _configurationRollbackFaulted = false;
                         Interlocked.Increment(ref _configMutationVersion);
                     }
                 }

@@ -408,6 +408,18 @@ public sealed class Wave3CoreConcurrencyTests : IDisposable
             Assert.NotEqual(initialImageBytes, replacedBytes);
             Assert.Equal(UndoActionType.AssetEdited, manager.GetUndoManager().PeekLastAction()!.Type);
 
+            // Reload mid-sequence to prove the committed image replacement itself survived the throwing info sink on disk.
+            using (var reloadedMid = CreateManager())
+            {
+                await reloadedMid.InitializeAsync();
+                var midAsset = Assert.Single(reloadedMid.GetConfiguration().Assets, a => a.Id == asset.Id);
+                Assert.Equal("Committed With Blue", midAsset.Name);
+                Assert.NotNull(midAsset.ImagePath);
+                var midImagePath = reloadedMid.ResolveAssetImagePath(midAsset);
+                Assert.NotNull(midImagePath);
+                Assert.Equal(replacedBytes, await File.ReadAllBytesAsync(midImagePath!));
+            }
+
             // Part 3 (N6): Post-commit HandleInfo throwing AFTER atomic replace during image removal must NOT restore removed image.
             Assert.True(await manager.ApplyAssetEditAsync(
                 asset.Id,
@@ -1015,6 +1027,315 @@ public sealed class Wave3CoreConcurrencyTests : IDisposable
         Assert.Equal(AddonState.Disabled, reloadedAsset.GetAddonState("100"));
     }
 
+    [Fact]
+    public async Task ResetManagerAsync_NonOwnerSaveDuringFailingResetDoesNotLeakProvisionalRuntimeFieldsToDisk()
+    {
+        using var manager = CreateManager();
+        await manager.InitializeAsync();
+
+        var customAsset = await manager.CreateAssetAsync("Keep Asset");
+        await manager.AddAddonsToAssetBatchAsync(customAsset.Id, ["100"]);
+        var pendingIntent = new GmodDisabledAddonReconciliationService().CreatePendingWrite(
+            new Dictionary<string, bool> { ["100"] = false },
+            new Dictionary<string, bool> { ["100"] = true },
+            DateTime.UtcNow,
+            new GmodAddonStateStore(gmodRootPath).NoMountFilePath);
+        manager.GetConfiguration().PendingGamRuntimeWrite = pendingIntent;
+        manager.GetConfiguration().GmodAttributionMigrationPending = true;
+        await manager.SaveConfigurationImmediatelyAsync();
+
+        var nonOwnerSavePaused = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseNonOwnerSave = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var resetOwnerSaveEntered = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseResetToFail = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var saveCount = 0;
+
+        manager.BeforeConfigurationSaveForTestingAsync = async () =>
+        {
+            var current = Interlocked.Increment(ref saveCount);
+            if (current == 1)
+            {
+                nonOwnerSavePaused.TrySetResult(true);
+                await releaseNonOwnerSave.Task.WaitAsync(TestWaitTimeout);
+            }
+            else if (current == 2)
+            {
+                resetOwnerSaveEntered.TrySetResult(true);
+                await releaseResetToFail.Task.WaitAsync(TestWaitTimeout);
+                throw new IOException("Simulated Reset owner save failure");
+            }
+        };
+
+        var configPath = Path.Combine(manager.GetManagerPath(), "config.json");
+        Task? nonOwnerSaveTask = null;
+        Task? resetTask = null;
+        try
+        {
+            // Start a non-owning save (same owningTransactionId=0 path as the debounce timer) and pause before snapshot.
+            nonOwnerSaveTask = manager.SaveConfigurationImmediatelyAsync();
+            await nonOwnerSavePaused.Task.WaitAsync(TestWaitTimeout);
+
+            // Start ResetManagerAsync: it takes L1+L2, clears PendingGamRuntimeWrite/GmodAttributionMigrationPending
+            // and replaces Assets in live RAM, then waits behind L3 for the non-owning save.
+            resetTask = manager.ResetManagerAsync();
+            var deadline = DateTime.UtcNow + TestWaitTimeout;
+            while (manager.GetConfiguration().PendingGamRuntimeWrite != null)
+            {
+                Assert.True(DateTime.UtcNow < deadline, "Timed out waiting for provisional Reset runtime mutation.");
+                await Task.Delay(5);
+            }
+
+            // Release the non-owning save while Reset's provisional runtime fields are staged in live RAM.
+            releaseNonOwnerSave.TrySetResult(true);
+            await nonOwnerSaveTask.WaitAsync(TestWaitTimeout);
+            await resetOwnerSaveEntered.Task.WaitAsync(TestWaitTimeout);
+
+            // Disk immediately after non-owning save must retain pre-Reset runtime fields AND custom asset.
+            var diskAfterNonOwner = JsonConvert.DeserializeObject<Configuration>(
+                await File.ReadAllTextAsync(configPath))!;
+            Assert.Contains(diskAfterNonOwner.Assets, a => a.Id == customAsset.Id);
+            Assert.NotNull(diskAfterNonOwner.PendingGamRuntimeWrite);
+            Assert.Equal(pendingIntent.OperationId, diskAfterNonOwner.PendingGamRuntimeWrite!.OperationId);
+            Assert.True(diskAfterNonOwner.GmodAttributionMigrationPending);
+
+            // Fail Reset owner save and assert RAM + disk stay intact.
+            releaseResetToFail.TrySetResult(true);
+            await Assert.ThrowsAsync<IOException>(() => resetTask.WaitAsync(TestWaitTimeout));
+
+            Assert.Contains(manager.GetConfiguration().Assets, a => a.Id == customAsset.Id);
+            Assert.NotNull(manager.GetConfiguration().PendingGamRuntimeWrite);
+            Assert.Equal(pendingIntent.OperationId, manager.GetConfiguration().PendingGamRuntimeWrite!.OperationId);
+            Assert.True(manager.GetConfiguration().GmodAttributionMigrationPending);
+
+            var diskAfterRollback = JsonConvert.DeserializeObject<Configuration>(
+                await File.ReadAllTextAsync(configPath))!;
+            Assert.NotNull(diskAfterRollback.PendingGamRuntimeWrite);
+            Assert.Equal(pendingIntent.OperationId, diskAfterRollback.PendingGamRuntimeWrite!.OperationId);
+            Assert.True(diskAfterRollback.GmodAttributionMigrationPending);
+        }
+        finally
+        {
+            releaseNonOwnerSave.TrySetResult(true);
+            releaseResetToFail.TrySetResult(true);
+            manager.BeforeConfigurationSaveForTestingAsync = null;
+            if (nonOwnerSaveTask != null) { try { await nonOwnerSaveTask.WaitAsync(TestWaitTimeout); } catch { } }
+            if (resetTask != null) { try { await resetTask.WaitAsync(TestWaitTimeout); } catch { } }
+        }
+    }
+
+    [Fact]
+    public async Task CompletePendingRuntimeApplyAndRecoveryCallbacks_RunOutsideRuntimeGateWithoutDeadlock()
+    {
+        // Part 1: ClearRuntimeApplyIfGenerationProvider (invoked by CompletePendingRuntimeApply) re-entering L1 vs concurrent Reset (L1->L2).
+        using (var manager = CreateManager())
+        {
+            await manager.InitializeAsync();
+            var asset = await manager.CreateAssetAsync("Marker Asset");
+            await manager.AddAddonsToAssetBatchAsync(asset.Id, ["100"]);
+            await manager.ApplyAssetDefaultStateAsync(asset.Id, AddonState.Enabled);
+            new GmodAddonStateStore(gmodRootPath).WriteDisabledIds(["100"]);
+
+            var markerGuid = Guid.NewGuid();
+            var clearEntered = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            var releaseClear = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            var clearCallCount = 0;
+            manager.CaptureRuntimeApplyGenerationProvider = () => markerGuid;
+            manager.ClearRuntimeApplyIfGenerationProvider = id =>
+            {
+                if (id == markerGuid && Interlocked.Increment(ref clearCallCount) == 1)
+                {
+                    clearEntered.TrySetResult(true);
+                    releaseClear.Task.WaitAsync(TestWaitTimeout).GetAwaiter().GetResult();
+                    manager.CreateAsset("Created From Clear Callback");
+                }
+                return true;
+            };
+
+            Task? updateTask = null;
+            Task? resetTask = null;
+            try
+            {
+                updateTask = Task.Run(() => manager.UpdateAddonStatesWithResultAsync());
+                await clearEntered.Task.WaitAsync(TestWaitTimeout);
+
+                resetTask = manager.ResetManagerAsync();
+                await resetTask.WaitAsync(TestWaitTimeout);
+
+                releaseClear.TrySetResult(true);
+                await updateTask.WaitAsync(TestWaitTimeout);
+                Assert.Contains(manager.GetConfiguration().Assets, a => a.Name == "Created From Clear Callback");
+            }
+            finally
+            {
+                releaseClear.TrySetResult(true);
+                manager.CaptureRuntimeApplyGenerationProvider = null;
+                manager.ClearRuntimeApplyIfGenerationProvider = null;
+                if (updateTask != null) { try { await updateTask.WaitAsync(TestWaitTimeout); } catch { } }
+                if (resetTask != null) { try { await resetTask.WaitAsync(TestWaitTimeout); } catch { } }
+            }
+        }
+
+        // Part 2: Recovery QueueRuntimeApplyTrackedProvider during RefreshGmodDisabledAddonsFromRuntimeAsync re-entering L1 vs concurrent Reset.
+        using (var manager = CreateManager())
+        {
+            await manager.InitializeAsync();
+            var store = new GmodAddonStateStore(gmodRootPath);
+            store.WriteDisabledIds([]);
+            var intent = new GmodDisabledAddonReconciliationService().CreatePendingWrite(
+                new Dictionary<string, bool> { ["100"] = false },
+                new Dictionary<string, bool> { ["100"] = true },
+                DateTime.UtcNow,
+                store.NoMountFilePath);
+            manager.GetConfiguration().PendingGamRuntimeWrite = intent;
+            await manager.SaveConfigurationImmediatelyAsync();
+
+            var recoveryEntered = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            var releaseRecovery = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            manager.QueueRuntimeApplyTrackedProvider = _ =>
+            {
+                recoveryEntered.TrySetResult(true);
+                releaseRecovery.Task.WaitAsync(TestWaitTimeout).GetAwaiter().GetResult();
+                manager.CreateAsset("Created From Recovery Queue Callback");
+                return Guid.NewGuid();
+            };
+
+            Task<bool>? refreshTask = null;
+            Task? resetTask = null;
+            try
+            {
+                refreshTask = Task.Run(() => manager.RefreshGmodDisabledAddonsFromRuntimeAsync());
+                await recoveryEntered.Task.WaitAsync(TestWaitTimeout);
+
+                resetTask = manager.ResetManagerAsync();
+                await resetTask.WaitAsync(TestWaitTimeout);
+
+                releaseRecovery.TrySetResult(true);
+                await refreshTask.WaitAsync(TestWaitTimeout);
+                Assert.Contains(manager.GetConfiguration().Assets, a => a.Name == "Created From Recovery Queue Callback");
+            }
+            finally
+            {
+                releaseRecovery.TrySetResult(true);
+                manager.QueueRuntimeApplyTrackedProvider = null;
+                if (refreshTask != null) { try { await refreshTask.WaitAsync(TestWaitTimeout); } catch { } }
+                if (resetTask != null) { try { await resetTask.WaitAsync(TestWaitTimeout); } catch { } }
+            }
+        }
+    }
+
+    [Fact]
+    public async Task QueueRuntimeApplyFailureWithThrowingWarningSink_StillPersistsFallbackMarkerAndPreservesCommit()
+    {
+        var throwOnWarning = false;
+        var errorHandler = new ConfigurableErrorHandler
+        {
+            OnHandleWarning = (_, _) =>
+            {
+                if (throwOnWarning)
+                {
+                    throw new InvalidOperationException("Simulated throwing warning sink during fallback");
+                }
+            },
+            OnHandleError = (_, _, _) =>
+            {
+                if (throwOnWarning)
+                {
+                    throw new InvalidOperationException("Simulated throwing error sink during fallback");
+                }
+            }
+        };
+
+        using var manager = CreateManager(errorHandler);
+        await manager.InitializeAsync();
+        var asset = await manager.CreateAssetAsync("Fallback Asset");
+        await manager.ApplyAssetDefaultStateAsync(asset.Id, AddonState.Excluded);
+        new GmodAddonStateStore(gmodRootPath).WriteDisabledIds([]);
+        manager.GetUndoManager().Clear();
+
+        // Force runtime reconcile failure + throwing QueueRuntimeApplyProvider + throwing error/warning sinks simultaneously.
+        manager.RuntimeWriteObserver = _ => throw new IOException("Simulated runtime reconcile failure");
+        manager.QueueRuntimeApplyProvider = () => throw new IOException("Simulated queue provider failure");
+        throwOnWarning = true;
+        try
+        {
+            var added = await manager.AddAddonsToAssetBatchAsync(asset.Id, ["100"], AddonState.Excluded);
+            Assert.Equal(["100"], added);
+            Assert.Contains("100", asset.Addons);
+            Assert.True(manager.GetConfiguration().PendingRuntimeApplyRequired);
+
+            // Also verify on disk that the fallback marker was durably sealed BEFORE the throwing warning sink ran.
+            var configPath = Path.Combine(manager.GetManagerPath(), "config.json");
+            var onDisk = JsonConvert.DeserializeObject<Configuration>(await File.ReadAllTextAsync(configPath))!;
+            Assert.True(onDisk.PendingRuntimeApplyRequired);
+            Assert.Contains(onDisk.Assets.Single(a => a.Id == asset.Id).Addons, id => id == "100");
+        }
+        finally
+        {
+            throwOnWarning = false;
+            manager.RuntimeWriteObserver = null;
+            manager.QueueRuntimeApplyProvider = null;
+        }
+    }
+
+    [Fact]
+    public async Task GamImport_ThrowingPostCommitErrorSinkDoesNotFailCommittedImportAndSkipsConsumedUndoMutation()
+    {
+        var throwPostCommit = false;
+        var errorHandler = new ConfigurableErrorHandler
+        {
+            OnHandleWarning = (_, _) =>
+            {
+                if (throwPostCommit)
+                {
+                    throw new InvalidOperationException("Simulated throwing warning sink after .gam import commit");
+                }
+            },
+            OnHandleError = (_, _, _) =>
+            {
+                if (throwPostCommit)
+                {
+                    throw new InvalidOperationException("Simulated throwing error sink after .gam import commit");
+                }
+            }
+        };
+
+        using var manager = CreateManager(errorHandler);
+        await manager.InitializeAsync();
+        new GmodAddonStateStore(gmodRootPath).WriteDisabledIds([]);
+
+        var gamPath = Path.Combine(rootPath, "post-commit-sink.gam");
+        await new GamAssetFileService().WriteAsync(
+            gamPath,
+            new GamAssetDocument(
+                "Imported Safe Asset",
+                GamAssetDocumentState.Excluded,
+                GamAssetDocumentMembership.Fixed(["100"])));
+        var preview = await manager.PreviewGamFileImportAsync(gamPath);
+        var impact = manager.PreviewGamImportRuntimeImpact(preview);
+        Assert.Single(impact.Changes);
+
+        // Make post-commit runtime apply throw inside RuntimeWriteObserver AND make both warning/error sinks throw.
+        manager.RuntimeWriteObserver = _ => throw new IOException("Simulated runtime write failure after .gam commit");
+        throwPostCommit = true;
+        try
+        {
+            var result = await manager.ImportGamFileAsync(preview, singleAssetName: null, confirmedImpact: impact);
+            Assert.True(result.RuntimeApplySkipped);
+            Assert.Single(result.Assets);
+            Assert.True(manager.AssetNameExists("Imported Safe Asset"));
+
+            // Undo action recorded for the skipped runtime apply must remain config-only (empty AffectedAddonIds).
+            var undoAction = manager.GetUndoManager().PeekLastAction();
+            Assert.NotNull(undoAction);
+            Assert.Empty(undoAction!.AffectedAddonIds ?? new List<string>());
+        }
+        finally
+        {
+            throwPostCommit = false;
+            manager.RuntimeWriteObserver = null;
+        }
+    }
+
     private AddonManager CreateManager(IErrorHandler? errorHandler = null)
     {
         return new AddonManager(new AddonManagerOptions
@@ -1086,9 +1407,11 @@ public sealed class Wave3CoreConcurrencyTests : IDisposable
     {
         public Action<string, string>? OnHandleInfo { get; set; }
         public Action<string, string>? OnHandleWarning { get; set; }
+        public Action<Exception, string, ErrorSeverity>? OnHandleError { get; set; }
 
         public void HandleError(Exception ex, string context, ErrorSeverity severity = ErrorSeverity.Error)
         {
+            OnHandleError?.Invoke(ex, context, severity);
         }
 
         public void HandleWarning(string message, string context)

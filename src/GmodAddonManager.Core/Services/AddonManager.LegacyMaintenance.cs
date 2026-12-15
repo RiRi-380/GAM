@@ -786,12 +786,14 @@ namespace GmodAddonManager.Core.Services
         {
             RequireNoActiveTrial();
             string? deferredQueueOperation = null;
+            (Guid? Marker, long? Deferred) pendingAtStart = default;
+            StateMatchResult? resetResult = null;
             await assetStatesGate.WaitAsync();
             var assetGateHeld = true;
             try
             {
                 RequireNoActiveTrial();
-                var pendingAtStart = CapturePendingRuntimeApply();
+                pendingAtStart = CapturePendingRuntimeApply();
                 await _runtimeReconcileGate.WaitAsync();
                 try
                 {
@@ -800,7 +802,7 @@ namespace GmodAddonManager.Core.Services
             var originalAssets = configuration.Assets;
             var originalAssetGroups = configuration.AssetGroups;
             var originalSwitchSets = configuration.SwitchSets;
-            using var tx = BeginConfigurationTransaction();
+            using var tx = BeginConfigurationTransaction(coversRuntimeFields: true);
             var existingSubscribeAsset = configuration.Assets
                 .FirstOrDefault(asset => asset.Id == SubscribeSystemAssetId);
             var subscribeAsset = existingSubscribeAsset;
@@ -903,12 +905,11 @@ namespace GmodAddonManager.Core.Services
                 }
                 else
                 {
-                    var resetResult = await UpdateAddonStatesCoreAsync(
+                    resetResult = await UpdateAddonStatesCoreAsync(
                         logEvents: true,
                         parentOperationId: null,
                         progress: null,
                         observeExternalChanges: false);
-                    CompletePendingRuntimeApply(pendingAtStart, resetResult);
                     if (!resetResult.Succeeded)
                     {
                         deferredQueueOperation = resetResult.FailureCode == "gmod_running_deferred"
@@ -938,6 +939,11 @@ namespace GmodAddonManager.Core.Services
                 {
                     assetStatesGate.Release();
                 }
+            }
+
+            if (resetResult != null)
+            {
+                CompletePendingRuntimeApply(pendingAtStart, resetResult);
             }
 
             if (deferredQueueOperation != null)
@@ -2171,10 +2177,57 @@ namespace GmodAddonManager.Core.Services
             return (deletedAddonIds, missingSubscribedAddonIds);
         }
 
-        private void CleanupDeletedWorkshopAddonFiles(IEnumerable<string> deletedAddonIds)
+        private async Task CleanupDeletedWorkshopAddonFilesAsync(IEnumerable<string> deletedAddonIds)
         {
+            var candidates = deletedAddonIds
+                .Where(id => !string.IsNullOrWhiteSpace(id))
+                .Distinct(StringComparer.Ordinal)
+                .ToList();
+            if (candidates.Count == 0)
+            {
+                return;
+            }
+
+            // Revalidate each candidate against latest committed configuration and
+            // Steam subscriptions under L1 before deleting any managed/cache file.
+            var verifiedOrphans = new List<string>(candidates.Count);
+            var subscriptionTruthAvailable = TryGetSubscribedAddonIdSet(
+                "CleanupDeletedWorkshopAddons",
+                out var liveSubscribedIds);
+            if (!subscriptionTruthAvailable)
+            {
+                return;
+            }
+
+            await assetStatesGate.WaitAsync();
+            try
+            {
+                foreach (var addonId in candidates)
+                {
+                    if (liveSubscribedIds.Contains(addonId))
+                    {
+                        continue;
+                    }
+                    if (configuration.AddonMetadata.ContainsKey(addonId))
+                    {
+                        continue;
+                    }
+                    if (configuration.Assets.Any(asset =>
+                            asset.Addons.Contains(addonId) ||
+                            asset.AddonStates.ContainsKey(addonId)))
+                    {
+                        continue;
+                    }
+                    verifiedOrphans.Add(addonId);
+                }
+            }
+            finally
+            {
+                assetStatesGate.Release();
+            }
+
             var removedCount = 0;
-            foreach (var addonId in deletedAddonIds)
+            foreach (var addonId in verifiedOrphans)
             {
                 removedCount++;
                 try

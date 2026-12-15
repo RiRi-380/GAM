@@ -536,7 +536,10 @@ namespace GmodAddonManager.Core.Services
                 await assetStatesGate.WaitAsync();
                 try
                 {
-                    undoAction.AffectedAddonIds = plannedUndoAddonIds;
+                    if (undoManager.ContainsAction(undoAction))
+                    {
+                        undoAction.AffectedAddonIds = plannedUndoAddonIds;
+                    }
                 }
                 finally
                 {
@@ -762,7 +765,10 @@ namespace GmodAddonManager.Core.Services
                 await assetStatesGate.WaitAsync();
                 try
                 {
-                    undoAction.AffectedAddonIds = plannedUndoAddonIds;
+                    if (undoManager.ContainsAction(undoAction))
+                    {
+                        undoAction.AffectedAddonIds = plannedUndoAddonIds;
+                    }
                 }
                 finally
                 {

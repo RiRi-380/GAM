@@ -709,5 +709,6 @@ namespace GmodAddonManager.Core.Services
         public IReadOnlyList<string> MemberIds { get; }
         internal string? PendingOperationId { get; set; }
         internal Guid? QueuedRuntimeApplyGeneration { get; set; }
+        internal string? DeferredRecoveryOperationId { get; set; }
     }
 }

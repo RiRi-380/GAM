@@ -40,8 +40,10 @@ namespace GmodAddonManager.Core.Services
             // enqueue may carry a newer intent even when timestamps coincide.
             var pendingAtStart = CapturePendingRuntimeApply();
             RuntimeApplyAttemptResult attemptResult;
+            StateMatchResult? completedMatchResult = null;
             string? deferredQueueOperation = null;
             string? deferredConflictOperationId = null;
+            string? deferredRecoveryOperationId = null;
             var detachedProgress = progress != null
                 ? new DetachedProgressReporter<(int current, int total)>(
                     progress,
@@ -119,7 +121,8 @@ namespace GmodAddonManager.Core.Services
                             result.SupersededConflictOperationId);
                     }
 
-                    CompletePendingRuntimeApply(pendingAtStart, result);
+                    completedMatchResult = result;
+                    deferredRecoveryOperationId = result.DeferredRecoveryOperationId;
                     attemptResult = new RuntimeApplyAttemptResult(
                         result.Succeeded,
                         result.FailureCode,
@@ -129,6 +132,18 @@ namespace GmodAddonManager.Core.Services
             finally
             {
                 _runtimeReconcileGate.Release();
+            }
+
+            if (!string.IsNullOrWhiteSpace(deferredRecoveryOperationId))
+            {
+                await TryQueueRecoveredRuntimeApplyAsync(
+                    "UpdateAddonStatesWithResult",
+                    deferredRecoveryOperationId);
+            }
+
+            if (completedMatchResult != null)
+            {
+                CompletePendingRuntimeApply(pendingAtStart, completedMatchResult);
             }
 
             if (deferredQueueOperation != null)
@@ -808,6 +823,7 @@ namespace GmodAddonManager.Core.Services
             public bool RuntimeWriteSucceeded { get; set; } = true;
             public bool AppliedFullConfiguration { get; set; }
             public Guid? RecoveredMarkerGeneration { get; set; }
+            public string? DeferredRecoveryOperationId { get; set; }
             public string? FailureCode { get; set; }
             public string? AttributionConflictOperationId { get; set; }
             public string? SupersededConflictOperationId { get; set; }
@@ -1184,12 +1200,20 @@ namespace GmodAddonManager.Core.Services
                             ? configuration.PendingGamRuntimeWrite.OperationId
                             : null;
                 }
-                CompletePendingRuntimeApply(pendingAtStart, result);
             }
             finally
             {
                 _runtimeReconcileGate.Release();
             }
+
+            if (!string.IsNullOrWhiteSpace(result.DeferredRecoveryOperationId))
+            {
+                await TryQueueRecoveredRuntimeApplyAsync(
+                    "UpdateAddonStatesInternal",
+                    result.DeferredRecoveryOperationId);
+            }
+
+            CompletePendingRuntimeApply(pendingAtStart, result);
 
             if (shouldDeferQueue)
             {
@@ -1247,6 +1271,7 @@ namespace GmodAddonManager.Core.Services
             }
 
             Guid? recoveredMarkerGeneration = null;
+            string? deferredRecoveryOperationId = null;
             string? supersededConflictOperationId = null;
             if (observeExternalChanges)
             {
@@ -1269,6 +1294,8 @@ namespace GmodAddonManager.Core.Services
                 }
                 recoveredMarkerGeneration =
                     observation?.QueuedRuntimeApplyGeneration;
+                deferredRecoveryOperationId =
+                    observation?.DeferredRecoveryOperationId;
                 if (observation?.PendingRecovery ==
                     PendingGamRuntimeWriteRecovery.Conflicted)
                 {
@@ -1276,7 +1303,7 @@ namespace GmodAddonManager.Core.Services
                         observation.PendingOperationId;
                     if (allowConflictSupersede)
                     {
-                        errorHandler.HandleInfo(
+                        SafeLogInfo(
                             "An explicit GAM operation is superseding a previously latched runtime-attribution conflict.",
                             "UpdateAddonStates");
                     }
@@ -1502,6 +1529,10 @@ namespace GmodAddonManager.Core.Services
                 matchResult.AppliedFullConfiguration = runtimeScope == null && approvedImportImpact == null &&
                     ReferenceEquals(statesToApply, expectedStates);
                 matchResult.RecoveredMarkerGeneration = recoveredMarkerGeneration;
+                if (!matchResult.Succeeded && !string.IsNullOrWhiteSpace(deferredRecoveryOperationId))
+                {
+                    matchResult.DeferredRecoveryOperationId = deferredRecoveryOperationId;
+                }
 
                 return matchResult;
             }

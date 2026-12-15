@@ -426,14 +426,15 @@ namespace GmodAddonManager.Core.Services
             }
             catch (Exception ex)
             {
-                // Queue providers persist the apply marker. A failed provider
-                // call therefore must be remembered on disk as well as in memory.
-                errorHandler.HandleWarning(
-                    $"Failed to queue deferred runtime apply: {ex.Message}",
-                    operationName);
+                // Queue providers persist the apply marker. Seal the durable
+                // fallback marker BEFORE logging so a throwing warning sink can
+                // never prevent recording the fallback or fail a committed mutation.
                 RememberRuntimeApplyDurably(
                     operationName,
                     propagateQueueFailure);
+                SafeLogWarning(
+                    $"Failed to queue deferred runtime apply: {ex.Message}",
+                    operationName);
                 if (propagateQueueFailure)
                 {
                     throw;
@@ -478,7 +479,7 @@ namespace GmodAddonManager.Core.Services
                         configuration.PendingRuntimeApplyStateStorePath = oldPath;
                     }
                 }
-                errorHandler.HandleWarning(
+                SafeLogWarning(
                     $"Failed to persist deferred runtime apply: {ex.Message}",
                     operationName);
                 if (propagatePersistenceFailure)
@@ -545,7 +546,7 @@ namespace GmodAddonManager.Core.Services
                 {
                     // The runtime write succeeded. Do not queue another generation
                     // when it was the removal of the old one that failed.
-                    errorHandler.HandleWarning(
+                    SafeLogWarning(
                         $"The completed runtime apply marker could not be cleared: {ex.Message}",
                         "UpdateAddonStates");
                 }
@@ -587,7 +588,7 @@ namespace GmodAddonManager.Core.Services
                         runtimeApplyRequiredWhileQueueUnavailable = true;
                     }
                 }
-                errorHandler.HandleWarning(
+                SafeLogWarning(
                     $"The deferred runtime apply could not be cleared: {ex.Message}",
                     operationName);
             }

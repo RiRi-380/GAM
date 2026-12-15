@@ -22,11 +22,15 @@ public partial class AddonManager
         if (saveBefore == null) throw new ArgumentNullException(nameof(saveBefore));
         if (plan.Changes.Count == 0) return true;
 
+        string? deferredRecoveryOperationId = null;
+        var restoreSucceeded = false;
+        Exception? restoreFailure = null;
         await _runtimeReconcileGate.WaitAsync();
         try
         {
             if (!CanRestoreEnvironment() || gmodAddonStateStore == null) return false;
             var observed = await TryReconcileGmodDisabledAddonsFromRuntimeAsync("RestoreEnvironment");
+            deferredRecoveryOperationId = observed?.DeferredRecoveryOperationId;
             if (observed == null || !CanRestoreEnvironment()) return false;
             var current = ReadAddonEnvironment();
             if (!StringComparer.OrdinalIgnoreCase.Equals(plan.Source.StateStorePath, current.StateStorePath) ||
@@ -61,19 +65,35 @@ public partial class AddonManager
                     () => gmodAddonStateStore.SetEnabledBulk(changes, out _, AllowCommit),
                     "RestoreEnvironment", out _, restoreSourceHash: current.MountHash))
             {
-                await TryReconcileGmodDisabledAddonsFromRuntimeAsync("RestoreEnvironment");
-                throw new IOException("Unable to verify the restored GMod settings.");
+                var failedObserved = await TryReconcileGmodDisabledAddonsFromRuntimeAsync("RestoreEnvironment");
+                deferredRecoveryOperationId = failedObserved?.DeferredRecoveryOperationId ?? deferredRecoveryOperationId;
+                restoreFailure = new IOException("Unable to verify the restored GMod settings.");
             }
-
-            var verified = gmodAddonStateStore.ReadSnapshot();
-            var disabled = new HashSet<string>(verified.DisabledIds, StringComparer.Ordinal);
-            if (!verified.IsValidFormat || plan.Changes.Any(p => p.Value == disabled.Contains(p.Key)))
-                throw new IOException("GMod settings changed during verification.");
-            return true;
+            else
+            {
+                var verified = gmodAddonStateStore.ReadSnapshot();
+                var disabled = new HashSet<string>(verified.DisabledIds, StringComparer.Ordinal);
+                if (!verified.IsValidFormat || plan.Changes.Any(p => p.Value == disabled.Contains(p.Key)))
+                    restoreFailure = new IOException("GMod settings changed during verification.");
+                else
+                    restoreSucceeded = true;
+            }
         }
         finally
         {
             _runtimeReconcileGate.Release();
         }
+
+        if (!string.IsNullOrWhiteSpace(deferredRecoveryOperationId))
+        {
+            await TryQueueRecoveredRuntimeApplyAsync("RestoreEnvironment", deferredRecoveryOperationId);
+        }
+
+        if (restoreFailure != null)
+        {
+            throw restoreFailure;
+        }
+
+        return restoreSucceeded;
     }
 }

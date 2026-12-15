@@ -74,10 +74,31 @@ namespace GmodAddonManager.Core.Services
                 return cached;
             }
 
-            var scanResult = await modeStrategy.ScanWorkshopFolderAsync(this);
-            var result = await FinalizeWorkshopInventoryAsync(scanResult);
-            StoreScanCache(result);
-            return result;
+            await _workshopScanGate.WaitAsync();
+            try
+            {
+                cached = TryGetScanCache();
+                if (cached != null)
+                {
+                    return cached;
+                }
+
+                var scanResult = await modeStrategy.ScanWorkshopFolderAsync(this);
+                var result = await FinalizeWorkshopInventoryAsync(scanResult);
+                StoreScanCache(result);
+                return result;
+            }
+            finally
+            {
+                _workshopScanGate.Release();
+            }
+        }
+
+        private static bool IsPlaceholderAddonTitle(string addonId, string? title)
+        {
+            return string.IsNullOrWhiteSpace(title) ||
+                   string.Equals(title, addonId, StringComparison.Ordinal) ||
+                   string.Equals(title, $"Workshop-{addonId}", StringComparison.Ordinal);
         }
 
         private static bool ApplyScannedAddonMetadataLocked(
@@ -86,96 +107,139 @@ namespace GmodAddonManager.Core.Services
             WorkshopAddon? baseline)
         {
             var changed = false;
+            var insertedConcurrently = baseline == null;
 
-            if (!string.Equals(live.FolderPath, scanned.FolderPath, StringComparison.Ordinal))
+            if (!insertedConcurrently || string.IsNullOrWhiteSpace(live.FolderPath))
             {
-                live.FolderPath = scanned.FolderPath;
-                changed = true;
+                if (!string.Equals(live.FolderPath, scanned.FolderPath, StringComparison.Ordinal))
+                {
+                    live.FolderPath = scanned.FolderPath;
+                    changed = true;
+                }
             }
-            if (live.IsGmaFile != scanned.IsGmaFile)
+            if (!insertedConcurrently)
             {
-                live.IsGmaFile = scanned.IsGmaFile;
-                changed = true;
+                if (live.IsGmaFile != scanned.IsGmaFile)
+                {
+                    live.IsGmaFile = scanned.IsGmaFile;
+                    changed = true;
+                }
+                if (live.IsEnabled != scanned.IsEnabled)
+                {
+                    live.IsEnabled = scanned.IsEnabled;
+                    changed = true;
+                }
             }
-            if (live.IsEnabled != scanned.IsEnabled)
+            if (!insertedConcurrently || live.Size <= 0)
             {
-                live.IsEnabled = scanned.IsEnabled;
-                changed = true;
+                if (live.Size != scanned.Size)
+                {
+                    live.Size = scanned.Size;
+                    changed = true;
+                }
+                if (live.LastUpdated != scanned.LastUpdated)
+                {
+                    live.LastUpdated = scanned.LastUpdated;
+                    changed = true;
+                }
             }
-            if (live.Size != scanned.Size)
+            if (!insertedConcurrently || live.WorkshopUpdatedAtUtc == null)
             {
-                live.Size = scanned.Size;
-                changed = true;
+                if (live.WorkshopUpdatedAtUtc != scanned.WorkshopUpdatedAtUtc)
+                {
+                    live.WorkshopUpdatedAtUtc = scanned.WorkshopUpdatedAtUtc;
+                    changed = true;
+                }
             }
-            if (live.LastUpdated != scanned.LastUpdated)
+            if (!insertedConcurrently)
             {
-                live.LastUpdated = scanned.LastUpdated;
-                changed = true;
+                if (live.IsLocal != scanned.IsLocal)
+                {
+                    live.IsLocal = scanned.IsLocal;
+                    changed = true;
+                }
+                if (!string.Equals(live.LocalMountPath, scanned.LocalMountPath, StringComparison.Ordinal))
+                {
+                    live.LocalMountPath = scanned.LocalMountPath;
+                    changed = true;
+                }
+                if (!string.Equals(live.LocalManagedPath, scanned.LocalManagedPath, StringComparison.Ordinal))
+                {
+                    live.LocalManagedPath = scanned.LocalManagedPath;
+                    changed = true;
+                }
             }
-            if (live.WorkshopUpdatedAtUtc != scanned.WorkshopUpdatedAtUtc)
+            if (!insertedConcurrently || string.IsNullOrWhiteSpace(live.Author))
             {
-                live.WorkshopUpdatedAtUtc = scanned.WorkshopUpdatedAtUtc;
-                changed = true;
+                if (!string.Equals(live.Author, scanned.Author, StringComparison.Ordinal))
+                {
+                    live.Author = scanned.Author;
+                    changed = true;
+                }
             }
-            if (live.IsLocal != scanned.IsLocal)
+            if (!insertedConcurrently || string.IsNullOrWhiteSpace(live.Description))
             {
-                live.IsLocal = scanned.IsLocal;
-                changed = true;
+                if (!string.Equals(live.Description, scanned.Description, StringComparison.Ordinal))
+                {
+                    live.Description = scanned.Description;
+                    changed = true;
+                }
             }
-            if (!string.Equals(live.LocalMountPath, scanned.LocalMountPath, StringComparison.Ordinal))
+            if (!insertedConcurrently || string.IsNullOrWhiteSpace(live.ThumbnailUrl))
             {
-                live.LocalMountPath = scanned.LocalMountPath;
-                changed = true;
+                if (!string.Equals(live.ThumbnailUrl, scanned.ThumbnailUrl, StringComparison.Ordinal))
+                {
+                    live.ThumbnailUrl = scanned.ThumbnailUrl;
+                    changed = true;
+                }
             }
-            if (!string.Equals(live.LocalManagedPath, scanned.LocalManagedPath, StringComparison.Ordinal))
+
+            var typeUnchangedSinceBaseline = baseline != null &&
+                string.Equals(live.Type, baseline.Type, StringComparison.Ordinal) &&
+                live.TypeMetadataStatus == baseline.TypeMetadataStatus;
+            if (typeUnchangedSinceBaseline ||
+                (insertedConcurrently && string.IsNullOrWhiteSpace(live.Type)))
             {
-                live.LocalManagedPath = scanned.LocalManagedPath;
-                changed = true;
+                if (!string.Equals(live.Type, scanned.Type, StringComparison.Ordinal))
+                {
+                    live.Type = scanned.Type;
+                    changed = true;
+                }
+                if (live.TypeMetadataStatus != scanned.TypeMetadataStatus)
+                {
+                    live.TypeMetadataStatus = scanned.TypeMetadataStatus;
+                    changed = true;
+                }
             }
-            if (!string.Equals(live.Author, scanned.Author, StringComparison.Ordinal))
-            {
-                live.Author = scanned.Author;
-                changed = true;
-            }
-            if (!string.Equals(live.Description, scanned.Description, StringComparison.Ordinal))
-            {
-                live.Description = scanned.Description;
-                changed = true;
-            }
-            if (!string.Equals(live.ThumbnailUrl, scanned.ThumbnailUrl, StringComparison.Ordinal))
-            {
-                live.ThumbnailUrl = scanned.ThumbnailUrl;
-                changed = true;
-            }
-            if (!string.Equals(live.Type, scanned.Type, StringComparison.Ordinal))
-            {
-                live.Type = scanned.Type;
-                changed = true;
-            }
-            if (live.TypeMetadataStatus != scanned.TypeMetadataStatus)
-            {
-                live.TypeMetadataStatus = scanned.TypeMetadataStatus;
-                changed = true;
-            }
+
             var liveTags = live.Tags ?? Array.Empty<string>();
+            var baselineTags = baseline?.Tags ?? Array.Empty<string>();
             var scannedTags = scanned.Tags ?? Array.Empty<string>();
-            if (!liveTags.SequenceEqual(scannedTags, StringComparer.Ordinal))
+            var tagsUnchangedSinceBaseline = baseline != null &&
+                liveTags.SequenceEqual(baselineTags, StringComparer.Ordinal) &&
+                live.TagsMetadataStatus == baseline.TagsMetadataStatus;
+            if (tagsUnchangedSinceBaseline ||
+                (insertedConcurrently && liveTags.Length == 0 && scannedTags.Length > 0))
             {
-                live.Tags = scannedTags.ToArray();
-                changed = true;
-            }
-            if (live.TagsMetadataStatus != scanned.TagsMetadataStatus)
-            {
-                live.TagsMetadataStatus = scanned.TagsMetadataStatus;
-                changed = true;
+                if (!liveTags.SequenceEqual(scannedTags, StringComparer.Ordinal))
+                {
+                    live.Tags = scannedTags.ToArray();
+                    changed = true;
+                }
+                if (live.TagsMetadataStatus != scanned.TagsMetadataStatus)
+                {
+                    live.TagsMetadataStatus = scanned.TagsMetadataStatus;
+                    changed = true;
+                }
             }
 
-            // Never overwrite a newer title updated concurrently while scan I/O was in flight.
-            var titleUnchangedSinceBaseline =
-                baseline == null ||
-                (string.Equals(live.Title, baseline.Title, StringComparison.Ordinal) &&
-                 live.NeedsTitleUpdate == baseline.NeedsTitleUpdate);
-            if (titleUnchangedSinceBaseline)
+            // Never overwrite a title concurrently inserted or updated while scan I/O was in flight.
+            var canUpdateTitle = baseline != null
+                ? string.Equals(live.Title, baseline.Title, StringComparison.Ordinal) &&
+                  live.NeedsTitleUpdate == baseline.NeedsTitleUpdate
+                : IsPlaceholderAddonTitle(live.Id, live.Title) &&
+                  !IsPlaceholderAddonTitle(scanned.Id, scanned.Title);
+            if (canUpdateTitle)
             {
                 if (!string.Equals(live.Title, scanned.Title, StringComparison.Ordinal))
                 {
@@ -242,6 +306,12 @@ namespace GmodAddonManager.Core.Services
 
                     foreach (var deletedId in scanResult.DeletedWorkshopIds)
                     {
+                        // Only prune entries that existed in the scan baseline (never erase
+                        // an addon concurrently inserted after the scan snapshot was taken).
+                        if (!scanResult.BaselineSnapshot.ContainsKey(deletedId))
+                        {
+                            continue;
+                        }
                         if (configuration.AddonMetadata.ContainsKey(deletedId) ||
                             configuration.Assets.Any(a => a.Addons.Contains(deletedId) || a.AddonStates.ContainsKey(deletedId)))
                         {
@@ -265,6 +335,10 @@ namespace GmodAddonManager.Core.Services
 
                     foreach (var removedLocalId in scanResult.RemovedLocalAddonIds)
                     {
+                        if (!scanResult.BaselineSnapshot.ContainsKey(removedLocalId))
+                        {
+                            continue;
+                        }
                         if (configuration.AddonMetadata.Remove(removedLocalId))
                         {
                             changed = true;
@@ -446,7 +520,7 @@ namespace GmodAddonManager.Core.Services
 
             if (scanResult.DeletedWorkshopIds.Count > 0)
             {
-                CleanupDeletedWorkshopAddonFiles(scanResult.DeletedWorkshopIds);
+                await CleanupDeletedWorkshopAddonFilesAsync(scanResult.DeletedWorkshopIds);
             }
 
             if (snapshot.IsAuthoritative)
@@ -1075,6 +1149,19 @@ namespace GmodAddonManager.Core.Services
         /// Scans for truly new addons in the workshop folder that haven't been migrated yet
         /// </summary>
         public async Task<List<WorkshopAddon>> ScanForNewAddonsAsync()
+        {
+            await _workshopScanGate.WaitAsync();
+            try
+            {
+                return await ScanForNewAddonsCoreAsync();
+            }
+            finally
+            {
+                _workshopScanGate.Release();
+            }
+        }
+
+        private async Task<List<WorkshopAddon>> ScanForNewAddonsCoreAsync()
         {
             var newAddons = new List<WorkshopAddon>();
             var config = configuration ?? throw new InvalidOperationException("Configuration not initialized.");
