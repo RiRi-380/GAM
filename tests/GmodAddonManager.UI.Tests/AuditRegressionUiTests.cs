@@ -133,6 +133,7 @@ public sealed class AuditRegressionUiTests : IDisposable
             var pending = new PendingChangeManager(manager, manager.GetManagerPath());
             using var watcher = new GmodProcessWatcher();
             using var main = new MainWindowViewModel(manager, watcher, pending,
+                undoDialogs: new ConfirmingDialogService(),
                 initialSettings: new AppSettings { CollapseGmodDisabledAddons = true });
             await main.InitializeAsync();
 
@@ -162,6 +163,19 @@ public sealed class AuditRegressionUiTests : IDisposable
             Assert.Equal(L.Format("Status.PendingChanges", 1), dashboard.PendingChangesText);
             Assert.DoesNotContain("1 items", dashboard.PendingChangesText, StringComparison.OrdinalIgnoreCase);
             Assert.True(dashboard.HasRecentActivity);
+
+            // Repeated unchanged runtime refreshes must not clear/rebuild RecentActivities.
+            var activityMutations = 0;
+            dashboard.RecentActivities.CollectionChanged += (_, _) => activityMutations++;
+            await main.RefreshActualStateFromRuntimeAsync();
+            Assert.Equal(0, activityMutations);
+
+            // Real Undo via MainWindowViewModel updates Dashboard live without manual dashboard.Refresh().
+            await main.UndoLastActionAsync();
+            await WaitForAsync(() => dashboard.EnabledAddons == 2 && !dashboard.HasRecentActivity);
+            Assert.Equal(2, dashboard.EnabledAddons);
+            Assert.Equal(0, dashboard.DisabledAddons);
+            Assert.False(dashboard.HasRecentActivity);
         }
         finally
         {
@@ -400,5 +414,14 @@ public sealed class AuditRegressionUiTests : IDisposable
         {
             Directory.Delete(root, recursive: true);
         }
+    }
+
+    private sealed class ConfirmingDialogService : IDialogService
+    {
+        public Task ShowErrorAsync(string title, string message) => Task.CompletedTask;
+        public Task ShowInfoAsync(string title, string message) => Task.CompletedTask;
+        public Task ShowWarningAsync(string title, string message) => Task.CompletedTask;
+        public Task ShowMessageAsync(string title, string message) => Task.CompletedTask;
+        public Task<bool> ShowConfirmAsync(string title, string message) => Task.FromResult(true);
     }
 }

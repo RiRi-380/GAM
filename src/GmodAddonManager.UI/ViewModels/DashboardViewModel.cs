@@ -105,7 +105,7 @@ namespace GmodAddonManager.UI.ViewModels
         public void Refresh()
         {
             UpdateStatistics();
-            LoadRecentActivities();
+            RefreshRecentActivitiesIfChanged();
         }
 
         internal void Refresh(
@@ -113,7 +113,7 @@ namespace GmodAddonManager.UI.ViewModels
             IReadOnlyDictionary<string, bool> actualStates)
         {
             UpdateStatisticsCore(resolvedStates, actualStates);
-            LoadRecentActivities();
+            RefreshRecentActivitiesIfChanged();
         }
 
         public void RefreshRecentActivitiesIfChanged()
@@ -277,13 +277,6 @@ namespace GmodAddonManager.UI.ViewModels
                    !string.IsNullOrWhiteSpace(metadata.FolderPath);
         }
         
-        private void LoadRecentActivities()
-        {
-            // UndoManagerから操作履歴を取得
-            var undoManager = _addonManager.GetUndoManager();
-            ApplyRecentActivities(undoManager.GetHistory(5));
-        }
-
         private void ApplyRecentActivities(List<UndoAction> history)
         {
             RecentActivities.Clear();

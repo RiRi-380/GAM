@@ -396,4 +396,25 @@ public sealed partial class AddonManagerWorkflowTests
         Assert.False(pending.HasPendingChanges());
         Assert.Equal(["100", "200", "999"], new GmodAddonStateStore(gmodRootPath).ReadSnapshot().DisabledIds);
     }
+
+    [Fact]
+    public async Task AllOff_UnknownPreviewSavesDesiredStateWithoutOverwritingInvalidMountFile()
+    {
+        using var manager = await CreateInitializedManager();
+        var pending = new PendingChangeManager(manager, manager.GetManagerPath());
+        File.WriteAllText(noMountPath, "malformed-addonnomount-content");
+        var mountBefore = File.ReadAllBytes(noMountPath);
+
+        var preview = manager.PreviewAllOff();
+        Assert.Equal(1, preview.Assets);
+        Assert.Null(preview.On);
+        Assert.Null(preview.Off);
+
+        // Changing GAM's desired configuration succeeds and saves config.json,
+        // while failing closed on the corrupt mount file without overwriting it.
+        Assert.True(await manager.TrySetAllOffAsync(preview));
+        Assert.All(manager.GetFinalAddonStates().Values, enabled => Assert.False(enabled));
+        Assert.Equal(mountBefore, File.ReadAllBytes(noMountPath));
+        Assert.True(pending.HasPendingChanges());
+    }
 }
