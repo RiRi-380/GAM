@@ -180,20 +180,22 @@ namespace GmodAddonManager.Core.Services
             IEnumerable<string>? memberAssetIds,
             IEnumerable<string>? childGroupIds)
         {
-            var rollback = CloneConfiguration(configuration);
-            var group = assetGroupService.CreateGroup(
-                configuration,
-                NormalizeGamAssetName(name),
-                parentGroupId,
-                memberAssetIds,
-                childGroupIds,
-                out var undoAction);
-            await CommitAssetGroupMutationAsync(
-                undoAction,
-                rollback,
+            AssetGroup? created = null;
+            await ExecuteSerializedAssetGroupMutationAsync(
+                () =>
+                {
+                    created = assetGroupService.CreateGroup(
+                        configuration,
+                        NormalizeGamAssetName(name),
+                        parentGroupId,
+                        memberAssetIds,
+                        childGroupIds,
+                        out var undoAction);
+                    return undoAction;
+                },
                 requiresRuntimeReconcile: false,
                 "Asset Group creation");
-            return group;
+            return created!;
         }
 
         public async Task<Asset> CreateAssetInGroupAsync(
@@ -212,208 +214,192 @@ namespace GmodAddonManager.Core.Services
                 throw new ArgumentException(ruleError, nameof(rule));
             }
 
-            var rollback = CloneConfiguration(configuration);
-            var asset = new Asset(normalizedName);
-            if (normalizedRule != null)
-            {
-                asset.MembershipRule = normalizedRule;
-                asset.SmartAutomationState = new SmartAssetAutomationState
-                {
-                    SchemaVersion = SmartAssetAutomationState.CurrentSchemaVersion,
-                    Status = SmartAssetAutomationStatus.Active
-                };
-            }
-
-            var undoAction = assetGroupService.AddNewAsset(
-                configuration,
-                asset,
-                groupId);
-            var snapshot = asset.IsSmart ? GetWorkshopSnapshotFromCache() : null;
+            Asset? createdAsset = null;
+            SteamWorkshopSnapshot? snapshot = null;
             SmartAssetReconciliationResult? reconciliation = null;
-            if (snapshot?.IsAuthoritative == true)
+            await assetStatesGate.WaitAsync();
+            try
             {
-                RefreshClassificationMetadataForIds(snapshot.SubscribedIds);
-                reconciliation = smartAssetReconciliationService.Reconcile(
-                    configuration,
-                    snapshot.SubscribedIds);
+                RequireNoActiveTrial();
+                var rollback = CloneConfiguration(configuration);
+                UndoAction? undoAction;
+                try
+                {
+                    var asset = new Asset(normalizedName);
+                    if (normalizedRule != null)
+                    {
+                        asset.MembershipRule = normalizedRule;
+                        asset.SmartAutomationState = new SmartAssetAutomationState
+                        {
+                            SchemaVersion = SmartAssetAutomationState.CurrentSchemaVersion,
+                            Status = SmartAssetAutomationStatus.Active
+                        };
+                    }
+
+                    undoAction = assetGroupService.AddNewAsset(
+                        configuration,
+                        asset,
+                        groupId);
+                    snapshot = asset.IsSmart ? GetWorkshopSnapshotFromCache() : null;
+                    if (snapshot?.IsAuthoritative == true)
+                    {
+                        RefreshClassificationMetadataForIds(snapshot.SubscribedIds);
+                        reconciliation = smartAssetReconciliationService.Reconcile(
+                            configuration,
+                            snapshot.SubscribedIds);
+                    }
+
+                    createdAsset = asset;
+                }
+                catch
+                {
+                    RestoreConfigurationInPlace(configuration, rollback);
+                    throw;
+                }
+
+                await CommitAssetGroupMutationAsync(
+                    undoAction,
+                    rollback,
+                    requiresRuntimeReconcile: false,
+                    "Asset creation inside an Asset Group");
+            }
+            finally
+            {
+                assetStatesGate.Release();
             }
 
-            await CommitAssetGroupMutationAsync(
-                undoAction,
-                rollback,
-                requiresRuntimeReconcile: false,
-                "Asset creation inside an Asset Group");
             if (snapshot != null)
             {
                 await ApplySavedSmartChangesAsync(snapshot, reconciliation, nameof(CreateAssetInGroupAsync));
             }
-            return asset;
+
+            return createdAsset!;
         }
 
         public Task ApplyAssetGroupStateAsync(string groupId, AddonState state) =>
             TryApplyAssetGroupStateAsync(groupId, state, expected: null);
 
-        public async Task SetAssetGroupFavoriteAsync(
+        public Task SetAssetGroupFavoriteAsync(
             string groupId,
             bool isFavorite)
         {
-            var rollback = CloneConfiguration(configuration);
-            var undoAction = assetGroupService.SetFavorite(
-                configuration,
-                AssetListEntryKind.Group,
-                groupId,
-                isFavorite);
-            await CommitAssetGroupMutationAsync(
-                undoAction,
-                rollback,
+            return ExecuteSerializedAssetGroupMutationAsync(
+                () => assetGroupService.SetFavorite(
+                    configuration,
+                    AssetListEntryKind.Group,
+                    groupId,
+                    isFavorite),
                 requiresRuntimeReconcile: false,
                 "Asset Group favorite change");
         }
 
-        public async Task SetAssetGroupMembersAsync(
+        public Task SetAssetGroupMembersAsync(
             string groupId,
             IEnumerable<string>? memberAssetIds)
         {
-            var rollback = CloneConfiguration(configuration);
-            var undoAction = assetGroupService.SetGroupMembers(
-                configuration,
-                groupId,
-                memberAssetIds);
-            await CommitAssetGroupMutationAsync(
-                undoAction,
-                rollback,
+            return ExecuteSerializedAssetGroupMutationAsync(
+                () => assetGroupService.SetGroupMembers(
+                    configuration,
+                    groupId,
+                    memberAssetIds),
                 requiresRuntimeReconcile: false,
                 "Asset Group membership change");
         }
 
-        public async Task SetAssetGroupMembersAsync(
+        public Task SetAssetGroupMembersAsync(
             string groupId,
             IEnumerable<string>? memberAssetIds,
             IEnumerable<string>? childGroupIds)
         {
-            var rollback = CloneConfiguration(configuration);
-            var undoAction = assetGroupService.SetGroupMembers(
-                configuration,
-                groupId,
-                memberAssetIds,
-                childGroupIds);
-            await CommitAssetGroupMutationAsync(
-                undoAction,
-                rollback,
+            return ExecuteSerializedAssetGroupMutationAsync(
+                () => assetGroupService.SetGroupMembers(
+                    configuration,
+                    groupId,
+                    memberAssetIds,
+                    childGroupIds),
                 requiresRuntimeReconcile: false,
                 "Asset Group membership change");
         }
 
-        public async Task MoveAssetToGroupAsync(
+        public Task MoveAssetToGroupAsync(
             string assetId,
             string? destinationGroupId)
         {
-            var rollback = CloneConfiguration(configuration);
-            var undoAction = assetGroupService.MoveAsset(
-                configuration,
-                assetId,
-                destinationGroupId);
-            await CommitAssetGroupMutationAsync(
-                undoAction,
-                rollback,
+            return ExecuteSerializedAssetGroupMutationAsync(
+                () => assetGroupService.MoveAsset(
+                    configuration,
+                    assetId,
+                    destinationGroupId),
                 requiresRuntimeReconcile: false,
                 "Asset Group membership change");
         }
 
-        public async Task MoveAssetGroupAsync(
+        public Task MoveAssetGroupAsync(
             string groupId,
             string? destinationGroupId)
         {
-            var rollback = CloneConfiguration(configuration);
-            var undoAction = assetGroupService.MoveGroup(
-                configuration,
-                groupId,
-                destinationGroupId);
-            await CommitAssetGroupMutationAsync(
-                undoAction,
-                rollback,
+            return ExecuteSerializedAssetGroupMutationAsync(
+                () => assetGroupService.MoveGroup(
+                    configuration,
+                    groupId,
+                    destinationGroupId),
                 requiresRuntimeReconcile: false,
                 "Nested Asset Group membership change");
         }
 
-        public async Task SetMaxNestedGroupDepthAsync(int maxNestedDepth)
+        public Task SetMaxNestedGroupDepthAsync(int maxNestedDepth)
         {
-            var rollback = CloneConfiguration(configuration);
-            var undoAction = assetGroupService.SetMaxNestedGroupDepth(
-                configuration,
-                maxNestedDepth);
-            await CommitAssetGroupMutationAsync(
-                undoAction,
-                rollback,
+            return ExecuteSerializedAssetGroupMutationAsync(
+                () => assetGroupService.SetMaxNestedGroupDepth(
+                    configuration,
+                    maxNestedDepth),
                 requiresRuntimeReconcile: false,
                 "Maximum nested Asset Group depth change");
         }
 
-        public async Task<bool> UpdateAssetMemoAsync(
+        public Task<bool> UpdateAssetMemoAsync(
             string assetId,
             string? memo)
         {
-            var rollback = CloneConfiguration(configuration);
-            var undoAction = assetGroupService.SetAssetMemo(
-                configuration,
-                assetId,
-                memo);
-            await CommitAssetGroupMutationAsync(
-                undoAction,
-                rollback,
+            return ExecuteSerializedAssetGroupMutationAsync(
+                () => assetGroupService.SetAssetMemo(
+                    configuration,
+                    assetId,
+                    memo),
                 requiresRuntimeReconcile: false,
                 "Asset memo change");
-            return undoAction != null;
         }
 
-        public async Task<bool> UpdateAssetGroupMemoAsync(
+        public Task<bool> UpdateAssetGroupMemoAsync(
             string groupId,
             string? memo)
         {
-            var rollback = CloneConfiguration(configuration);
-            var undoAction = assetGroupService.SetGroupMemo(
-                configuration,
-                groupId,
-                memo);
-            await CommitAssetGroupMutationAsync(
-                undoAction,
-                rollback,
+            return ExecuteSerializedAssetGroupMutationAsync(
+                () => assetGroupService.SetGroupMemo(
+                    configuration,
+                    groupId,
+                    memo),
                 requiresRuntimeReconcile: false,
                 "Asset Group memo change");
-            return undoAction != null;
         }
 
-        public async Task<bool> UpdateAssetGroupDetailsAsync(
+        public Task<bool> UpdateAssetGroupDetailsAsync(
             string groupId,
             string newName,
             string? memo,
             IEnumerable<string>? memberAssetIds,
             IEnumerable<string>? childGroupIds)
         {
-            var rollback = CloneConfiguration(configuration);
-            UndoAction? undoAction;
-            try
-            {
-                undoAction = assetGroupService.UpdateGroupDetails(
+            return ExecuteSerializedAssetGroupMutationAsync(
+                () => assetGroupService.UpdateGroupDetails(
                     configuration,
                     groupId,
                     newName,
                     memo,
                     memberAssetIds,
-                    childGroupIds);
-            }
-            catch
-            {
-                RestoreConfigurationInPlace(configuration, rollback);
-                throw;
-            }
-
-            await CommitAssetGroupMutationAsync(
-                undoAction,
-                rollback,
+                    childGroupIds),
                 requiresRuntimeReconcile: false,
                 "Asset Group details update");
-            return undoAction != null;
         }
 
         public Task<bool> DeleteAssetGroupAsync(string groupId)
@@ -434,45 +420,94 @@ namespace GmodAddonManager.Core.Services
                 throw new ArgumentOutOfRangeException(nameof(deleteMode));
             }
 
-            if (configuration.AssetGroups.All(group =>
-                    !string.Equals(group.Id, groupId, StringComparison.Ordinal)))
+            await assetStatesGate.WaitAsync();
+            try
             {
-                return false;
-            }
+                RequireNoActiveTrial();
+                if (configuration.AssetGroups.All(group =>
+                        !string.Equals(group.Id, groupId, StringComparison.Ordinal)))
+                {
+                    return false;
+                }
 
-            var rollback = CloneConfiguration(configuration);
-            var undoAction = assetGroupService.DeleteGroup(
-                configuration,
-                groupId,
-                deleteMode);
-            await CommitAssetGroupMutationAsync(
-                undoAction,
-                rollback,
-                requiresRuntimeReconcile: undoAction.DeletedAssets?.Count > 0,
-                deleteMode == AssetGroupDeleteMode.DeleteAssets
-                    ? "Asset Group and contained Asset deletion"
-                    : "Asset Group deletion");
-            return true;
+                var rollback = CloneConfiguration(configuration);
+                UndoAction undoAction;
+                try
+                {
+                    undoAction = assetGroupService.DeleteGroup(
+                        configuration,
+                        groupId,
+                        deleteMode);
+                }
+                catch
+                {
+                    RestoreConfigurationInPlace(configuration, rollback);
+                    throw;
+                }
+
+                await CommitAssetGroupMutationAsync(
+                    undoAction,
+                    rollback,
+                    requiresRuntimeReconcile: undoAction.DeletedAssets?.Count > 0,
+                    deleteMode == AssetGroupDeleteMode.DeleteAssets
+                        ? "Asset Group and contained Asset deletion"
+                        : "Asset Group deletion");
+                return true;
+            }
+            finally
+            {
+                assetStatesGate.Release();
+            }
         }
 
-        public async Task ReorderAssetListEntryAsync(
+        public Task ReorderAssetListEntryAsync(
             AssetListEntryKind kind,
             string entryId,
             int targetIndex,
             string? parentGroupId = null)
         {
-            var rollback = CloneConfiguration(configuration);
-            var undoAction = assetGroupService.ReorderEntry(
-                configuration,
-                kind,
-                entryId,
-                targetIndex,
-                parentGroupId);
-            await CommitAssetGroupMutationAsync(
-                undoAction,
-                rollback,
+            return ExecuteSerializedAssetGroupMutationAsync(
+                () => assetGroupService.ReorderEntry(
+                    configuration,
+                    kind,
+                    entryId,
+                    targetIndex,
+                    parentGroupId),
                 requiresRuntimeReconcile: false,
                 "Asset list reorder");
+        }
+
+        private async Task<bool> ExecuteSerializedAssetGroupMutationAsync(
+            Func<UndoAction?> mutate,
+            bool requiresRuntimeReconcile,
+            string operationName)
+        {
+            await assetStatesGate.WaitAsync();
+            try
+            {
+                var rollback = CloneConfiguration(configuration);
+                UndoAction? undoAction;
+                try
+                {
+                    undoAction = mutate();
+                }
+                catch
+                {
+                    RestoreConfigurationInPlace(configuration, rollback);
+                    throw;
+                }
+
+                await CommitAssetGroupMutationAsync(
+                    undoAction,
+                    rollback,
+                    requiresRuntimeReconcile,
+                    operationName);
+                return undoAction != null;
+            }
+            finally
+            {
+                assetStatesGate.Release();
+            }
         }
 
         private async Task CommitAssetGroupMutationAsync(

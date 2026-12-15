@@ -145,7 +145,38 @@ public sealed class Wave2RegressionUiTests : IDisposable
         Assert.Equal(decodeCountBeforeStateUpdates, decodeCount);
         Assert.Same(freshBitmapB, viewModel.AssetImageBitmap);
 
-        // 3. Stale failure after image removal must NOT clobber or throw.
+        // 3. B already loaded -> A starts pending -> request returns to B before A finishes:
+        //    A's generation must be invalidated so late completion of A never overwrites B.
+        var pendingAGate = new TaskCompletionSource<Bitmap?>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var stalePendingA = new Bitmap(new MemoryStream(RedPngBytes));
+        viewModel.ImageBitmapLoaderOverride = _ => pendingAGate.Task;
+
+        asset.ImagePath = Path.Combine("asset-images", "a.png");
+        viewModel.RefreshFromModel(asset);
+        var inFlightATask = viewModel.PendingImageLoadTask;
+
+        // Requesting the same in-flight key again must preserve the active PendingImageLoadTask.
+        viewModel.RefreshFromModel(asset);
+        Assert.Same(inFlightATask, viewModel.PendingImageLoadTask);
+        Assert.False(viewModel.PendingImageLoadTask.IsCompleted);
+
+        // Return to already-loaded B before A's decode completes.
+        asset.ImagePath = Path.Combine("asset-images", "b.png");
+        viewModel.RefreshFromModel(asset);
+        Assert.Same(freshBitmapB, viewModel.AssetImageBitmap);
+
+        // Late completion of invalidated decode must be discarded and disposed.
+        pendingAGate.SetResult(stalePendingA);
+        await inFlightATask;
+        await Dispatcher.UIThread.InvokeAsync(() => { });
+        Assert.Same(freshBitmapB, viewModel.AssetImageBitmap);
+        Assert.ThrowsAny<Exception>(() =>
+        {
+            using var probe = new MemoryStream();
+            stalePendingA.Save(probe);
+        });
+
+        // 4. Stale failure after image removal must NOT clobber or throw.
         var failAGate = new TaskCompletionSource<Bitmap?>(TaskCreationOptions.RunContinuationsAsynchronously);
         viewModel.ImageBitmapLoaderOverride = _ => failAGate.Task;
         asset.ImagePath = Path.Combine("asset-images", "a.png");
@@ -162,7 +193,30 @@ public sealed class Wave2RegressionUiTests : IDisposable
         await Dispatcher.UIThread.InvokeAsync(() => { });
         Assert.Null(viewModel.AssetImageBitmap);
 
-        // 4. Editing the image file in place (timestamp/length change) DOES trigger a fresh decode.
+        // 5. Empty (no image) -> pending decode -> revert to Empty before decode finishes:
+        //    late completion must be discarded and AssetImageBitmap stays null.
+        var emptyRevertGate = new TaskCompletionSource<Bitmap?>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var staleAfterEmpty = new Bitmap(new MemoryStream(RedPngBytes));
+        viewModel.ImageBitmapLoaderOverride = _ => emptyRevertGate.Task;
+        asset.ImagePath = Path.Combine("asset-images", "a.png");
+        viewModel.RefreshFromModel(asset);
+        var emptyRaceTask = viewModel.PendingImageLoadTask;
+
+        asset.ImagePath = null;
+        viewModel.RefreshFromModel(asset);
+        Assert.Null(viewModel.AssetImageBitmap);
+
+        emptyRevertGate.SetResult(staleAfterEmpty);
+        await emptyRaceTask;
+        await Dispatcher.UIThread.InvokeAsync(() => { });
+        Assert.Null(viewModel.AssetImageBitmap);
+        Assert.ThrowsAny<Exception>(() =>
+        {
+            using var probe = new MemoryStream();
+            staleAfterEmpty.Save(probe);
+        });
+
+        // 6. Editing the image file in place (timestamp/length change) DOES trigger a fresh decode.
         var updatedBitmap = new Bitmap(new MemoryStream(RedPngBytes));
         var editedDecodeCount = 0;
         viewModel.ImageBitmapLoaderOverride = _ =>
@@ -247,6 +301,72 @@ public sealed class Wave2RegressionUiTests : IDisposable
             await viewModel.PendingImageLoadTask;
         }
         Assert.Equal(countAfterCommit, decodeCount);
+
+        // Already-loaded B -> pending A -> return to B before A completes -> A discarded & disposed.
+        var revertGate = new TaskCompletionSource<Bitmap?>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var staleRevertA = new Bitmap(new MemoryStream(RedPngBytes));
+        viewModel.ImageBitmapLoaderOverride = _ => revertGate.Task;
+
+        group.ImagePath = Path.Combine("asset-images", "group-a.png");
+        viewModel.RefreshFromModel(group);
+        var revertTask = viewModel.PendingImageLoadTask;
+        viewModel.RefreshFromModel(group);
+        Assert.Same(revertTask, viewModel.PendingImageLoadTask);
+        Assert.False(viewModel.PendingImageLoadTask.IsCompleted);
+
+        group.ImagePath = Path.Combine("asset-images", "group-b.png");
+        viewModel.RefreshFromModel(group);
+        Assert.Same(freshBitmapB, viewModel.AssetImageBitmap);
+
+        revertGate.SetResult(staleRevertA);
+        await revertTask;
+        await Dispatcher.UIThread.InvokeAsync(() => { });
+        Assert.Same(freshBitmapB, viewModel.AssetImageBitmap);
+        Assert.ThrowsAny<Exception>(() =>
+        {
+            using var probe = new MemoryStream();
+            staleRevertA.Save(probe);
+        });
+    }
+
+    [AvaloniaFact]
+    public async Task MainWindowViewModel_AllOffInEmptyGroupKeepsNullSelectionWithoutResurrectingHiddenAsset()
+    {
+        var previousLanguage = LocalizationManager.Instance.CurrentLanguage;
+        var previousList = ViewModelLocator.AssetListViewModel;
+        var previousGrid = ViewModelLocator.AddonGridViewModel;
+        try
+        {
+            LocalizationManager.Instance.ChangeLanguage("en-US");
+            using var manager = await CreateManagerAsync("100", "200");
+            var emptyGroup = await manager.CreateAssetGroupAsync("Empty Group", Array.Empty<string>());
+            using var watcher = new GmodProcessWatcher();
+            var pending = new PendingChangeManager(manager, manager.GetManagerPath());
+            var dialogs = new ConfirmingDialogService();
+            using var main = new MainWindowViewModel(
+                manager,
+                watcher,
+                pending,
+                undoDialogs: dialogs,
+                initialSettings: new AppSettings { CollapseGmodDisabledAddons = true });
+
+            await main.InitializeAsync();
+            main.AssetListViewModel.NavigateToGroup(emptyGroup.Id);
+            Assert.Null(main.AssetListViewModel.SelectedAsset);
+            Assert.Null(main.AddonGridViewModel.CurrentAsset);
+
+            await ExecuteAsync(main.AllOffCommand);
+
+            Assert.Null(main.AssetListViewModel.SelectedAsset);
+            Assert.Null(main.AddonGridViewModel.CurrentAsset);
+            Assert.Contains("0 enabled", main.AddonStatistics, StringComparison.OrdinalIgnoreCase);
+        }
+        finally
+        {
+            LocalizationManager.Instance.ChangeLanguage(previousLanguage);
+            ViewModelLocator.AssetListViewModel = previousList;
+            ViewModelLocator.AddonGridViewModel = previousGrid;
+        }
     }
 
     [Fact]
@@ -473,5 +593,14 @@ public sealed class Wave2RegressionUiTests : IDisposable
                 // Ignore transient cleanup locks in temp folder.
             }
         }
+    }
+
+    private sealed class ConfirmingDialogService : IDialogService
+    {
+        public Task ShowErrorAsync(string title, string message) => Task.CompletedTask;
+        public Task ShowInfoAsync(string title, string message) => Task.CompletedTask;
+        public Task ShowWarningAsync(string title, string message) => Task.CompletedTask;
+        public Task ShowMessageAsync(string title, string message) => Task.CompletedTask;
+        public Task<bool> ShowConfirmAsync(string title, string message) => Task.FromResult(true);
     }
 }

@@ -966,13 +966,13 @@ namespace GmodAddonManager.Core.Services
             string? memo)
         {
             var group = GetGroup(configuration, groupId);
+            var previous = group.Memo ?? string.Empty;
             var normalized = memo ?? string.Empty;
-            if (string.Equals(group.Memo, normalized, StringComparison.Ordinal))
+            if (string.Equals(previous, normalized, StringComparison.Ordinal))
             {
                 return null;
             }
 
-            var previous = group.Memo;
             group.Memo = normalized;
             return new UndoAction(
                 UndoActionType.AssetGroupMemoChanged,
@@ -998,10 +998,13 @@ namespace GmodAddonManager.Core.Services
                 configuration,
                 name,
                 exceptGroupId: group.Id);
+            var previousMemo = group.Memo ?? string.Empty;
             var normalizedMemo = memo ?? string.Empty;
 
             var desired = ResolveDistinctCustomAssets(configuration, memberAssetIds).ToList();
             var desiredGroups = ResolveDistinctGroups(configuration, childGroupIds).ToList();
+            var desiredAssetIdList = desired.Select(asset => asset.Id).ToList();
+            var desiredChildGroupIdList = desiredGroups.Select(child => child.Id).ToList();
             var conflicting = desired.FirstOrDefault(asset =>
                 !string.Equals(asset.ParentGroupId, group.Id, StringComparison.Ordinal) &&
                 !string.Equals(
@@ -1033,15 +1036,11 @@ namespace GmodAddonManager.Core.Services
             }
 
             var nameChanged = !string.Equals(group.Name, normalizedName, StringComparison.Ordinal);
-            var memoChanged = !string.Equals(group.Memo, normalizedMemo, StringComparison.Ordinal);
+            var memoChanged = !string.Equals(previousMemo, normalizedMemo, StringComparison.Ordinal);
             var current = GetOrderedChildren(configuration, group.Id).ToList();
             var currentGroups = GetOrderedChildGroups(configuration, group.Id).ToList();
-            var desiredIds = new HashSet<string>(
-                desired.Select(asset => asset.Id),
-                StringComparer.Ordinal);
-            var desiredGroupIds = new HashSet<string>(
-                desiredGroups.Select(child => child.Id),
-                StringComparer.Ordinal);
+            var desiredIds = new HashSet<string>(desiredAssetIdList, StringComparer.Ordinal);
+            var desiredGroupIds = new HashSet<string>(desiredChildGroupIdList, StringComparer.Ordinal);
             var currentIds = new HashSet<string>(
                 current.Select(asset => asset.Id),
                 StringComparer.Ordinal);
@@ -1072,12 +1071,11 @@ namespace GmodAddonManager.Core.Services
                 return SetGroupMembers(
                     configuration,
                     group.Id,
-                    memberAssetIds,
-                    childGroupIds);
+                    desiredAssetIdList,
+                    desiredChildGroupIdList);
             }
 
             var previousName = group.Name;
-            var previousMemo = group.Memo;
             UndoAction? membershipUndo = null;
             if (nameChanged)
             {
@@ -1094,8 +1092,8 @@ namespace GmodAddonManager.Core.Services
                 membershipUndo = SetGroupMembers(
                     configuration,
                     group.Id,
-                    memberAssetIds,
-                    childGroupIds);
+                    desiredAssetIdList,
+                    desiredChildGroupIdList);
             }
 
             return new UndoAction(
@@ -1914,20 +1912,26 @@ namespace GmodAddonManager.Core.Services
             }
 
             var restoreName = action.PreviousGroupName != null;
+            string? normalizedPreviousName = null;
             if (restoreName)
             {
-                if (string.IsNullOrWhiteSpace(action.PreviousGroupName) ||
-                    action.PreviousGroupName.Length > GamAssetDocumentCodec.MaximumAssetNameLength ||
-                    action.PreviousGroupName.Any(char.IsControl) ||
+                if (string.IsNullOrWhiteSpace(action.PreviousGroupName))
+                {
+                    return false;
+                }
+
+                normalizedPreviousName = action.PreviousGroupName.Trim();
+                if (normalizedPreviousName.Length > GamAssetDocumentCodec.MaximumAssetNameLength ||
+                    normalizedPreviousName.Any(char.IsControl) ||
                     configuration.Assets.Any(asset => string.Equals(
-                        asset.Name,
-                        action.PreviousGroupName,
+                        asset.Name?.Trim(),
+                        normalizedPreviousName,
                         StringComparison.OrdinalIgnoreCase)) ||
                     configuration.AssetGroups.Any(candidate =>
                         !ReferenceEquals(candidate, group) &&
                         string.Equals(
-                            candidate.Name,
-                            action.PreviousGroupName,
+                            candidate.Name?.Trim(),
+                            normalizedPreviousName,
                             StringComparison.OrdinalIgnoreCase)))
                 {
                     return false;
@@ -1979,7 +1983,7 @@ namespace GmodAddonManager.Core.Services
 
             if (restoreName)
             {
-                group.Name = action.PreviousGroupName!;
+                group.Name = normalizedPreviousName!;
             }
 
             if (restoreMemo)

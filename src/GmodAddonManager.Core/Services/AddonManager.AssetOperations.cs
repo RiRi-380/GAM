@@ -874,8 +874,6 @@ namespace GmodAddonManager.Core.Services
         public async Task ApplyAssetDefaultStateAsync(string assetId, AddonState newDefaultState, IProgress<(int current, int total)>? progress = null)
         {
             RequireNoActiveTrial();
-            var asset = configuration.Assets.FirstOrDefault(a => a.Id == assetId);
-            if (asset == null) return;
             if (!Enum.IsDefined(typeof(AddonState), newDefaultState))
             {
                 throw new ArgumentOutOfRangeException(
@@ -883,83 +881,95 @@ namespace GmodAddonManager.Core.Services
                     newDefaultState,
                     "Unknown Asset state.");
             }
-            if (asset.GetWholeState() == newDefaultState)
-            {
-                return;
-            }
 
-            var addonIds = asset.ContainsAllAddons()
-                ? configuration.AddonMetadata.Keys.Where(id => id != "*").ToList()
-                : asset.Addons.Where(id => id != "*").ToList();
-
-            var previousAddonStates = new Dictionary<string, AddonState>();
-            foreach (var addonId in addonIds)
-            {
-                previousAddonStates[addonId] = asset.GetAddonState(addonId);
-            }
-
-            var actionType = newDefaultState switch
-            {
-                AddonState.Enabled => UndoActionType.AssetEnabled,
-                AddonState.Disabled => UndoActionType.AssetDisabled,
-                AddonState.Excluded => UndoActionType.AssetExcluded,
-                _ => UndoActionType.AssetEnabled
-            };
-
-            var description = newDefaultState switch
-            {
-                AddonState.Enabled => $"Enabled asset '{asset.Name}'",
-                AddonState.Disabled => $"Disabled asset '{asset.Name}'",
-                AddonState.Excluded => $"Excluded asset '{asset.Name}'",
-                _ => $"Updated asset '{asset.Name}' state"
-            };
-
-            var previousState = asset.State;
-            var previousRawAddonStates = new Dictionary<string, AddonState>(
-                asset.AddonStates,
-                StringComparer.Ordinal);
-            var undoAction = new UndoAction(actionType, description)
-            {
-                AssetId = assetId,
-                AssetName = asset.Name,
-                PreviousEnabledState = asset.Enabled,
-                PreviousDefaultAddonState = asset.DefaultAddonState,
-                PreviousAddonStates = previousAddonStates,
-                AffectedAddonIds = addonIds,
-                IsAssetToggle = false,
-                NewAddonState = newDefaultState
-            };
-
-            asset.SetWholeState(newDefaultState);
-
+            await assetStatesGate.WaitAsync();
             try
             {
-                await SaveConfigurationImmediatelyAsync();
-            }
-            catch
-            {
-                asset.State = previousState;
-                asset.AddonStates.Clear();
-                foreach (var pair in previousRawAddonStates)
+                RequireNoActiveTrial();
+                var asset = configuration.Assets.FirstOrDefault(a => a.Id == assetId);
+                if (asset == null) return;
+                if (asset.GetWholeState() == newDefaultState)
                 {
-                    asset.AddonStates[pair.Key] = pair.Value;
+                    return;
                 }
-                throw;
-            }
 
-            undoManager.RecordAction(undoAction);
+                var addonIds = asset.ContainsAllAddons()
+                    ? configuration.AddonMetadata.Keys.Where(id => id != "*").ToList()
+                    : asset.Addons.Where(id => id != "*").ToList();
 
-            try
-            {
-                await UpdateAddonStatesAsync(progress);
+                var previousAddonStates = new Dictionary<string, AddonState>();
+                foreach (var addonId in addonIds)
+                {
+                    previousAddonStates[addonId] = asset.GetAddonState(addonId);
+                }
+
+                var actionType = newDefaultState switch
+                {
+                    AddonState.Enabled => UndoActionType.AssetEnabled,
+                    AddonState.Disabled => UndoActionType.AssetDisabled,
+                    AddonState.Excluded => UndoActionType.AssetExcluded,
+                    _ => UndoActionType.AssetEnabled
+                };
+
+                var description = newDefaultState switch
+                {
+                    AddonState.Enabled => $"Enabled asset '{asset.Name}'",
+                    AddonState.Disabled => $"Disabled asset '{asset.Name}'",
+                    AddonState.Excluded => $"Excluded asset '{asset.Name}'",
+                    _ => $"Updated asset '{asset.Name}' state"
+                };
+
+                var previousState = asset.State;
+                var previousRawAddonStates = new Dictionary<string, AddonState>(
+                    asset.AddonStates,
+                    StringComparer.Ordinal);
+                var undoAction = new UndoAction(actionType, description)
+                {
+                    AssetId = assetId,
+                    AssetName = asset.Name,
+                    PreviousEnabledState = asset.Enabled,
+                    PreviousDefaultAddonState = asset.DefaultAddonState,
+                    PreviousAddonStates = previousAddonStates,
+                    AffectedAddonIds = addonIds,
+                    IsAssetToggle = false,
+                    NewAddonState = newDefaultState
+                };
+
+                asset.SetWholeState(newDefaultState);
+
+                try
+                {
+                    await SaveConfigurationImmediatelyAsync();
+                }
+                catch
+                {
+                    asset.State = previousState;
+                    asset.AddonStates.Clear();
+                    foreach (var pair in previousRawAddonStates)
+                    {
+                        asset.AddonStates[pair.Key] = pair.Value;
+                    }
+                    throw;
+                }
+
+                undoManager.RecordAction(undoAction);
+
+                try
+                {
+                    await UpdateAddonStatesAsync(progress);
+                }
+                catch (Exception ex)
+                {
+                    QueueRuntimeApplyOrRemember("ApplyAssetDefaultStateAsync");
+                    errorHandler.HandleError(
+                        ex,
+                        "Asset state was saved; runtime reconciliation was queued",
+                        ErrorSeverity.Warning);
+                }
             }
-            catch (Exception ex)
+            finally
             {
-                QueueRuntimeApplyOrRemember("ApplyAssetDefaultStateAsync");
-                errorHandler.HandleError(
-                    ex,
-                    "Asset state was saved; runtime reconciliation was queued",
-                    ErrorSeverity.Warning);
+                assetStatesGate.Release();
             }
         }
 

@@ -344,11 +344,18 @@ namespace GmodAddonManager.Core.Services
         
         /// <summary>
         // Initialize WorkshopIconResolver
+        internal Func<Task>? BeforeConfigurationSaveForTestingAsync { get; set; }
+
         private async Task SaveConfigurationInternalAsync()
         {
             await _configurationSaveGate.WaitAsync();
             try
             {
+                if (BeforeConfigurationSaveForTestingAsync != null)
+                {
+                    await BeforeConfigurationSaveForTestingAsync();
+                }
+
                 await SaveConfigurationCoreAsync();
             }
             finally

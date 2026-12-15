@@ -41,7 +41,7 @@ public sealed class MainWindowViewModel : ViewModelBase, IDisposable
     private int busyProgressTotal = 0;
     private bool isBusyProgressIndeterminate = true;
     private bool startupUpdateCheckStarted;
-    private bool disposed;
+    private volatile bool disposed;
     private readonly CancellationTokenSource disposeCts = new();
     private readonly CompositeDisposable subscriptions = new();
 
@@ -191,6 +191,10 @@ public sealed class MainWindowViewModel : ViewModelBase, IDisposable
             var updateService = CreateUpdateService(currentVersion);
             
             var updateResult = await updateService.CheckForUpdateAsync(forceCheck: false);
+            if (disposed)
+            {
+                return;
+            }
             if (updateResult.Status == UpdateCheckStatus.UpdateAvailable && updateResult.UpdateInfo != null)
             {
                 // アップデートダイアログを表示
@@ -565,12 +569,19 @@ public sealed class MainWindowViewModel : ViewModelBase, IDisposable
 
     private void OnRuntimeStatesRefreshed()
     {
-        if (disposed)
+        if (disposed || !isInitialized)
         {
             return;
         }
 
-        UpdateAddonStatisticsCore(refreshDashboard: false);
+        if (Dispatcher.UIThread.CheckAccess())
+        {
+            UpdateAddonStatisticsCore(refreshDashboard: false);
+        }
+        else
+        {
+            Dispatcher.UIThread.Post(() => UpdateAddonStatisticsCore(refreshDashboard: false));
+        }
     }
 
     private void OnLocalizationChanged(object? sender, PropertyChangedEventArgs e)
@@ -583,12 +594,29 @@ public sealed class MainWindowViewModel : ViewModelBase, IDisposable
         if (e.PropertyName == nameof(LocalizationManager.CurrentLanguage) ||
             string.IsNullOrEmpty(e.PropertyName))
         {
-            if (isInitialized)
+            void ApplyLocalizationUpdate()
             {
-                UpdateAddonStatisticsCore(refreshDashboard: false);
+                if (disposed)
+                {
+                    return;
+                }
+
+                if (isInitialized)
+                {
+                    UpdateAddonStatisticsCore(refreshDashboard: false);
+                }
+
+                this.RaisePropertyChanged(nameof(BusyProgressText));
             }
 
-            this.RaisePropertyChanged(nameof(BusyProgressText));
+            if (Dispatcher.UIThread.CheckAccess())
+            {
+                ApplyLocalizationUpdate();
+            }
+            else
+            {
+                Dispatcher.UIThread.Post(ApplyLocalizationUpdate);
+            }
         }
     }
 
@@ -1065,16 +1093,12 @@ public sealed class MainWindowViewModel : ViewModelBase, IDisposable
             {
                 return;
             }
-            var currentAssetId = AssetListViewModel.SelectedAsset?.Id;
-            AssetListViewModel.LoadAssets();
-            var restoredAsset = !string.IsNullOrEmpty(currentAssetId)
-                ? AssetListViewModel.Assets.FirstOrDefault(a => a.Id == currentAssetId) ?? AssetListViewModel.SelectedAsset
-                : AssetListViewModel.SelectedAsset;
-            if (restoredAsset != null)
+            if (disposed)
             {
-                AssetListViewModel.SelectedAsset = restoredAsset;
-                AddonGridViewModel.SetCurrentAsset(restoredAsset);
+                return;
             }
+            AssetListViewModel.LoadAssets();
+            AddonGridViewModel.SetCurrentAsset(AssetListViewModel.SelectedAsset);
             await AddonGridViewModel.LoadAddonsAsync();
             UpdateAddonStatistics();
             UpdateUndoState();
@@ -1315,14 +1339,12 @@ public sealed class MainWindowViewModel : ViewModelBase, IDisposable
             progressDialog?.Close();
 
             // UIを再読み込み
-            AssetListViewModel.LoadAssets();
-            var resetSelectedAsset = AssetListViewModel.SelectedAsset
-                ?? AssetListViewModel.Assets.FirstOrDefault(a => a.Id == SystemAssetDefinitions.SubscribeId);
-            if (resetSelectedAsset != null)
+            if (disposed)
             {
-                AssetListViewModel.SelectedAsset = resetSelectedAsset;
-                AddonGridViewModel.SetCurrentAsset(resetSelectedAsset);
+                return;
             }
+            AssetListViewModel.LoadAssets();
+            AddonGridViewModel.SetCurrentAsset(AssetListViewModel.SelectedAsset);
             await AddonGridViewModel.LoadAddonsAsync();
             UpdateAddonStatistics();
             UpdateUndoState();

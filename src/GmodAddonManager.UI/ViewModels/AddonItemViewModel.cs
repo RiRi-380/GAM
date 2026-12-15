@@ -53,7 +53,7 @@ public sealed class AddonItemViewModel : ViewModelBase, IDisposable
     private readonly SemaphoreSlim detailsLoadGate = new(1, 1);
     private CancellationTokenSource? thumbnailLoadCts;
     private int thumbnailLoadGeneration;
-    private bool disposed;
+    private volatile bool disposed;
 
     private static readonly IReadOnlyDictionary<string, string> TypeKeyMap =
         new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
@@ -340,8 +340,14 @@ public sealed class AddonItemViewModel : ViewModelBase, IDisposable
             }
 
             var previous = thumbnailBitmap;
-            SetAndRaise(ref thumbnailBitmap, value);
-            previous?.Dispose();
+            try
+            {
+                SetAndRaise(ref thumbnailBitmap, value);
+            }
+            finally
+            {
+                previous?.Dispose();
+            }
         }
     }
 

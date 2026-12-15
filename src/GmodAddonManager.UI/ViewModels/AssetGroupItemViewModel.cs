@@ -37,7 +37,7 @@ public sealed class AssetGroupItemViewModel : ViewModelBase, IDisposable
     private AssetImageVersionKey? loadedImageKey;
     private AssetImageVersionKey? inFlightImageKey;
     private Task pendingImageLoadTask = Task.CompletedTask;
-    private bool disposed;
+    private volatile bool disposed;
 
     internal Func<string, Task<Bitmap?>>? ImageBitmapLoaderOverride { get; set; }
     internal Task PendingImageLoadTask => pendingImageLoadTask;
@@ -148,10 +148,16 @@ public sealed class AssetGroupItemViewModel : ViewModelBase, IDisposable
 
             var previous = imageBitmap;
             imageBitmap = value;
-            this.RaisePropertyChanged(nameof(AssetImageBitmap));
-            this.RaisePropertyChanged(nameof(HasCustomImage));
-            this.RaisePropertyChanged(nameof(HasNoCustomImage));
-            previous?.Dispose();
+            try
+            {
+                this.RaisePropertyChanged(nameof(AssetImageBitmap));
+                this.RaisePropertyChanged(nameof(HasCustomImage));
+                this.RaisePropertyChanged(nameof(HasNoCustomImage));
+            }
+            finally
+            {
+                previous?.Dispose();
+            }
         }
     }
 
@@ -408,11 +414,6 @@ public sealed class AssetGroupItemViewModel : ViewModelBase, IDisposable
 
     private void StartImageLoad()
     {
-        pendingImageLoadTask = LoadImageAsync();
-    }
-
-    private async Task LoadImageAsync()
-    {
         if (disposed)
         {
             return;
@@ -420,16 +421,34 @@ public sealed class AssetGroupItemViewModel : ViewModelBase, IDisposable
 
         var targetKey = AssetImageVersionKey.FromPath(
             addonManager.ResolveAssetGroupImagePath(group));
-        if ((loadedImageKey.HasValue &&
-             loadedImageKey.Value == targetKey &&
-             (targetKey.Path == null || imageBitmap != null)) ||
-            (inFlightImageKey.HasValue && inFlightImageKey.Value == targetKey))
+
+        if (inFlightImageKey.HasValue && inFlightImageKey.Value == targetKey)
         {
+            return;
+        }
+
+        if (loadedImageKey.HasValue &&
+            loadedImageKey.Value == targetKey &&
+            (targetKey.Path == null || imageBitmap != null))
+        {
+            if (inFlightImageKey.HasValue)
+            {
+                Interlocked.Increment(ref imageLoadGeneration);
+                inFlightImageKey = null;
+            }
+            pendingImageLoadTask = Task.CompletedTask;
             return;
         }
 
         inFlightImageKey = targetKey;
         var generation = Interlocked.Increment(ref imageLoadGeneration);
+        pendingImageLoadTask = LoadImageCoreAsync(targetKey, generation);
+    }
+
+    private async Task LoadImageCoreAsync(
+        AssetImageVersionKey targetKey,
+        int generation)
+    {
         Bitmap? loaded = null;
         try
         {
@@ -446,8 +465,9 @@ public sealed class AssetGroupItemViewModel : ViewModelBase, IDisposable
                 return;
             }
 
-            await SetImageBitmapForGenerationAsync(loaded, generation, targetKey);
+            var toCommit = loaded;
             loaded = null;
+            await SetImageBitmapForGenerationAsync(toCommit, generation, targetKey);
         }
         catch (Exception ex)
         {
@@ -478,9 +498,9 @@ public sealed class AssetGroupItemViewModel : ViewModelBase, IDisposable
                 return;
             }
 
-            AssetImageBitmap = bitmap;
             loadedImageKey = committedKey;
             inFlightImageKey = null;
+            AssetImageBitmap = bitmap;
         }
 
         if (disposed || generation != Volatile.Read(ref imageLoadGeneration))

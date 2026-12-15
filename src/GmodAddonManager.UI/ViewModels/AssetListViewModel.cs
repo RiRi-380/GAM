@@ -26,7 +26,7 @@ public sealed class AssetListViewModel : ViewModelBase, IDisposable
     private readonly Action<bool> saveGmodDisabledCollapsePreference;
     private readonly Action<bool, bool> saveSharePreferences;
     private IDisposable? selectedAssetSubscription;
-    private bool disposed;
+    private volatile bool disposed;
     private ObservableCollection<AssetItemViewModel> assets;
     private ObservableCollection<AssetListEntryViewModel> entries;
     private AssetItemViewModel? selectedAsset;
@@ -500,7 +500,7 @@ public sealed class AssetListViewModel : ViewModelBase, IDisposable
 
     private async Task ExportShareSelectionAsync()
     {
-        if (!CanExportShareSelection)
+        if (disposed || !CanExportShareSelection)
         {
             return;
         }
@@ -533,7 +533,7 @@ public sealed class AssetListViewModel : ViewModelBase, IDisposable
                         }
                     }
                 });
-            if (file == null)
+            if (file == null || disposed)
             {
                 return;
             }
@@ -546,6 +546,10 @@ public sealed class AssetListViewModel : ViewModelBase, IDisposable
 
             await addonManager.ExportGamSelectionAsync(
                 assetIds, groupIds, path, includeImages, includeMemos);
+            if (disposed)
+            {
+                return;
+            }
 
             CancelShareMode();
             await dialogService.ShowInfoAsync(
@@ -787,6 +791,11 @@ public sealed class AssetListViewModel : ViewModelBase, IDisposable
 
     private async Task ImportGamAssetAsync()
     {
+        if (disposed)
+        {
+            return;
+        }
+
         var mainWindow = GetMainWindow();
         if (mainWindow == null)
         {
@@ -808,20 +817,24 @@ public sealed class AssetListViewModel : ViewModelBase, IDisposable
                         }
                     }
                 });
-            if (files.Count == 0)
+            if (files.Count == 0 || disposed)
             {
                 return;
             }
 
             var preview = await addonManager.PreviewGamFileImportAsync(
                 files[0].Path.LocalPath);
+            if (disposed)
+            {
+                return;
+            }
             string? requestedName = null;
             if (preview.IsBundle)
             {
                 var bundleDialog = new GamBundleImportPreviewDialog(
                     preview,
                     addonManager.GetConfiguration().MaxNestedGroupDepth);
-                if (!await bundleDialog.ShowDialog<bool>(mainWindow))
+                if (!await bundleDialog.ShowDialog<bool>(mainWindow) || disposed)
                 {
                     return;
                 }
@@ -834,7 +847,7 @@ public sealed class AssetListViewModel : ViewModelBase, IDisposable
                         ? L.Format("Error.AssetNameAlreadyExists", candidateName)
                         : null);
                 requestedName = await previewDialog.ShowDialog<string?>(mainWindow);
-                if (string.IsNullOrWhiteSpace(requestedName))
+                if (string.IsNullOrWhiteSpace(requestedName) || disposed)
                 {
                     return;
                 }
@@ -847,7 +860,7 @@ public sealed class AssetListViewModel : ViewModelBase, IDisposable
                     ? BuildGamImportRuntimeConfirmation(impact)
                     : L.Get("GamAssetFile.ImportRuntimeUnknown");
                 if (!await dialogService.ShowConfirmAsync(
-                        L.Get("GamAssetFile.ImportRuntimeTitle"), message))
+                        L.Get("GamAssetFile.ImportRuntimeTitle"), message) || disposed)
                 {
                     return;
                 }
