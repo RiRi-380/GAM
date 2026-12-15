@@ -3,6 +3,7 @@ using GmodAddonManager.Core.Models;
 using ReactiveUI;
 using System;
 using System.Collections.Generic;
+using System.ComponentModel;
 using System.Diagnostics;
 using System.IO;
 using System.Linq;
@@ -40,6 +41,8 @@ public sealed class MainWindowViewModel : ViewModelBase, IDisposable
     private int busyProgressTotal = 0;
     private bool isBusyProgressIndeterminate = true;
     private bool startupUpdateCheckStarted;
+    private bool disposed;
+    private readonly CancellationTokenSource disposeCts = new();
     private readonly CompositeDisposable subscriptions = new();
 
     public MainWindowViewModel(
@@ -68,6 +71,8 @@ public sealed class MainWindowViewModel : ViewModelBase, IDisposable
             addonManager, pendingChangeManager, processWatcher, initialSettings);
         addonGridViewModel = new AddonGridViewModel(addonManager, pendingChangeManager, processWatcher);
         addonGridViewModel.SubscriptionCountRefreshed += OnSubscriptionCountRefreshed;
+        addonGridViewModel.RuntimeStatesRefreshed += OnRuntimeStatesRefreshed;
+        LocalizationManager.Instance.PropertyChanged += OnLocalizationChanged;
         statusBarViewModel = new StatusBarViewModel(
             processWatcher, pendingChangeManager);
         
@@ -112,6 +117,11 @@ public sealed class MainWindowViewModel : ViewModelBase, IDisposable
 
     private void OnPendingChangesApplied(object? sender, EventArgs e)
     {
+        if (disposed)
+        {
+            return;
+        }
+
         _ = RefreshAfterPendingChangesAppliedAsync();
     }
 
@@ -119,6 +129,11 @@ public sealed class MainWindowViewModel : ViewModelBase, IDisposable
     {
         try
         {
+            if (disposed)
+            {
+                return;
+            }
+
             await RefreshAddonsAsync(showProgress: true);
         }
         catch (Exception ex)
@@ -131,7 +146,7 @@ public sealed class MainWindowViewModel : ViewModelBase, IDisposable
     
     public void StartStartupUpdateCheck()
     {
-        if (startupUpdateCheckStarted)
+        if (disposed || startupUpdateCheckStarted)
         {
             return;
         }
@@ -146,6 +161,10 @@ public sealed class MainWindowViewModel : ViewModelBase, IDisposable
         {
             await CheckForUpdatesAfterStartupAsync();
         }
+        catch (OperationCanceledException) when (disposeCts.IsCancellationRequested)
+        {
+            // Window closed before the delayed startup update check ran.
+        }
         catch (Exception ex)
         {
             SafeFileLogger.TryLogException("MainWindowViewModel.CheckForUpdatesAfterStartupAsync", ex);
@@ -155,7 +174,12 @@ public sealed class MainWindowViewModel : ViewModelBase, IDisposable
     private async Task CheckForUpdatesAfterStartupAsync()
     {
         // 起動5秒後にアップデートチェック
-        await Task.Delay(TimeSpan.FromSeconds(5));
+        await Task.Delay(TimeSpan.FromSeconds(5), disposeCts.Token);
+        if (disposed)
+        {
+            return;
+        }
+
         await CheckForUpdatesAsync();
     }
     
@@ -497,6 +521,16 @@ public sealed class MainWindowViewModel : ViewModelBase, IDisposable
     
     private void UpdateAddonStatistics()
     {
+        UpdateAddonStatisticsCore(refreshDashboard: true);
+    }
+
+    private void UpdateAddonStatisticsCore(bool refreshDashboard)
+    {
+        if (disposed)
+        {
+            return;
+        }
+
         try
         {
             var config = addonManager.GetConfiguration();
@@ -517,7 +551,10 @@ public sealed class MainWindowViewModel : ViewModelBase, IDisposable
             AddonStatistics = addonManager.PendingDownloadCount > 0
                 ? $"{L.Format("Status.SteamDownloadPending", addonManager.PendingDownloadCount)} | {statistics}"
                 : statistics;
-            AddonGridViewModel.RefreshDashboardIfCreated();
+            if (refreshDashboard)
+            {
+                AddonGridViewModel.RefreshDashboardIfCreated();
+            }
         }
         catch (Exception ex)
         {
@@ -526,12 +563,58 @@ public sealed class MainWindowViewModel : ViewModelBase, IDisposable
         }
     }
 
+    private void OnRuntimeStatesRefreshed()
+    {
+        if (disposed)
+        {
+            return;
+        }
+
+        UpdateAddonStatisticsCore(refreshDashboard: false);
+    }
+
+    private void OnLocalizationChanged(object? sender, PropertyChangedEventArgs e)
+    {
+        if (disposed)
+        {
+            return;
+        }
+
+        if (e.PropertyName == nameof(LocalizationManager.CurrentLanguage) ||
+            string.IsNullOrEmpty(e.PropertyName))
+        {
+            if (isInitialized)
+            {
+                UpdateAddonStatisticsCore(refreshDashboard: false);
+            }
+
+            this.RaisePropertyChanged(nameof(BusyProgressText));
+        }
+    }
+
     private void OnSubscriptionCountRefreshed(int count) =>
         AssetListViewModel.GetAssetById(SystemAssetDefinitions.SubscribeId)?.RefreshSubscriptionCount(count);
 
     public void Dispose()
     {
+        if (disposed)
+        {
+            return;
+        }
+
+        disposed = true;
+        try
+        {
+            disposeCts.Cancel();
+        }
+        finally
+        {
+            disposeCts.Dispose();
+        }
+
         addonGridViewModel.SubscriptionCountRefreshed -= OnSubscriptionCountRefreshed;
+        addonGridViewModel.RuntimeStatesRefreshed -= OnRuntimeStatesRefreshed;
+        LocalizationManager.Instance.PropertyChanged -= OnLocalizationChanged;
         statusBarViewModel.PendingChangesApplied -= OnPendingChangesApplied;
         subscriptions.Dispose();
         assetListViewModel?.Dispose();
@@ -982,7 +1065,16 @@ public sealed class MainWindowViewModel : ViewModelBase, IDisposable
             {
                 return;
             }
+            var currentAssetId = AssetListViewModel.SelectedAsset?.Id;
             AssetListViewModel.LoadAssets();
+            var restoredAsset = !string.IsNullOrEmpty(currentAssetId)
+                ? AssetListViewModel.Assets.FirstOrDefault(a => a.Id == currentAssetId) ?? AssetListViewModel.SelectedAsset
+                : AssetListViewModel.SelectedAsset;
+            if (restoredAsset != null)
+            {
+                AssetListViewModel.SelectedAsset = restoredAsset;
+                AddonGridViewModel.SetCurrentAsset(restoredAsset);
+            }
             await AddonGridViewModel.LoadAddonsAsync();
             UpdateAddonStatistics();
             UpdateUndoState();
@@ -1224,7 +1316,16 @@ public sealed class MainWindowViewModel : ViewModelBase, IDisposable
 
             // UIを再読み込み
             AssetListViewModel.LoadAssets();
+            var resetSelectedAsset = AssetListViewModel.SelectedAsset
+                ?? AssetListViewModel.Assets.FirstOrDefault(a => a.Id == SystemAssetDefinitions.SubscribeId);
+            if (resetSelectedAsset != null)
+            {
+                AssetListViewModel.SelectedAsset = resetSelectedAsset;
+                AddonGridViewModel.SetCurrentAsset(resetSelectedAsset);
+            }
             await AddonGridViewModel.LoadAddonsAsync();
+            UpdateAddonStatistics();
+            UpdateUndoState();
             
             await dialogService.ShowInfoAsync(
                 L.Get("Success.Title"), 

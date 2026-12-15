@@ -383,6 +383,39 @@ namespace GmodAddonManager.Core.Services
             return undoAction != null;
         }
 
+        public async Task<bool> UpdateAssetGroupDetailsAsync(
+            string groupId,
+            string newName,
+            string? memo,
+            IEnumerable<string>? memberAssetIds,
+            IEnumerable<string>? childGroupIds)
+        {
+            var rollback = CloneConfiguration(configuration);
+            UndoAction? undoAction;
+            try
+            {
+                undoAction = assetGroupService.UpdateGroupDetails(
+                    configuration,
+                    groupId,
+                    newName,
+                    memo,
+                    memberAssetIds,
+                    childGroupIds);
+            }
+            catch
+            {
+                RestoreConfigurationInPlace(configuration, rollback);
+                throw;
+            }
+
+            await CommitAssetGroupMutationAsync(
+                undoAction,
+                rollback,
+                requiresRuntimeReconcile: false,
+                "Asset Group details update");
+            return undoAction != null;
+        }
+
         public Task<bool> DeleteAssetGroupAsync(string groupId)
         {
             RequireNoActiveTrial();
@@ -453,7 +486,6 @@ namespace GmodAddonManager.Core.Services
                 return;
             }
 
-            undoManager.RecordAction(undoAction);
             try
             {
                 await SaveConfigurationImmediatelyAsync();
@@ -461,9 +493,10 @@ namespace GmodAddonManager.Core.Services
             catch
             {
                 RestoreConfigurationInPlace(configuration, rollback);
-                undoManager.RemoveAction(undoAction);
                 throw;
             }
+
+            undoManager.RecordAction(undoAction);
 
             if (!requiresRuntimeReconcile)
             {

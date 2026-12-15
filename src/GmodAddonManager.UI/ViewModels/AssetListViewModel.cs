@@ -262,6 +262,11 @@ public sealed class AssetListViewModel : ViewModelBase, IDisposable
 
     public void LoadAssets()
     {
+        if (disposed)
+        {
+            return;
+        }
+
         try
         {
             var previousSelectedId = SelectedAsset?.Id;
@@ -315,6 +320,11 @@ public sealed class AssetListViewModel : ViewModelBase, IDisposable
 
     public void NavigateToGroup(string? groupId)
     {
+        if (disposed)
+        {
+            return;
+        }
+
         var configuration = addonManager.GetConfiguration();
         if (!TrySetCurrentGroup(configuration, groupId))
         {
@@ -327,6 +337,11 @@ public sealed class AssetListViewModel : ViewModelBase, IDisposable
 
     internal void BrowseAddonDropDestinations(string? groupId)
     {
+        if (disposed)
+        {
+            return;
+        }
+
         var configuration = addonManager.GetConfiguration();
         if (IsShareMode || !TrySetCurrentGroup(configuration, groupId))
         {
@@ -406,7 +421,7 @@ public sealed class AssetListViewModel : ViewModelBase, IDisposable
         AssetListEntryViewModel entry,
         int targetIndex)
     {
-        if (entry == null || !entry.CanReorder || targetIndex < 0)
+        if (disposed || entry == null || !entry.CanReorder || targetIndex < 0)
         {
             return;
         }
@@ -418,7 +433,10 @@ public sealed class AssetListViewModel : ViewModelBase, IDisposable
                 entry.Id,
                 targetIndex,
                 currentGroupId);
-            LoadAssets();
+            if (!disposed)
+            {
+                LoadAssets();
+            }
         }
         catch (Exception ex)
         {
@@ -618,16 +636,17 @@ public sealed class AssetListViewModel : ViewModelBase, IDisposable
     private async Task BulkEditAsync()
     {
         var window = GetMainWindow();
-        if (window == null || !IsAssetMutationEnabled) return;
+        if (window == null || disposed || !IsAssetMutationEnabled) return;
         try
         {
             var enabled = AppSettings.Load().PreviewBulkChanges;
             var picker = new BulkAssetStateDialog(addonManager.GetConfiguration().Assets, enabled);
             var states = await picker.ShowDialog<Dictionary<string, AddonState>?>(window);
-            if (states == null || !await BulkStateConfirmation.RunAsync(enabled, L.Get("Bulk.Title"),
+            if (disposed || states == null || !await BulkStateConfirmation.RunAsync(enabled, L.Get("Bulk.Title"),
                 () => addonManager.PreviewAssetStates(states),
                 preview => addonManager.TryApplyAssetStatesAsync(states, preview), dialogService)) return;
 
+            if (disposed) return;
             LoadAssets();
             if (window.DataContext is MainWindowViewModel main)
                 await main.AddonGridViewModel.LoadAddonsAsync();
@@ -707,6 +726,10 @@ public sealed class AssetListViewModel : ViewModelBase, IDisposable
             }
 
             var createdAssetId = createdAsset.Id;
+            if (disposed)
+            {
+                return;
+            }
             LoadAssets();
             SelectedAsset = Assets.FirstOrDefault(a => a.Id == createdAssetId);
         }
@@ -733,6 +756,10 @@ public sealed class AssetListViewModel : ViewModelBase, IDisposable
 
         // Creation changes the current container's contents, but it must not
         // silently navigate away from the user's current context.
+        if (disposed)
+        {
+            return createdGroup;
+        }
         LoadAssets();
         bool shouldOpen;
         try
@@ -750,7 +777,7 @@ public sealed class AssetListViewModel : ViewModelBase, IDisposable
                 ex);
             return createdGroup;
         }
-        if (shouldOpen)
+        if (shouldOpen && !disposed)
         {
             NavigateToGroup(createdGroup.Id);
         }
@@ -827,6 +854,10 @@ public sealed class AssetListViewModel : ViewModelBase, IDisposable
             }
 
             var imported = await addonManager.ImportGamFileAsync(preview, requestedName, impact);
+            if (disposed)
+            {
+                return;
+            }
             currentGroupId = null;
             LoadAssets();
             var firstLooseAsset = imported.Assets.FirstOrDefault(asset =>
@@ -919,6 +950,11 @@ public sealed class AssetListViewModel : ViewModelBase, IDisposable
 
     internal void RevealGmodDisabledAsset()
     {
+        if (disposed)
+        {
+            return;
+        }
+
         // Following a detail link should not overwrite the user's saved collapse preference.
         if (!IsAtRoot || !IsGmodDisabledCollapsed) return;
         IsGmodDisabledCollapsed = false;
@@ -927,7 +963,7 @@ public sealed class AssetListViewModel : ViewModelBase, IDisposable
 
     private void ToggleGmodDisabledCollapse()
     {
-        if (!IsAtRoot)
+        if (disposed || !IsAtRoot)
         {
             return;
         }
@@ -1124,6 +1160,11 @@ public sealed class AssetListViewModel : ViewModelBase, IDisposable
 
     internal void RefreshAddonMembership(Asset asset)
     {
+        if (disposed)
+        {
+            return;
+        }
+
         GetAssetById(asset.Id)?.RefreshFromModel(asset);
 
         var groups = addonManager.GetConfiguration().AssetGroups;
@@ -1150,15 +1191,18 @@ public sealed class AssetListViewModel : ViewModelBase, IDisposable
 
     public void RefreshAssetStates()
     {
+        if (disposed)
+        {
+            return;
+        }
+
         var configuration = addonManager.GetConfiguration();
-        var visibleGroupCount = configuration.AssetGroups.Count(group =>
-            string.Equals(
-                group.ParentGroupId,
-                currentGroupId,
-                StringComparison.Ordinal));
-        if (configuration.Assets.Count != Assets.Count ||
+        if ((currentGroupId != null &&
+             configuration.AssetGroups.All(group =>
+                 !string.Equals(group.Id, currentGroupId, StringComparison.Ordinal))) ||
+            configuration.Assets.Count != Assets.Count ||
             configuration.Assets.Any(asset => GetAssetById(asset.Id) == null) ||
-            visibleGroupCount != Entries.Count(entry => entry.IsGroup))
+            !HasExpectedVisibleEntries(configuration))
         {
             LoadAssets();
             return;
@@ -1183,10 +1227,82 @@ public sealed class AssetListViewModel : ViewModelBase, IDisposable
                 entry.Group!.RefreshFromModel(group);
             }
         }
+
+        BuildBreadcrumbs(configuration);
+        RaiseNavigationProperties();
+    }
+
+    private bool HasExpectedVisibleEntries(Configuration configuration)
+    {
+        var expected = new List<(AssetListEntryKind Kind, string Id, string? ParentGroupId)>();
+        if (IsAtRoot)
+        {
+            if (GetAssetById(SystemAssetDefinitions.SubscribeId) != null)
+            {
+                expected.Add((AssetListEntryKind.Asset, SystemAssetDefinitions.SubscribeId, null));
+            }
+
+            if (!IsGmodDisabledCollapsed &&
+                GetAssetById(AssetItemViewModel.GmodDisabledSystemAssetId) != null)
+            {
+                expected.Add((
+                    AssetListEntryKind.Asset,
+                    AssetItemViewModel.GmodDisabledSystemAssetId,
+                    null));
+            }
+        }
+
+        foreach (var child in AssetHierarchyOrdering.GetChildren(
+                     configuration,
+                     currentGroupId,
+                     static asset => !asset.IsSystem))
+        {
+            if (child.Asset != null)
+            {
+                if (GetAssetById(child.Asset.Id) != null)
+                {
+                    expected.Add((
+                        AssetListEntryKind.Asset,
+                        child.Asset.Id,
+                        child.Asset.ParentGroupId));
+                }
+            }
+            else if (child.Group != null)
+            {
+                expected.Add((
+                    AssetListEntryKind.Group,
+                    child.Group.Id,
+                    child.Group.ParentGroupId));
+            }
+        }
+
+        if (expected.Count != Entries.Count)
+        {
+            return false;
+        }
+
+        for (var i = 0; i < expected.Count; i++)
+        {
+            var current = Entries[i];
+            var target = expected[i];
+            if (current.EntryKind != target.Kind ||
+                !string.Equals(current.Id, target.Id, StringComparison.Ordinal) ||
+                !string.Equals(current.ParentGroupId, target.ParentGroupId, StringComparison.Ordinal))
+            {
+                return false;
+            }
+        }
+
+        return true;
     }
 
     public void RefreshGmodDisabledAsset()
     {
+        if (disposed)
+        {
+            return;
+        }
+
         var configuration = addonManager.GetConfiguration();
         if (configuration.Assets.Count != Assets.Count ||
             configuration.Assets.Any(asset => GetAssetById(asset.Id) == null))

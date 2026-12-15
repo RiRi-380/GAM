@@ -13,6 +13,7 @@ using System.ComponentModel;
 using System.IO;
 using System.Linq;
 using System.Reactive;
+using System.Threading;
 using System.Threading.Tasks;
 
 namespace GmodAddonManager.UI.ViewModels;
@@ -32,7 +33,14 @@ public sealed class AssetGroupItemViewModel : ViewModelBase, IDisposable
     private string groupPath = string.Empty;
     private bool isSelected;
     private Bitmap? imageBitmap;
+    private int imageLoadGeneration;
+    private AssetImageVersionKey? loadedImageKey;
+    private AssetImageVersionKey? inFlightImageKey;
+    private Task pendingImageLoadTask = Task.CompletedTask;
     private bool disposed;
+
+    internal Func<string, Task<Bitmap?>>? ImageBitmapLoaderOverride { get; set; }
+    internal Task PendingImageLoadTask => pendingImageLoadTask;
 
     public AssetGroupItemViewModel(AssetGroup group, AddonManager addonManager)
     {
@@ -55,7 +63,7 @@ public sealed class AssetGroupItemViewModel : ViewModelBase, IDisposable
         DeleteCommand = ReactiveCommand.CreateFromTask(DeleteAsync);
 
         LocalizationManager.Instance.PropertyChanged += OnLocalizationChanged;
-        _ = LoadImageAsync();
+        StartImageLoad();
     }
 
     public string Id => group.Id;
@@ -138,11 +146,12 @@ public sealed class AssetGroupItemViewModel : ViewModelBase, IDisposable
                 return;
             }
 
-            imageBitmap?.Dispose();
+            var previous = imageBitmap;
             imageBitmap = value;
             this.RaisePropertyChanged(nameof(AssetImageBitmap));
             this.RaisePropertyChanged(nameof(HasCustomImage));
             this.RaisePropertyChanged(nameof(HasNoCustomImage));
+            previous?.Dispose();
         }
     }
 
@@ -179,7 +188,7 @@ public sealed class AssetGroupItemViewModel : ViewModelBase, IDisposable
         this.RaisePropertyChanged(nameof(IsFavorite));
         this.RaisePropertyChanged(nameof(FavoriteButtonText));
         RaiseStateProperties();
-        _ = LoadImageAsync();
+        StartImageLoad();
     }
 
     private AssetGroupDisplayState ResolveDisplayState()
@@ -276,10 +285,10 @@ public sealed class AssetGroupItemViewModel : ViewModelBase, IDisposable
                 return;
             }
 
-            await addonManager.RenameAssetGroupAsync(Id, result.Name);
-            await addonManager.UpdateAssetGroupMemoAsync(Id, result.Memo);
-            await addonManager.SetAssetGroupMembersAsync(
+            await addonManager.UpdateAssetGroupDetailsAsync(
                 Id,
+                result.Name,
+                result.Memo,
                 result.MemberAssetIds,
                 result.MemberGroupIds);
             ViewModelLocator.AssetListViewModel?.LoadAssets();
@@ -397,31 +406,96 @@ public sealed class AssetGroupItemViewModel : ViewModelBase, IDisposable
         }
     }
 
+    private void StartImageLoad()
+    {
+        pendingImageLoadTask = LoadImageAsync();
+    }
+
     private async Task LoadImageAsync()
     {
+        if (disposed)
+        {
+            return;
+        }
+
+        var targetKey = AssetImageVersionKey.FromPath(
+            addonManager.ResolveAssetGroupImagePath(group));
+        if ((loadedImageKey.HasValue &&
+             loadedImageKey.Value == targetKey &&
+             (targetKey.Path == null || imageBitmap != null)) ||
+            (inFlightImageKey.HasValue && inFlightImageKey.Value == targetKey))
+        {
+            return;
+        }
+
+        inFlightImageKey = targetKey;
+        var generation = Interlocked.Increment(ref imageLoadGeneration);
         Bitmap? loaded = null;
         try
         {
-            var path = addonManager.ResolveAssetGroupImagePath(group);
-            if (!string.IsNullOrWhiteSpace(path) && File.Exists(path))
+            if (targetKey.Path != null)
             {
-                loaded = await Task.Run(() => new Bitmap(path));
+                loaded = ImageBitmapLoaderOverride != null
+                    ? await ImageBitmapLoaderOverride(targetKey.Path)
+                    : await Task.Run<Bitmap?>(() => new Bitmap(targetKey.Path));
             }
-        }
-        catch (Exception ex)
-        {
-            SafeFileLogger.TryLogException("AssetGroupItemViewModel.LoadImage", ex);
-        }
 
-        await Dispatcher.UIThread.InvokeAsync(() =>
-        {
-            if (disposed)
+            if (disposed || generation != Volatile.Read(ref imageLoadGeneration))
             {
                 loaded?.Dispose();
                 return;
             }
-            AssetImageBitmap = loaded;
-        });
+
+            await SetImageBitmapForGenerationAsync(loaded, generation, targetKey);
+            loaded = null;
+        }
+        catch (Exception ex)
+        {
+            loaded?.Dispose();
+            if (disposed || generation != Volatile.Read(ref imageLoadGeneration))
+            {
+                return;
+            }
+
+            SafeFileLogger.TryLogException("AssetGroupItemViewModel.LoadImage", ex);
+            await SetImageBitmapForGenerationAsync(
+                bitmap: null,
+                generation,
+                committedKey: null);
+        }
+    }
+
+    private async Task SetImageBitmapForGenerationAsync(
+        Bitmap? bitmap,
+        int generation,
+        AssetImageVersionKey? committedKey)
+    {
+        void ApplyOnUiThread()
+        {
+            if (disposed || generation != Volatile.Read(ref imageLoadGeneration))
+            {
+                bitmap?.Dispose();
+                return;
+            }
+
+            AssetImageBitmap = bitmap;
+            loadedImageKey = committedKey;
+            inFlightImageKey = null;
+        }
+
+        if (disposed || generation != Volatile.Read(ref imageLoadGeneration))
+        {
+            bitmap?.Dispose();
+            return;
+        }
+
+        if (Dispatcher.UIThread.CheckAccess())
+        {
+            ApplyOnUiThread();
+            return;
+        }
+
+        await Dispatcher.UIThread.InvokeAsync(ApplyOnUiThread);
     }
 
     private static HashSet<string> GetSubtreeGroupIds(
@@ -527,7 +601,12 @@ public sealed class AssetGroupItemViewModel : ViewModelBase, IDisposable
         }
 
         disposed = true;
+        Interlocked.Increment(ref imageLoadGeneration);
         LocalizationManager.Instance.PropertyChanged -= OnLocalizationChanged;
-        AssetImageBitmap = null;
+        var previous = imageBitmap;
+        imageBitmap = null;
+        loadedImageKey = null;
+        inFlightImageKey = null;
+        previous?.Dispose();
     }
 }

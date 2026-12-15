@@ -914,6 +914,10 @@ namespace GmodAddonManager.Core.Services
                 _ => $"Updated asset '{asset.Name}' state"
             };
 
+            var previousState = asset.State;
+            var previousRawAddonStates = new Dictionary<string, AddonState>(
+                asset.AddonStates,
+                StringComparer.Ordinal);
             var undoAction = new UndoAction(actionType, description)
             {
                 AssetId = assetId,
@@ -925,15 +929,8 @@ namespace GmodAddonManager.Core.Services
                 IsAssetToggle = false,
                 NewAddonState = newDefaultState
             };
-            undoManager.RecordAction(undoAction);
 
-            asset.Enabled = true;
-            asset.DefaultAddonState = newDefaultState;
-
-            foreach (var addonId in addonIds)
-            {
-                asset.SetAddonState(addonId, newDefaultState);
-            }
+            asset.SetWholeState(newDefaultState);
 
             try
             {
@@ -941,11 +938,16 @@ namespace GmodAddonManager.Core.Services
             }
             catch
             {
-                asset.SetWholeState(
-                    undoAction.PreviousDefaultAddonState ?? AddonState.Disabled);
-                undoManager.RemoveAction(undoAction);
+                asset.State = previousState;
+                asset.AddonStates.Clear();
+                foreach (var pair in previousRawAddonStates)
+                {
+                    asset.AddonStates[pair.Key] = pair.Value;
+                }
                 throw;
             }
+
+            undoManager.RecordAction(undoAction);
 
             try
             {

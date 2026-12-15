@@ -35,6 +35,7 @@ namespace GmodAddonManager.Core.Models
         AssetGroupDepthLimitChanged,
         AssetMemoChanged,
         AssetGroupMemoChanged,
+        AssetGroupDetailsUpdated,
         AssetStatesChanged
     }
 

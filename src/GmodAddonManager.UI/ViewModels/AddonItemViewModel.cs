@@ -339,8 +339,9 @@ public sealed class AddonItemViewModel : ViewModelBase, IDisposable
                 return;
             }
 
-            thumbnailBitmap?.Dispose();
+            var previous = thumbnailBitmap;
             SetAndRaise(ref thumbnailBitmap, value);
+            previous?.Dispose();
         }
     }
 
@@ -545,6 +546,9 @@ public sealed class AddonItemViewModel : ViewModelBase, IDisposable
             this.RaisePropertyChanged(nameof(TypeDisplay));
             this.RaisePropertyChanged(nameof(TagsDisplay));
             this.RaisePropertyChanged(nameof(SortValueText));
+            this.RaisePropertyChanged(nameof(FileSizeText));
+            this.RaisePropertyChanged(nameof(LastModifiedText));
+            this.RaisePropertyChanged(nameof(IsGmaFileText));
 
             if (addon.NeedsTitleUpdate || AddonTitleHelper.IsPlaceholderTitle(Title) || IsLoadingTitle(Title))
             {
@@ -970,7 +974,11 @@ public sealed class AddonItemViewModel : ViewModelBase, IDisposable
 
             var workshopService = addonManager.GetSteamWorkshopService();
             var details = await workshopService.GetWorkshopDetailsAsync(AddonId, treatAsHot);
-            
+            if (disposed)
+            {
+                return;
+            }
+
             if (details != null)
             {
                 TimeCreated = GetWorkshopDateUtc(details.TimeCreated);
@@ -1046,7 +1054,8 @@ public sealed class AddonItemViewModel : ViewModelBase, IDisposable
             }
             
             // ファイル（最大20ファイル）
-            var files = directory.GetFiles().OrderBy(f => f.Name).Take(20).ToList();
+            var allFiles = directory.GetFiles();
+            var files = allFiles.OrderBy(f => f.Name).Take(20).ToList();
             foreach (var file in files)
             {
                 node.Children.Add(new FileTreeNode
@@ -1058,7 +1067,7 @@ public sealed class AddonItemViewModel : ViewModelBase, IDisposable
                 });
             }
             
-            if (directory.GetFiles().Length > 20)
+            if (allFiles.Length > 20)
             {
                 node.Children.Add(new FileTreeNode
                 {
@@ -1179,7 +1188,7 @@ public sealed class AddonItemViewModel : ViewModelBase, IDisposable
         }
         catch (Exception ex)
         {
-            // logger.LogError($"Failed to open folder for {AddonId}", ex); // Removed logging
+            SafeFileLogger.TryLogException($"AddonItemViewModel.OpenFolder(AddonId={AddonId})", ex);
         }
     }
 
@@ -1418,19 +1427,17 @@ public sealed class AddonItemViewModel : ViewModelBase, IDisposable
     {
         if (string.IsNullOrWhiteSpace(filter)) return true;
 
-        var lowerFilter = filter.ToLower();
-        
         // タイトルが"Loading..."の場合は、元のアドオンタイトルも検索対象にする
-        bool titleMatches = Title.ToLower().Contains(lowerFilter);
+        bool titleMatches = Title.Contains(filter, StringComparison.OrdinalIgnoreCase);
         if (!titleMatches && addon.Title != null && addon.Title != Title)
         {
-            titleMatches = addon.Title.ToLower().Contains(lowerFilter);
+            titleMatches = addon.Title.Contains(filter, StringComparison.OrdinalIgnoreCase);
         }
-        
+
         return titleMatches ||
-               AddonId.Contains(lowerFilter) ||
-               (addon.Author?.ToLower().Contains(lowerFilter) ?? false) ||
-               (addon.Description?.ToLower().Contains(lowerFilter) ?? false);
+               AddonId.Contains(filter, StringComparison.OrdinalIgnoreCase) ||
+               (addon.Author?.Contains(filter, StringComparison.OrdinalIgnoreCase) ?? false) ||
+               (addon.Description?.Contains(filter, StringComparison.OrdinalIgnoreCase) ?? false);
     }
     
     private void OpenWorkshopPage()
@@ -1487,8 +1494,7 @@ public sealed class AddonItemViewModel : ViewModelBase, IDisposable
         try
         {
             var notesDir = Path.Combine(
-                Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData),
-                "GmodAddonManager",
+                addonManager.GetManagerPath(),
                 "notes"
             );
             
@@ -1512,8 +1518,7 @@ public sealed class AddonItemViewModel : ViewModelBase, IDisposable
         try
         {
             var notesDir = Path.Combine(
-                Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData),
-                "GmodAddonManager",
+                addonManager.GetManagerPath(),
                 "notes"
             );
             

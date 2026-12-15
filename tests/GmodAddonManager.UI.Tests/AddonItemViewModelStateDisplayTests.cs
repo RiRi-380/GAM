@@ -782,13 +782,16 @@ public sealed class AddonItemViewModelStateDisplayTests : IDisposable
         var instancePath = Path.Combine(rootPath, Guid.NewGuid().ToString("N"));
         var workshopPath = Path.Combine(instancePath, "workshop", "content", "4000");
         var appDataPath = Path.Combine(instancePath, "appdata");
+        var gmodInstallPath = Path.Combine(instancePath, "GarrysMod");
         Directory.CreateDirectory(workshopPath);
         Directory.CreateDirectory(appDataPath);
+        Directory.CreateDirectory(Path.Combine(gmodInstallPath, "garrysmod", "cfg"));
 
         var manager = new AddonManager(new AddonManagerOptions
         {
             CustomWorkshopPath = workshopPath,
             CustomAppDataPath = appDataPath,
+            CustomGmodInstallPath = gmodInstallPath,
             DisableMode = DisableMode.Soft,
             DisableCacheScan = true
         });

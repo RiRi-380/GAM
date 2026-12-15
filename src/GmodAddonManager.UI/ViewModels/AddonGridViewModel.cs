@@ -58,6 +58,7 @@ public sealed class AddonGridViewModel : ViewModelBase, IDisposable
     private int addonFilterIndex = 0; // 0=All, 1=Enabled, 2=Disabled/Excluded
     private readonly HashSet<string> currentSubscribedAddonIds = new(StringComparer.Ordinal);
     internal event Action<int>? SubscriptionCountRefreshed;
+    internal event Action? RuntimeStatesRefreshed;
     private DashboardViewModel? dashboardViewModel;
     private bool enableBackgroundTitleUpdates;
     private bool enableBackgroundAddonPreload;
@@ -65,7 +66,9 @@ public sealed class AddonGridViewModel : ViewModelBase, IDisposable
     private int selectedSortModeIndex;
     private AddonSortDirection sortDirection = AddonSortDirection.Descending;
     private int baseFilteredCount;
+    private readonly object backgroundPreloadLock = new object();
     private CancellationTokenSource? backgroundPreloadCts;
+    private readonly object metadataSupplementLock = new object();
     private CancellationTokenSource? metadataSupplementCts;
     private readonly System.Threading.SemaphoreSlim visibleLoadSemaphore = new System.Threading.SemaphoreSlim(3, 3);
     private readonly object visibleRangeLock = new object();
@@ -97,8 +100,7 @@ public sealed class AddonGridViewModel : ViewModelBase, IDisposable
         this.pendingChangeManager = pendingChangeManager;
         this.processWatcher = processWatcher;
         this.sortSettingsPath = sortSettingsPath ?? Path.Combine(
-            Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData),
-            "GmodAddonManager",
+            addonManager.GetManagerPath(),
             "addon-sort.json");
 
         allAddons = new ObservableCollection<AddonItemViewModel>();
@@ -332,7 +334,13 @@ public sealed class AddonGridViewModel : ViewModelBase, IDisposable
 
     private void CancelBackgroundPreload()
     {
-        var cts = Interlocked.Exchange(ref backgroundPreloadCts, null);
+        CancellationTokenSource? cts;
+        lock (backgroundPreloadLock)
+        {
+            cts = backgroundPreloadCts;
+            backgroundPreloadCts = null;
+        }
+
         if (cts != null)
         {
             cts.Cancel();
@@ -342,7 +350,13 @@ public sealed class AddonGridViewModel : ViewModelBase, IDisposable
 
     private void CancelMetadataSupplement()
     {
-        var cts = Interlocked.Exchange(ref metadataSupplementCts, null);
+        CancellationTokenSource? cts;
+        lock (metadataSupplementLock)
+        {
+            cts = metadataSupplementCts;
+            metadataSupplementCts = null;
+        }
+
         if (cts != null)
         {
             cts.Cancel();
@@ -352,20 +366,38 @@ public sealed class AddonGridViewModel : ViewModelBase, IDisposable
 
     private void QueueMetadataSupplement()
     {
-        CancelMetadataSupplement();
-
-        if (AllAddons.Count == 0)
+        if (disposed || AllAddons.Count == 0)
         {
+            CancelMetadataSupplement();
             return;
         }
 
-        var cts = new CancellationTokenSource();
-        metadataSupplementCts = cts;
+        CancellationTokenSource? previous;
+        CancellationToken token;
+        lock (metadataSupplementLock)
+        {
+            if (disposed)
+            {
+                return;
+            }
+
+            previous = metadataSupplementCts;
+            var cts = new CancellationTokenSource();
+            metadataSupplementCts = cts;
+            token = cts.Token;
+        }
+
+        if (previous != null)
+        {
+            previous.Cancel();
+            previous.Dispose();
+        }
+
         _ = Task.Run(async () =>
         {
             try
             {
-                await SupplementWorkshopMetadataAsync(cts.Token);
+                await SupplementWorkshopMetadataAsync(token);
             }
             catch (Exception ex)
             {
@@ -1861,8 +1893,20 @@ public sealed class AddonGridViewModel : ViewModelBase, IDisposable
             var token = CancellationToken.None;
             if (enableBackgroundAddonPreload)
             {
-                backgroundPreloadCts ??= new CancellationTokenSource();
-                token = backgroundPreloadCts.Token;
+                lock (backgroundPreloadLock)
+                {
+                    if (disposed)
+                    {
+                        return;
+                    }
+
+                    backgroundPreloadCts ??= new CancellationTokenSource();
+                    token = backgroundPreloadCts.Token;
+                }
+            }
+            else if (disposed)
+            {
+                return;
             }
             var tasks = visibleAddons
                 .Select(addon => LoadAddonDetailsAndThumbnailAsync(addon, semaphore, shouldLoadDetails, allowRemote: true, token))
@@ -1911,6 +1955,11 @@ public sealed class AddonGridViewModel : ViewModelBase, IDisposable
         var acquired = false;
         try
         {
+            if (disposed || token.IsCancellationRequested)
+            {
+                return;
+            }
+
             await semaphore.WaitAsync(token);
             acquired = true;
         }
@@ -1918,10 +1967,14 @@ public sealed class AddonGridViewModel : ViewModelBase, IDisposable
         {
             return;
         }
+        catch (ObjectDisposedException)
+        {
+            return;
+        }
 
         try
         {
-            if (token.IsCancellationRequested)
+            if (disposed || token.IsCancellationRequested)
             {
                 return;
             }
@@ -1929,7 +1982,7 @@ public sealed class AddonGridViewModel : ViewModelBase, IDisposable
             if (addon.IsThumbnailLoading)
             {
                 await addon.LoadThumbnailAsync(allowRemote, token);
-                if (token.IsCancellationRequested)
+                if (disposed || token.IsCancellationRequested)
                 {
                     return;
                 }
@@ -1943,7 +1996,14 @@ public sealed class AddonGridViewModel : ViewModelBase, IDisposable
         {
             if (acquired)
             {
-                semaphore.Release();
+                try
+                {
+                    semaphore.Release();
+                }
+                catch (ObjectDisposedException)
+                {
+                    // ViewModel was disposed while an in-flight thumbnail task completed.
+                }
             }
         }
     }
@@ -1972,12 +2032,23 @@ public sealed class AddonGridViewModel : ViewModelBase, IDisposable
             
             // 並列で読み込み
             CancellationToken token;
+            CancellationTokenSource? previousRangeCts;
             lock (visibleRangeLock)
             {
-                visibleRangeCts?.Cancel();
-                visibleRangeCts?.Dispose();
+                if (disposed)
+                {
+                    return;
+                }
+
+                previousRangeCts = visibleRangeCts;
                 visibleRangeCts = new CancellationTokenSource();
                 token = visibleRangeCts.Token;
+            }
+
+            if (previousRangeCts != null)
+            {
+                previousRangeCts.Cancel();
+                previousRangeCts.Dispose();
             }
 
             var stopwatch = ScrollPerfLogEnabled ? Stopwatch.StartNew() : null;
@@ -2087,6 +2158,11 @@ public sealed class AddonGridViewModel : ViewModelBase, IDisposable
             // UIスレッドで更新
             await Avalonia.Threading.Dispatcher.UIThread.InvokeAsync(() =>
             {
+                if (disposed)
+                {
+                    return;
+                }
+
                 var config = addonManager.GetConfiguration();
                 foreach (var addon in AllAddons)
                 {
@@ -2103,83 +2179,7 @@ public sealed class AddonGridViewModel : ViewModelBase, IDisposable
         }
         catch (Exception ex)
         {
-#if DEBUG
-            // Failed to update addon titles in background: {ex}
-#endif
-        }
-    }
-
-    private async Task PreloadThumbnailsAsync()
-    {
-        try
-        {
-            // logger?.LogInformation("Starting thumbnail preload"); // Removed logging
-            
-            // 表示されているアドオンから優先的に読み込む
-            var visibleAddons = FilteredAddons.Take(30).ToList();
-            var remainingAddons = AllAddons.Except(visibleAddons).ToList();
-            
-            // 表示中のアドオンのサムネイルを並列で読み込み（最大20つ同時）
-            using var semaphore = new System.Threading.SemaphoreSlim(20, 20);
-            var tasks = new List<Task>();
-            
-            foreach (var addon in visibleAddons)
-            {
-                await semaphore.WaitAsync();
-                tasks.Add(Task.Run(async () =>
-                {
-                    try
-                    {
-                        await addon.LoadThumbnailCommand.Execute();
-                    }
-                    catch (Exception ex)
-                    {
-                        SafeFileLogger.TryLogException("AddonGridViewModel.PreloadThumbnailsAsync.VisibleItem", ex);
-                    }
-                    finally
-                    {
-                        semaphore.Release();
-                    }
-                }));
-            }
-            
-            // 表示中のアドオンの読み込みを待つ
-            await Task.WhenAll(tasks);
-            
-            // 残りのアドオンもバックグラウンドで読み込み
-            _ = Task.Run(async () =>
-            {
-                try
-                {
-                    using var backgroundSemaphore = new System.Threading.SemaphoreSlim(20, 20);
-                    foreach (var addon in remainingAddons)
-                    {
-                        await backgroundSemaphore.WaitAsync();
-                        try
-                        {
-                            await addon.LoadThumbnailCommand.Execute();
-                        }
-                        catch (Exception ex)
-                        {
-                            SafeFileLogger.TryLogException("AddonGridViewModel.PreloadThumbnailsAsync.Item", ex);
-                        }
-                        finally
-                        {
-                            backgroundSemaphore.Release();
-                        }
-                    }
-                }
-                catch (Exception ex)
-                {
-                    SafeFileLogger.TryLogException("AddonGridViewModel.PreloadThumbnailsAsync", ex);
-                }
-            });
-            
-            // logger?.LogInformation("Thumbnail preload started for visible items"); // Removed logging
-        }
-        catch (Exception ex)
-        {
-            SafeFileLogger.TryLogException("AddonGridViewModel.PreloadThumbnailsAsync.Entry", ex);
+            SafeFileLogger.TryLogException("AddonGridViewModel.UpdateAddonTitlesInBackgroundAsync", ex);
         }
     }
     
@@ -2561,7 +2561,7 @@ public sealed class AddonGridViewModel : ViewModelBase, IDisposable
         }
         catch (Exception ex)
         {
-            // logger.LogError("Failed to reload addons", ex); // Removed logging
+            SafeFileLogger.TryLogException("AddonGridViewModel.ReloadAddons", ex);
         }
     }
     
@@ -2584,7 +2584,7 @@ public sealed class AddonGridViewModel : ViewModelBase, IDisposable
         }
         catch (Exception ex)
         {
-            // logger?.LogError("Failed to select all addons", ex); // Removed logging
+            SafeFileLogger.TryLogException("AddonGridViewModel.SelectAll", ex);
         }
     }
     
@@ -2687,6 +2687,7 @@ public sealed class AddonGridViewModel : ViewModelBase, IDisposable
         }
 
         dashboardViewModel?.Refresh(snapshot.Resolved, snapshot.Actual);
+        RuntimeStatesRefreshed?.Invoke();
     }
 
     private static bool ShouldAddRetainedMissingAddon(
@@ -2850,17 +2851,21 @@ public sealed class AddonGridViewModel : ViewModelBase, IDisposable
             option.PropertyChanged -= OnFilterOptionPropertyChanged;
         }
 
-        backgroundPreloadCts?.Cancel();
-        backgroundPreloadCts?.Dispose();
-        backgroundPreloadCts = null;
+        CancelBackgroundPreload();
+        CancelMetadataSupplement();
 
-        metadataSupplementCts?.Cancel();
-        metadataSupplementCts?.Dispose();
-        metadataSupplementCts = null;
+        CancellationTokenSource? rangeCts;
+        lock (visibleRangeLock)
+        {
+            rangeCts = visibleRangeCts;
+            visibleRangeCts = null;
+        }
 
-        visibleRangeCts?.Cancel();
-        visibleRangeCts?.Dispose();
-        visibleRangeCts = null;
+        if (rangeCts != null)
+        {
+            rangeCts.Cancel();
+            rangeCts.Dispose();
+        }
 
         foreach (var addon in allAddons)
         {

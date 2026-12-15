@@ -26,13 +26,16 @@ public sealed class AddonDetailsScrollContractTests : IDisposable
     {
         var workshop = Path.Combine(rootPath, "workshop", "content", "4000");
         var appData = Path.Combine(rootPath, "appdata");
+        var gmodInstall = Path.Combine(rootPath, "GarrysMod");
         Directory.CreateDirectory(workshop);
         Directory.CreateDirectory(appData);
+        Directory.CreateDirectory(Path.Combine(gmodInstall, "garrysmod", "cfg"));
 
         using var manager = new AddonManager(new AddonManagerOptions
         {
             CustomWorkshopPath = workshop,
             CustomAppDataPath = appData,
+            CustomGmodInstallPath = gmodInstall,
             DisableMode = DisableMode.Soft,
             DisableCacheScan = true
         });

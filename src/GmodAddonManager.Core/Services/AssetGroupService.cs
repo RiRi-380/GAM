@@ -984,6 +984,137 @@ namespace GmodAddonManager.Core.Services
             };
         }
 
+        public UndoAction? UpdateGroupDetails(
+            Configuration configuration,
+            string groupId,
+            string name,
+            string? memo,
+            IEnumerable<string>? memberAssetIds,
+            IEnumerable<string>? childGroupIds)
+        {
+            RequireConfiguration(configuration);
+            var group = GetGroup(configuration, groupId);
+            var normalizedName = ValidateUniqueName(
+                configuration,
+                name,
+                exceptGroupId: group.Id);
+            var normalizedMemo = memo ?? string.Empty;
+
+            var desired = ResolveDistinctCustomAssets(configuration, memberAssetIds).ToList();
+            var desiredGroups = ResolveDistinctGroups(configuration, childGroupIds).ToList();
+            var conflicting = desired.FirstOrDefault(asset =>
+                !string.Equals(asset.ParentGroupId, group.Id, StringComparison.Ordinal) &&
+                !string.Equals(
+                    asset.ParentGroupId,
+                    group.ParentGroupId,
+                    StringComparison.Ordinal));
+            if (conflicting != null)
+            {
+                throw new InvalidOperationException(
+                    $"Asset '{conflicting.Name}' already belongs to another Asset Group.");
+            }
+
+            var conflictingGroup = desiredGroups.FirstOrDefault(child =>
+                string.Equals(child.Id, group.Id, StringComparison.Ordinal) ||
+                (!string.Equals(child.ParentGroupId, group.Id, StringComparison.Ordinal) &&
+                 !string.Equals(
+                     child.ParentGroupId,
+                     group.ParentGroupId,
+                     StringComparison.Ordinal)));
+            if (conflictingGroup != null)
+            {
+                throw new InvalidOperationException(
+                    $"Asset Group '{conflictingGroup.Name}' is not a movable sibling or existing child.");
+            }
+
+            foreach (var desiredGroup in desiredGroups)
+            {
+                EnsureCanMoveGroup(configuration, desiredGroup, group);
+            }
+
+            var nameChanged = !string.Equals(group.Name, normalizedName, StringComparison.Ordinal);
+            var memoChanged = !string.Equals(group.Memo, normalizedMemo, StringComparison.Ordinal);
+            var current = GetOrderedChildren(configuration, group.Id).ToList();
+            var currentGroups = GetOrderedChildGroups(configuration, group.Id).ToList();
+            var desiredIds = new HashSet<string>(
+                desired.Select(asset => asset.Id),
+                StringComparer.Ordinal);
+            var desiredGroupIds = new HashSet<string>(
+                desiredGroups.Select(child => child.Id),
+                StringComparer.Ordinal);
+            var currentIds = new HashSet<string>(
+                current.Select(asset => asset.Id),
+                StringComparer.Ordinal);
+            var currentGroupIds = new HashSet<string>(
+                currentGroups.Select(child => child.Id),
+                StringComparer.Ordinal);
+            var membershipChanged =
+                !currentIds.SetEquals(desiredIds) ||
+                !currentGroupIds.SetEquals(desiredGroupIds);
+
+            if (!nameChanged && !memoChanged && !membershipChanged)
+            {
+                return null;
+            }
+
+            if (nameChanged && !memoChanged && !membershipChanged)
+            {
+                return RenameGroup(configuration, group.Id, normalizedName);
+            }
+
+            if (!nameChanged && memoChanged && !membershipChanged)
+            {
+                return SetGroupMemo(configuration, group.Id, normalizedMemo);
+            }
+
+            if (!nameChanged && !memoChanged && membershipChanged)
+            {
+                return SetGroupMembers(
+                    configuration,
+                    group.Id,
+                    memberAssetIds,
+                    childGroupIds);
+            }
+
+            var previousName = group.Name;
+            var previousMemo = group.Memo;
+            UndoAction? membershipUndo = null;
+            if (nameChanged)
+            {
+                group.Name = normalizedName;
+            }
+
+            if (memoChanged)
+            {
+                group.Memo = normalizedMemo;
+            }
+
+            if (membershipChanged)
+            {
+                membershipUndo = SetGroupMembers(
+                    configuration,
+                    group.Id,
+                    memberAssetIds,
+                    childGroupIds);
+            }
+
+            return new UndoAction(
+                UndoActionType.AssetGroupDetailsUpdated,
+                $"Updated Asset Group '{previousName}'")
+            {
+                GroupId = group.Id,
+                GroupName = group.Name,
+                PreviousGroupName = nameChanged ? previousName : null,
+                PreviousMemo = memoChanged ? previousMemo : null,
+                AffectedAssetIds = membershipUndo?.AffectedAssetIds,
+                AffectedGroupIds = membershipUndo?.AffectedGroupIds,
+                PreviousAssetParentGroupIds = membershipUndo?.PreviousAssetParentGroupIds,
+                PreviousAssetSortOrders = membershipUndo?.PreviousAssetSortOrders,
+                PreviousGroupParentGroupIds = membershipUndo?.PreviousGroupParentGroupIds,
+                PreviousAssetGroupSortOrders = membershipUndo?.PreviousAssetGroupSortOrders
+            };
+        }
+
         /// <summary>
         /// Applies the configuration-only inverse of an Asset Group/order action.
         /// The returned mutation supplies an exact in-memory rollback for a later
@@ -1025,6 +1156,8 @@ namespace GmodAddonManager.Core.Services
                 case UndoActionType.AssetMemoChanged:
                 case UndoActionType.AssetGroupMemoChanged:
                     return TryUndoMemo(configuration, action, out mutation);
+                case UndoActionType.AssetGroupDetailsUpdated:
+                    return TryUndoGroupDetails(configuration, action, out mutation);
                 default:
                     return false;
             }
@@ -1759,6 +1892,136 @@ namespace GmodAddonManager.Core.Services
             mutation = new AssetGroupUndoMutation(
                 requiresRuntimeReconcile: false,
                 rollback: () => group.Memo = currentMemo);
+            return true;
+        }
+
+        private static bool TryUndoGroupDetails(
+            Configuration configuration,
+            UndoAction action,
+            out AssetGroupUndoMutation? mutation)
+        {
+            mutation = null;
+            if (string.IsNullOrWhiteSpace(action.GroupId))
+            {
+                return false;
+            }
+
+            var group = configuration.AssetGroups.FirstOrDefault(candidate =>
+                string.Equals(candidate.Id, action.GroupId, StringComparison.Ordinal));
+            if (group == null)
+            {
+                return false;
+            }
+
+            var restoreName = action.PreviousGroupName != null;
+            if (restoreName)
+            {
+                if (string.IsNullOrWhiteSpace(action.PreviousGroupName) ||
+                    action.PreviousGroupName.Length > GamAssetDocumentCodec.MaximumAssetNameLength ||
+                    action.PreviousGroupName.Any(char.IsControl) ||
+                    configuration.Assets.Any(asset => string.Equals(
+                        asset.Name,
+                        action.PreviousGroupName,
+                        StringComparison.OrdinalIgnoreCase)) ||
+                    configuration.AssetGroups.Any(candidate =>
+                        !ReferenceEquals(candidate, group) &&
+                        string.Equals(
+                            candidate.Name,
+                            action.PreviousGroupName,
+                            StringComparison.OrdinalIgnoreCase)))
+                {
+                    return false;
+                }
+            }
+
+            var restoreMemo = action.PreviousMemo != null;
+            var restoreStructure =
+                (action.PreviousAssetParentGroupIds?.Count ?? 0) > 0 ||
+                (action.PreviousGroupParentGroupIds?.Count ?? 0) > 0 ||
+                (action.PreviousAssetSortOrders?.Count ?? 0) > 0 ||
+                (action.PreviousAssetGroupSortOrders?.Count ?? 0) > 0;
+            if (!restoreName && !restoreMemo && !restoreStructure)
+            {
+                return false;
+            }
+
+            Dictionary<string, Asset>? assets = null;
+            Dictionary<string, AssetGroup>? groups = null;
+            if (restoreStructure)
+            {
+                if (!TryResolveAssetsForSnapshot(configuration, action, out assets) ||
+                    !TryResolveGroupsForSnapshot(configuration, action, out groups) ||
+                    !CanRestoreParents(configuration, action.PreviousAssetParentGroupIds) ||
+                    !CanRestoreGroupParents(
+                        configuration,
+                        action.PreviousGroupParentGroupIds))
+                {
+                    return false;
+                }
+            }
+
+            var currentName = group.Name;
+            var currentMemo = group.Memo;
+            Dictionary<string, string?>? currentParents = null;
+            Dictionary<string, int>? currentAssetOrders = null;
+            Dictionary<string, string?>? currentGroupParents = null;
+            Dictionary<string, int>? currentGroupOrders = null;
+            if (restoreStructure)
+            {
+                currentParents = CaptureParents(assets!.Values);
+                currentAssetOrders = CaptureOrders(assets.Values);
+                currentGroupParents = CaptureGroupParents(groups!.Values);
+                currentGroupOrders = groups.ToDictionary(
+                    item => item.Key,
+                    item => item.Value.SortOrder,
+                    StringComparer.Ordinal);
+            }
+
+            if (restoreName)
+            {
+                group.Name = action.PreviousGroupName!;
+            }
+
+            if (restoreMemo)
+            {
+                group.Memo = action.PreviousMemo!;
+            }
+
+            if (restoreStructure)
+            {
+                RestoreAssetStructure(
+                    assets!,
+                    action.PreviousAssetParentGroupIds,
+                    action.PreviousAssetSortOrders);
+                RestoreGroupStructure(
+                    groups!,
+                    action.PreviousGroupParentGroupIds,
+                    action.PreviousAssetGroupSortOrders);
+            }
+
+            mutation = new AssetGroupUndoMutation(
+                requiresRuntimeReconcile: false,
+                rollback: () =>
+                {
+                    if (restoreName)
+                    {
+                        group.Name = currentName;
+                    }
+
+                    if (restoreMemo)
+                    {
+                        group.Memo = currentMemo;
+                    }
+
+                    if (restoreStructure)
+                    {
+                        RestoreAssetStructure(assets!, currentParents, currentAssetOrders);
+                        RestoreGroupStructure(
+                            groups!,
+                            currentGroupParents,
+                            currentGroupOrders);
+                    }
+                });
             return true;
         }
 

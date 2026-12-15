@@ -332,9 +332,11 @@ public sealed class GmodDisabledSystemAssetUiTests : IDisposable
     {
         var workshopPath = Path.Combine(rootPath, "workshop", "content", "4000");
         var appDataPath = Path.Combine(rootPath, "appdata");
+        var gmodInstallPath = Path.Combine(rootPath, "GarrysMod");
         var workshopManifestPath = Path.Combine(rootPath, "appworkshop_4000.acf");
         Directory.CreateDirectory(workshopPath);
         Directory.CreateDirectory(appDataPath);
+        Directory.CreateDirectory(Path.Combine(gmodInstallPath, "garrysmod", "cfg"));
         File.WriteAllText(
             workshopManifestPath,
             """
@@ -361,6 +363,7 @@ public sealed class GmodDisabledSystemAssetUiTests : IDisposable
         {
             CustomWorkshopPath = workshopPath,
             CustomAppDataPath = appDataPath,
+            CustomGmodInstallPath = gmodInstallPath,
             CustomWorkshopCacheFilePaths = [workshopManifestPath],
             DisableMode = DisableMode.Soft,
             DisableCacheScan = true
