@@ -457,67 +457,73 @@ namespace GmodAddonManager.Core.Services
             }
 
             var normalizedName = NormalizeGamAssetName(assetName);
-            if (AssetNameExists(normalizedName))
-            {
-                throw new InvalidOperationException(
-                    $"Asset name already exists: {normalizedName}");
-            }
-
             // Re-validate programmatically constructed previews at the mutation boundary.
             var document = GamAssetDocumentCodec.Deserialize(
                 GamAssetDocumentCodec.Serialize(preview.Document));
-            var rollbackConfiguration = CloneConfiguration(configuration);
-            var asset = CreateImportedAsset(normalizedName, document.State, document.Membership, document.Memo);
-            asset.SortOrder = GetNextRootNormalSortOrder();
-            var snapshot = GetWorkshopSnapshotFromCache();
 
-            string? importedImagePath = null;
-            UndoAction? undoAction = null;
-            GamImportRuntimeImpact impact;
+            await assetStatesGate.WaitAsync();
             try
             {
-                configuration.Assets.Add(asset);
-                AddMissingGamImportMetadata(asset);
-
-                ReconcileImportedSmartAssets(configuration, new[] { asset }, snapshot);
-                impact = CompareGamImportRuntimeImpact(
-                    rollbackConfiguration.Assets, configuration.Assets, snapshot);
-                VerifyGamImportApproval(confirmedImpact, impact);
-
-                var documentImage = document.ImageBytes;
-                if (documentImage != null)
+                RequireNoActiveTrial();
+                if (AssetNameExists(normalizedName))
                 {
-                    importedImagePath = WriteImportedAssetImage(asset, documentImage);
+                    throw new InvalidOperationException(
+                        $"Asset name already exists: {normalizedName}");
                 }
 
-                undoAction = new UndoAction(
-                    UndoActionType.AssetCreated,
-                    $"Imported Asset '{asset.Name}' from .gam")
+                var rollbackConfiguration = CloneConfiguration(configuration);
+                var asset = CreateImportedAsset(normalizedName, document.State, document.Membership, document.Memo);
+                asset.SortOrder = GetNextRootNormalSortOrder();
+                var snapshot = GetWorkshopSnapshotFromCache();
+
+                string? importedImagePath = null;
+                UndoAction undoAction;
+                GamImportRuntimeImpact impact;
+                try
                 {
-                    AssetId = asset.Id,
-                    AssetName = asset.Name
-                };
-                RecordImportUndoScope(undoAction, new[] { asset }, rollbackConfiguration.Assets, snapshot, impact);
+                    configuration.Assets.Add(asset);
+                    AddMissingGamImportMetadata(asset);
+
+                    ReconcileImportedSmartAssets(configuration, new[] { asset }, snapshot);
+                    impact = CompareGamImportRuntimeImpact(
+                        rollbackConfiguration.Assets, configuration.Assets, snapshot);
+                    VerifyGamImportApproval(confirmedImpact, impact);
+
+                    var documentImage = document.ImageBytes;
+                    if (documentImage != null)
+                    {
+                        importedImagePath = WriteImportedAssetImage(asset, documentImage);
+                    }
+
+                    undoAction = new UndoAction(
+                        UndoActionType.AssetCreated,
+                        $"Imported Asset '{asset.Name}' from .gam")
+                    {
+                        AssetId = asset.Id,
+                        AssetName = asset.Name
+                    };
+                    RecordImportUndoScope(undoAction, new[] { asset }, rollbackConfiguration.Assets, snapshot, impact);
+                    await SaveConfigurationImmediatelyAsync();
+                }
+                catch
+                {
+                    RestoreConfigurationSafely(rollbackConfiguration, nameof(ImportGamAssetAsync));
+                    TryDeleteImportedAssetImage(importedImagePath);
+                    throw;
+                }
+
                 undoManager.RecordAction(undoAction);
-                await SaveConfigurationImmediatelyAsync();
-            }
-            catch
-            {
-                RestoreConfigurationInPlace(configuration, rollbackConfiguration);
-                if (undoAction != null)
+                var runtimeApplySkipped = !await ApplyGamImportRuntimeImpactAsync(impact);
+                if (runtimeApplySkipped)
                 {
-                    undoManager.RemoveAction(undoAction);
+                    undoAction.AffectedAddonIds!.Clear();
                 }
-                TryDeleteImportedAssetImage(importedImagePath);
-                throw;
+                return (asset, runtimeApplySkipped);
             }
-
-            var runtimeApplySkipped = !await ApplyGamImportRuntimeImpactAsync(impact);
-            if (runtimeApplySkipped)
+            finally
             {
-                undoAction.AffectedAddonIds!.Clear();
+                assetStatesGate.Release();
             }
-            return (asset, runtimeApplySkipped);
         }
 
         public Task<GamAssetImportResult> ImportGamFileAsync(
@@ -565,7 +571,11 @@ namespace GmodAddonManager.Core.Services
             var bundle = await Task.Run(() =>
                 GamAssetBundleCodec.ValidateAndNormalize(sourceBundle));
 
-            var rollbackConfiguration = CloneConfiguration(configuration);
+            await assetStatesGate.WaitAsync();
+            try
+            {
+                RequireNoActiveTrial();
+                var rollbackConfiguration = CloneConfiguration(configuration);
             var usedNames = new HashSet<string>(
                 configuration.Assets.Select(asset => asset.Name)
                     .Concat(configuration.AssetGroups.Select(group => group.Name)),
@@ -699,16 +709,11 @@ namespace GmodAddonManager.Core.Services
                             : null
                 };
                 RecordImportUndoScope(undoAction, importedAssets, rollbackConfiguration.Assets, snapshot, impact);
-                undoManager.RecordAction(undoAction);
                 await SaveConfigurationImmediatelyAsync();
             }
             catch
             {
-                RestoreConfigurationInPlace(configuration, rollbackConfiguration);
-                if (undoAction != null)
-                {
-                    undoManager.RemoveAction(undoAction);
-                }
+                RestoreConfigurationSafely(rollbackConfiguration, nameof(ImportGamBundleAsync));
                 foreach (var imagePath in importedImagePaths)
                 {
                     TryDeleteImportedAssetImage(imagePath);
@@ -716,6 +721,7 @@ namespace GmodAddonManager.Core.Services
                 throw;
             }
 
+            undoManager.RecordAction(undoAction);
             var runtimeApplySkipped = !await ApplyGamImportRuntimeImpactAsync(impact);
             if (runtimeApplySkipped)
             {
@@ -727,6 +733,11 @@ namespace GmodAddonManager.Core.Services
                 importedGroups,
                 isBundle: true,
                 runtimeApplySkipped: runtimeApplySkipped);
+            }
+            finally
+            {
+                assetStatesGate.Release();
+            }
         }
 
         private static void AssignImportedBundleEntry(

@@ -80,7 +80,7 @@ namespace GmodAddonManager.Core.Services
         private readonly AsyncLocal<int> bulkStateUpdateDepth = new AsyncLocal<int>();
         private readonly int _maxParallelAddonStateUpdates;
         // Lock ordering invariant (outer -> inner; never acquire in reverse order):
-        //   1. assetStatesGate (batch/group/switch-set/undo/trial admission)
+        //   1. assetStatesGate (all asset/group/batch/switch-set/import/scan/reset/undo/trial config mutations)
         //   2. _runtimeReconcileGate (runtime observation, journaled apply, trial transitions)
         //   3. _configurationSaveGate (config.json serialization & atomic replace)
         //   4. configurationPathMutex (cross-process config/trial file lock)

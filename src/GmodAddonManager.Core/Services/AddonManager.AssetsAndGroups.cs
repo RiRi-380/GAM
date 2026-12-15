@@ -22,16 +22,24 @@ namespace GmodAddonManager.Core.Services
         public void CreateAsset(string name)
         {
             name = NormalizeGamAssetName(name);
-            if (AssetNameExists(name))
+            assetStatesGate.Wait();
+            try
             {
-                throw new InvalidOperationException($"Asset name already exists: {name}");
-            }
+                if (AssetNameExists(name))
+                {
+                    throw new InvalidOperationException($"Asset name already exists: {name}");
+                }
 
-            errorHandler.HandleInfo($"CreateAsset: Creating asset with name: {name}", "CreateAsset");
-            var asset = new Asset(name);
-            var undoAction = assetGroupService.AddNewAsset(configuration, asset);
-            errorHandler.HandleInfo($"CreateAsset: Asset created with ID: {asset.Id}, Total assets: {configuration.Assets.Count}", "CreateAsset");
-            undoManager.RecordAction(undoAction);
+                errorHandler.HandleInfo($"CreateAsset: Creating asset with name: {name}", "CreateAsset");
+                var asset = new Asset(name);
+                var undoAction = assetGroupService.AddNewAsset(configuration, asset);
+                errorHandler.HandleInfo($"CreateAsset: Asset created with ID: {asset.Id}, Total assets: {configuration.Assets.Count}", "CreateAsset");
+                undoManager.RecordAction(undoAction);
+            }
+            finally
+            {
+                assetStatesGate.Release();
+            }
         }
 
         public async Task<Asset> CreateAssetAsync(string name)
@@ -86,12 +94,6 @@ namespace GmodAddonManager.Core.Services
         {
             RequireNoActiveTrial();
             var normalizedName = NormalizeGamAssetName(name);
-            if (AssetNameExists(normalizedName))
-            {
-                throw new InvalidOperationException(
-                    $"Asset name already exists: {normalizedName}");
-            }
-
             if (!AddonClassificationService.TryNormalizeRule(
                     rule,
                     out var normalizedRule,
@@ -100,39 +102,56 @@ namespace GmodAddonManager.Core.Services
                 throw new ArgumentException(ruleError, nameof(rule));
             }
 
-            var asset = new Asset(normalizedName)
-            {
-                MembershipRule = normalizedRule,
-                SmartAutomationState = new SmartAssetAutomationState
-                {
-                    SchemaVersion = SmartAssetAutomationState.CurrentSchemaVersion,
-                    Status = SmartAssetAutomationStatus.Active
-                }
-            };
-            var undoAction = assetGroupService.AddNewAsset(configuration, asset);
-            undoAction.Description = $"Smart Asset '{normalizedName}' created";
-            undoManager.RecordAction(undoAction);
-
+            Asset asset;
             SmartAssetReconciliationResult? reconciliation = null;
             SteamWorkshopSnapshot snapshot;
+            await assetStatesGate.WaitAsync();
             try
             {
-                snapshot = GetWorkshopSnapshotFromCache();
-                if (snapshot.IsAuthoritative)
+                RequireNoActiveTrial();
+                if (AssetNameExists(normalizedName))
                 {
-                    RefreshClassificationMetadataForIds(snapshot.SubscribedIds);
-                    reconciliation = smartAssetReconciliationService.Reconcile(
-                        configuration,
-                        snapshot.SubscribedIds);
+                    throw new InvalidOperationException(
+                        $"Asset name already exists: {normalizedName}");
                 }
 
-                await SaveConfigurationImmediatelyAsync();
+                var rollback = CloneConfiguration(configuration);
+                asset = new Asset(normalizedName)
+                {
+                    MembershipRule = normalizedRule,
+                    SmartAutomationState = new SmartAssetAutomationState
+                    {
+                        SchemaVersion = SmartAssetAutomationState.CurrentSchemaVersion,
+                        Status = SmartAssetAutomationStatus.Active
+                    }
+                };
+                UndoAction undoAction;
+                try
+                {
+                    undoAction = assetGroupService.AddNewAsset(configuration, asset);
+                    undoAction.Description = $"Smart Asset '{normalizedName}' created";
+                    snapshot = GetWorkshopSnapshotFromCache();
+                    if (snapshot.IsAuthoritative)
+                    {
+                        RefreshClassificationMetadataForIds(snapshot.SubscribedIds);
+                        reconciliation = smartAssetReconciliationService.Reconcile(
+                            configuration,
+                            snapshot.SubscribedIds);
+                    }
+
+                    await SaveConfigurationImmediatelyAsync();
+                }
+                catch
+                {
+                    RestoreConfigurationSafely(rollback, nameof(CreateSmartAssetAsync));
+                    throw;
+                }
+
+                undoManager.RecordAction(undoAction);
             }
-            catch
+            finally
             {
-                configuration.Assets.Remove(asset);
-                undoManager.RemoveAction(undoAction);
-                throw;
+                assetStatesGate.Release();
             }
 
             await ApplySavedSmartChangesAsync(snapshot, reconciliation, nameof(CreateSmartAssetAsync));
@@ -141,20 +160,39 @@ namespace GmodAddonManager.Core.Services
 
         public async Task<SmartAssetReconciliationResult> ReconcileSmartAssetsAsync()
         {
-            var snapshot = GetWorkshopSnapshotFromCache();
-            if (!snapshot.IsAuthoritative)
+            SteamWorkshopSnapshot snapshot;
+            SmartAssetReconciliationResult result;
+            await assetStatesGate.WaitAsync();
+            try
             {
-                return SmartAssetReconciliationResult.NotAuthoritative();
-            }
+                snapshot = GetWorkshopSnapshotFromCache();
+                if (!snapshot.IsAuthoritative)
+                {
+                    return SmartAssetReconciliationResult.NotAuthoritative();
+                }
 
-            var metadataChanged = RefreshClassificationMetadataForIds(
-                snapshot.SubscribedIds);
-            var result = smartAssetReconciliationService.Reconcile(
-                configuration,
-                snapshot.SubscribedIds);
-            if (metadataChanged || result.ConfigurationChanged)
+                var rollback = CloneConfiguration(configuration);
+                try
+                {
+                    var metadataChanged = RefreshClassificationMetadataForIds(
+                        snapshot.SubscribedIds);
+                    result = smartAssetReconciliationService.Reconcile(
+                        configuration,
+                        snapshot.SubscribedIds);
+                    if (metadataChanged || result.ConfigurationChanged)
+                    {
+                        await SaveConfigurationImmediatelyAsync();
+                    }
+                }
+                catch
+                {
+                    RestoreConfigurationSafely(rollback, nameof(ReconcileSmartAssetsAsync));
+                    throw;
+                }
+            }
+            finally
             {
-                await SaveConfigurationImmediatelyAsync();
+                assetStatesGate.Release();
             }
 
             await ApplySavedSmartChangesAsync(snapshot, result, nameof(ReconcileSmartAssetsAsync));
@@ -266,16 +304,14 @@ namespace GmodAddonManager.Core.Services
                 }
                 catch
                 {
-                    RestoreConfigurationInPlace(configuration, rollback);
+                    RestoreConfigurationSafely(rollback, "Asset creation inside an Asset Group");
                     throw;
                 }
 
                 await CommitAssetGroupMutationAsync(
                     undoAction,
                     rollback,
-                    requiresRuntimeReconcile: false,
-                    "Asset creation inside an Asset Group",
-                    useScopedUndoRollback: reconciliation == null);
+                    "Asset creation inside an Asset Group");
             }
             finally
             {
@@ -435,6 +471,7 @@ namespace GmodAddonManager.Core.Services
             }
 
             await assetStatesGate.WaitAsync();
+            var gateHeld = true;
             try
             {
                 RequireNoActiveTrial();
@@ -455,22 +492,37 @@ namespace GmodAddonManager.Core.Services
                 }
                 catch
                 {
-                    RestoreConfigurationInPlace(configuration, rollback);
+                    RestoreConfigurationSafely(
+                        rollback,
+                        deleteMode == AssetGroupDeleteMode.DeleteAssets
+                            ? "Asset Group and contained Asset deletion"
+                            : "Asset Group deletion");
                     throw;
                 }
 
+                var operationName = deleteMode == AssetGroupDeleteMode.DeleteAssets
+                    ? "Asset Group and contained Asset deletion"
+                    : "Asset Group deletion";
+                var requiresRuntimeReconcile = undoAction.DeletedAssets?.Count > 0;
                 await CommitAssetGroupMutationAsync(
                     undoAction,
                     rollback,
-                    requiresRuntimeReconcile: undoAction.DeletedAssets?.Count > 0,
-                    deleteMode == AssetGroupDeleteMode.DeleteAssets
-                        ? "Asset Group and contained Asset deletion"
-                        : "Asset Group deletion");
+                    operationName);
+                assetStatesGate.Release();
+                gateHeld = false;
+
+                if (requiresRuntimeReconcile)
+                {
+                    await ReconcileRuntimeAfterMutationAsync(operationName);
+                }
                 return true;
             }
             finally
             {
-                assetStatesGate.Release();
+                if (gateHeld)
+                {
+                    assetStatesGate.Release();
+                }
             }
         }
 
@@ -496,40 +548,43 @@ namespace GmodAddonManager.Core.Services
             bool requiresRuntimeReconcile,
             string operationName)
         {
+            UndoAction? undoAction;
             await assetStatesGate.WaitAsync();
             try
             {
                 var rollback = CloneConfiguration(configuration);
-                UndoAction? undoAction;
                 try
                 {
                     undoAction = mutate();
                 }
                 catch
                 {
-                    RestoreConfigurationInPlace(configuration, rollback);
+                    RestoreConfigurationSafely(rollback, operationName);
                     throw;
                 }
 
                 await CommitAssetGroupMutationAsync(
                     undoAction,
                     rollback,
-                    requiresRuntimeReconcile,
                     operationName);
-                return undoAction != null;
             }
             finally
             {
                 assetStatesGate.Release();
             }
+
+            if (undoAction != null && requiresRuntimeReconcile)
+            {
+                await ReconcileRuntimeAfterMutationAsync(operationName);
+            }
+
+            return undoAction != null;
         }
 
         private async Task CommitAssetGroupMutationAsync(
             UndoAction? undoAction,
             Configuration rollback,
-            bool requiresRuntimeReconcile,
-            string operationName,
-            bool useScopedUndoRollback = true)
+            string operationName)
         {
             if (undoAction == null)
             {
@@ -542,21 +597,15 @@ namespace GmodAddonManager.Core.Services
             }
             catch
             {
-                if (!useScopedUndoRollback ||
-                    !assetGroupService.TryUndo(configuration, undoAction, out _))
-                {
-                    RestoreConfigurationInPlace(configuration, rollback);
-                }
+                RestoreConfigurationSafely(rollback, operationName);
                 throw;
             }
 
             undoManager.RecordAction(undoAction);
+        }
 
-            if (!requiresRuntimeReconcile)
-            {
-                return;
-            }
-
+        private async Task ReconcileRuntimeAfterMutationAsync(string operationName)
+        {
             try
             {
                 await UpdateAddonStatesAsync();
@@ -568,6 +617,20 @@ namespace GmodAddonManager.Core.Services
                     ex,
                     $"{operationName} was saved; runtime reconciliation was queued",
                     ErrorSeverity.Warning);
+            }
+        }
+
+        private void RestoreConfigurationSafely(Configuration rollback, string operationName)
+        {
+            try
+            {
+                RestoreConfigurationInPlace(configuration, rollback);
+            }
+            catch (Exception rollbackEx)
+            {
+                errorHandler.HandleWarning(
+                    $"Failed to restore in-memory configuration after {operationName} error: {rollbackEx.Message}",
+                    operationName);
             }
         }
 

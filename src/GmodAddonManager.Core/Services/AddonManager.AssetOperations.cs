@@ -26,20 +26,28 @@ namespace GmodAddonManager.Core.Services
                 return;
             }
 
-            var asset = configuration.Assets.FirstOrDefault(a => a.Id == assetId && !a.IsSystem);
-            if (asset != null)
+            assetStatesGate.Wait();
+            try
             {
-                // Undo記録
-                undoManager.RecordAction(new UndoAction(UndoActionType.AssetDeleted, $"Asset '{asset.Name}' deleted")
+                var asset = configuration.Assets.FirstOrDefault(a => a.Id == assetId && !a.IsSystem);
+                if (asset != null)
                 {
-                    AssetId = assetId,
-                    AssetName = asset.Name,
-                    DeletedAsset = asset,
-                    AffectedAddonIds = new List<string>(asset.Addons),
-                    PreviousAddonStates = new Dictionary<string, AddonState>(asset.AddonStates)
-                });
+                    // Undo記録
+                    undoManager.RecordAction(new UndoAction(UndoActionType.AssetDeleted, $"Asset '{asset.Name}' deleted")
+                    {
+                        AssetId = assetId,
+                        AssetName = asset.Name,
+                        DeletedAsset = asset,
+                        AffectedAddonIds = new List<string>(asset.Addons),
+                        PreviousAddonStates = new Dictionary<string, AddonState>(asset.AddonStates)
+                    });
 
-                configuration.Assets.Remove(asset);
+                    configuration.Assets.Remove(asset);
+                }
+            }
+            finally
+            {
+                assetStatesGate.Release();
             }
         }
 
@@ -88,25 +96,25 @@ namespace GmodAddonManager.Core.Services
                 }
 
                 undoManager.RecordAction(undoAction);
-
-                try
-                {
-                    await UpdateAddonStatesAsync();
-                }
-                catch (Exception ex)
-                {
-                    QueueRuntimeApplyOrRemember("DeleteAssetAsync");
-                    errorHandler.HandleError(
-                        ex,
-                        "Asset deletion was saved; runtime reconciliation was queued",
-                        ErrorSeverity.Warning);
-                }
-                return true;
             }
             finally
             {
                 assetStatesGate.Release();
             }
+
+            try
+            {
+                await UpdateAddonStatesAsync();
+            }
+            catch (Exception ex)
+            {
+                QueueRuntimeApplyOrRemember("DeleteAssetAsync");
+                errorHandler.HandleError(
+                    ex,
+                    "Asset deletion was saved; runtime reconciliation was queued",
+                    ErrorSeverity.Warning);
+            }
+            return true;
         }
 
         public Task SetAllOffAsync() => TrySetAllOffAsync(expected: null);
@@ -114,32 +122,40 @@ namespace GmodAddonManager.Core.Services
         public async Task<AssetVersion> CreateAssetVersionAsync(string assetId, string? note = null)
         {
             ThrowIfProtectedSystemAsset(assetId);
-            var asset = configuration.Assets.FirstOrDefault(a => a.Id == assetId && !a.IsSystem);
-            if (asset == null)
-            {
-                throw new InvalidOperationException($"Custom asset not found: {assetId}");
-            }
-
-            ThrowIfSmartAssetMembershipOwned(asset);
-
-            var previousCurrentVersion = asset.CurrentVersion;
-            var previousHighestVersion = asset.HighestIssuedVersion;
-            var snapshot = assetVersionService.CreateSnapshot(asset, note);
+            await assetStatesGate.WaitAsync();
             try
             {
-                await SaveConfigurationImmediatelyAsync();
-            }
-            catch
-            {
-                asset.VersionHistory.Remove(snapshot);
-                asset.CurrentVersion = previousCurrentVersion;
-                if (asset.HighestIssuedVersion == snapshot.Version)
+                var asset = configuration.Assets.FirstOrDefault(a => a.Id == assetId && !a.IsSystem);
+                if (asset == null)
                 {
-                    asset.HighestIssuedVersion = previousHighestVersion;
+                    throw new InvalidOperationException($"Custom asset not found: {assetId}");
                 }
-                throw;
+
+                ThrowIfSmartAssetMembershipOwned(asset);
+
+                var previousCurrentVersion = asset.CurrentVersion;
+                var previousHighestVersion = asset.HighestIssuedVersion;
+                var snapshot = assetVersionService.CreateSnapshot(asset, note);
+                try
+                {
+                    await SaveConfigurationImmediatelyAsync();
+                }
+                catch
+                {
+                    asset.VersionHistory.Remove(snapshot);
+                    asset.CurrentVersion = previousCurrentVersion;
+                    if (asset.HighestIssuedVersion == snapshot.Version)
+                    {
+                        asset.HighestIssuedVersion = previousHighestVersion;
+                    }
+                    throw;
+                }
+                return snapshot;
             }
-            return snapshot;
+            finally
+            {
+                assetStatesGate.Release();
+            }
         }
 
         public async Task<bool> RestoreAssetVersionAsync(string assetId, int version)
@@ -150,42 +166,51 @@ namespace GmodAddonManager.Core.Services
                 return false;
             }
 
-            var asset = configuration.Assets.FirstOrDefault(a => a.Id == assetId && !a.IsSystem);
-            if (asset == null)
-            {
-                return false;
-            }
-
-            ThrowIfSmartAssetMembershipOwned(asset);
-
-            var previousMembership = asset.Addons.ToList();
-            var previousCurrentVersion = asset.CurrentVersion;
-            if (!assetVersionService.RestoreSnapshot(asset, version))
-            {
-                return false;
-            }
-
-            var undoAction = new UndoAction(
-                UndoActionType.AssetVersionRestored,
-                $"Restored version {version} of asset '{asset.Name}'")
-            {
-                AssetId = asset.Id,
-                AssetName = asset.Name,
-                PreviousMembership = previousMembership,
-                PreviousCurrentVersion = previousCurrentVersion
-            };
-            undoManager.RecordAction(undoAction);
-
+            await assetStatesGate.WaitAsync();
             try
             {
-                await SaveConfigurationImmediatelyAsync();
+                RequireNoActiveTrial();
+                var asset = configuration.Assets.FirstOrDefault(a => a.Id == assetId && !a.IsSystem);
+                if (asset == null)
+                {
+                    return false;
+                }
+
+                ThrowIfSmartAssetMembershipOwned(asset);
+
+                var previousMembership = asset.Addons.ToList();
+                var previousCurrentVersion = asset.CurrentVersion;
+                if (!assetVersionService.RestoreSnapshot(asset, version))
+                {
+                    return false;
+                }
+
+                var undoAction = new UndoAction(
+                    UndoActionType.AssetVersionRestored,
+                    $"Restored version {version} of asset '{asset.Name}'")
+                {
+                    AssetId = asset.Id,
+                    AssetName = asset.Name,
+                    PreviousMembership = previousMembership,
+                    PreviousCurrentVersion = previousCurrentVersion
+                };
+
+                try
+                {
+                    await SaveConfigurationImmediatelyAsync();
+                }
+                catch
+                {
+                    asset.Addons = previousMembership;
+                    asset.CurrentVersion = previousCurrentVersion;
+                    throw;
+                }
+
+                undoManager.RecordAction(undoAction);
             }
-            catch
+            finally
             {
-                asset.Addons = previousMembership;
-                asset.CurrentVersion = previousCurrentVersion;
-                undoManager.RemoveAction(undoAction);
-                throw;
+                assetStatesGate.Release();
             }
 
             try
@@ -210,36 +235,44 @@ namespace GmodAddonManager.Core.Services
                 return false;
             }
 
-            var asset = configuration.Assets.FirstOrDefault(a => a.Id == assetId && !a.IsSystem);
-            var snapshot = asset?.VersionHistory
-                .FirstOrDefault(item => item.Version == version);
-            if (asset == null || snapshot == null)
-            {
-                return false;
-            }
-
-            ThrowIfSmartAssetMembershipOwned(asset);
-
-            var snapshotIndex = asset.VersionHistory.IndexOf(snapshot);
-            var previousCurrentVersion = asset.CurrentVersion;
-            if (!assetVersionService.DeleteSnapshot(asset, version))
-            {
-                return false;
-            }
-
+            await assetStatesGate.WaitAsync();
             try
             {
-                await SaveConfigurationImmediatelyAsync();
+                var asset = configuration.Assets.FirstOrDefault(a => a.Id == assetId && !a.IsSystem);
+                var snapshot = asset?.VersionHistory
+                    .FirstOrDefault(item => item.Version == version);
+                if (asset == null || snapshot == null)
+                {
+                    return false;
+                }
+
+                ThrowIfSmartAssetMembershipOwned(asset);
+
+                var snapshotIndex = asset.VersionHistory.IndexOf(snapshot);
+                var previousCurrentVersion = asset.CurrentVersion;
+                if (!assetVersionService.DeleteSnapshot(asset, version))
+                {
+                    return false;
+                }
+
+                try
+                {
+                    await SaveConfigurationImmediatelyAsync();
+                }
+                catch
+                {
+                    asset.VersionHistory.Insert(
+                        Math.Min(snapshotIndex, asset.VersionHistory.Count),
+                        snapshot);
+                    asset.CurrentVersion = previousCurrentVersion;
+                    throw;
+                }
+                return true;
             }
-            catch
+            finally
             {
-                asset.VersionHistory.Insert(
-                    Math.Min(snapshotIndex, asset.VersionHistory.Count),
-                    snapshot);
-                asset.CurrentVersion = previousCurrentVersion;
-                throw;
+                assetStatesGate.Release();
             }
-            return true;
         }
 
         public async Task<int> ClearAssetVersionHistoryAsync(string assetId)
@@ -249,31 +282,39 @@ namespace GmodAddonManager.Core.Services
                 return 0;
             }
 
-            var asset = configuration.Assets.FirstOrDefault(a => a.Id == assetId && !a.IsSystem);
-            if (asset == null)
+            await assetStatesGate.WaitAsync();
+            try
             {
-                return 0;
+                var asset = configuration.Assets.FirstOrDefault(a => a.Id == assetId && !a.IsSystem);
+                if (asset == null)
+                {
+                    return 0;
+                }
+
+                ThrowIfSmartAssetMembershipOwned(asset);
+
+                var previousHistory = asset.VersionHistory.ToList();
+                var previousCurrentVersion = asset.CurrentVersion;
+                var removed = assetVersionService.ClearHistory(asset);
+                if (removed > 0)
+                {
+                    try
+                    {
+                        await SaveConfigurationImmediatelyAsync();
+                    }
+                    catch
+                    {
+                        asset.VersionHistory = previousHistory;
+                        asset.CurrentVersion = previousCurrentVersion;
+                        throw;
+                    }
+                }
+                return removed;
             }
-
-            ThrowIfSmartAssetMembershipOwned(asset);
-
-            var previousHistory = asset.VersionHistory.ToList();
-            var previousCurrentVersion = asset.CurrentVersion;
-            var removed = assetVersionService.ClearHistory(asset);
-            if (removed > 0)
+            finally
             {
-                try
-                {
-                    await SaveConfigurationImmediatelyAsync();
-                }
-                catch
-                {
-                    asset.VersionHistory = previousHistory;
-                    asset.CurrentVersion = previousCurrentVersion;
-                    throw;
-                }
+                assetStatesGate.Release();
             }
-            return removed;
         }
 
         public bool AssetVersionHasMembershipChanges(string assetId, int version)
@@ -294,121 +335,141 @@ namespace GmodAddonManager.Core.Services
                 return;
             }
 
-            var asset = configuration.Assets.FirstOrDefault(a => a.Id == assetId);
-            if (asset != null)
+            string? addedAddonId = null;
+            string? operationId = null;
+            string? beforeHash = null;
+            Stopwatch? stopwatch = null;
+
+            assetStatesGate.Wait();
+            try
             {
-                ThrowIfSmartAssetMembershipOwned(asset);
+                RequireNoActiveTrial();
+                var asset = configuration.Assets.FirstOrDefault(a => a.Id == assetId);
+                if (asset != null)
+                {
+                    ThrowIfSmartAssetMembershipOwned(asset);
+                }
+                var normalizedAddonId = addonId?.Trim();
+                if (asset != null &&
+                    !asset.ContainsAllAddons() &&
+                    !string.IsNullOrWhiteSpace(normalizedAddonId) &&
+                    !asset.Addons.Contains(normalizedAddonId))
+                {
+                    addedAddonId = normalizedAddonId;
+                    operationId = eventLogger.NewOperationId();
+                    var beforeSnapshot = CaptureState();
+                    beforeHash = ComputeStateHash(beforeSnapshot);
+                    stopwatch = Stopwatch.StartNew();
+
+                    // Undo記録
+                    var addonInfo = configuration.AddonMetadata.ContainsKey(addedAddonId)
+                        ? configuration.AddonMetadata[addedAddonId]
+                        : null;
+                    var addonName = addonInfo?.Title ?? addedAddonId;
+
+                    undoManager.RecordAction(new UndoAction(
+                        UndoActionType.AddonAddedToAsset,
+                        $"Added '{addonName}' to asset '{asset.Name}'")
+                    {
+                        AssetId = assetId,
+                        AssetName = asset.Name,
+                        AddonId = addedAddonId,
+                        AddonName = addonName,
+                        AffectedAddonIds = new List<string> { addedAddonId },
+                        AddonState = state
+                    });
+
+                    // Initialize WorkshopIconResolver
+                    if (assetId == "junction-system-asset")
+                    {
+                        // Initialize WorkshopIconResolver
+                        var sourceAssets = new List<string>();
+                        foreach (var sourceAsset in configuration.Assets)
+                        {
+                            if (sourceAsset.Id != "junction-system-asset" &&
+                                (sourceAsset.Addons.Contains(addedAddonId) || sourceAsset.ContainsAllAddons()))
+                            {
+                                sourceAssets.Add(sourceAsset.Id);
+                            }
+                        }
+
+                        if (sourceAssets.Count > 0)
+                        {
+                            configuration.JunctionHistory[addedAddonId] = sourceAssets;
+                        }
+
+                        // Initialize WorkshopIconResolver
+                        foreach (var otherAsset in configuration.Assets)
+                        {
+                            if (otherAsset.Id != "junction-system-asset")
+                            {
+                                if (otherAsset.ContainsAllAddons())
+                                {
+                                    // Initialize WorkshopIconResolver
+                                    otherAsset.AddonStates[addedAddonId] = AddonState.Excluded;
+                                }
+                                else
+                                {
+                                    otherAsset.RemoveAddon(addedAddonId);
+                                }
+                            }
+                        }
+                    }
+
+                    asset.AddAddon(addedAddonId, state);
+                }
             }
-            var normalizedAddonId = addonId?.Trim();
-            if (asset != null &&
-                !asset.ContainsAllAddons() &&
-                !string.IsNullOrWhiteSpace(normalizedAddonId) &&
-                !asset.Addons.Contains(normalizedAddonId))
+            finally
             {
-                addonId = normalizedAddonId;
-                var operationId = eventLogger.NewOperationId();
-                var beforeSnapshot = CaptureState();
-                var beforeHash = ComputeStateHash(beforeSnapshot);
-                var stopwatch = Stopwatch.StartNew();
+                assetStatesGate.Release();
+            }
 
-                // Undo記録
-                var addonInfo = configuration.AddonMetadata.ContainsKey(addonId)
-                    ? configuration.AddonMetadata[addonId]
-                    : null;
-                var addonName = addonInfo?.Title ?? addonId;
-                
-                undoManager.RecordAction(new UndoAction(
-                    UndoActionType.AddonAddedToAsset,
-                    $"Added '{addonName}' to asset '{asset.Name}'")
-                {
-                    AssetId = assetId,
-                    AssetName = asset.Name,
-                    AddonId = addonId,
-                    AddonName = addonName,
-                    AffectedAddonIds = new List<string> { addonId },
-                    AddonState = state
-                });
-                
-                // Initialize WorkshopIconResolver
-                if (assetId == "junction-system-asset")
-                {
-                    // Initialize WorkshopIconResolver
-                    var sourceAssets = new List<string>();
-                    foreach (var sourceAsset in configuration.Assets)
-                    {
-                        if (sourceAsset.Id != "junction-system-asset" && 
-                            (sourceAsset.Addons.Contains(addonId) || sourceAsset.ContainsAllAddons()))
-                        {
-                            sourceAssets.Add(sourceAsset.Id);
-                        }
-                    }
-                    
-                    if (sourceAssets.Count > 0)
-                    {
-                        configuration.JunctionHistory[addonId] = sourceAssets;
-                    }
-                    
-                    // Initialize WorkshopIconResolver
-                    foreach (var otherAsset in configuration.Assets)
-                    {
-                        if (otherAsset.Id != "junction-system-asset")
-                        {
-                            if (otherAsset.ContainsAllAddons())
-                            {
-                                // Initialize WorkshopIconResolver
-                                otherAsset.AddonStates[addonId] = AddonState.Excluded;
-                            }
-                            else
-                            {
-                                otherAsset.RemoveAddon(addonId);
-                            }
-                        }
-                    }
-                }
-                
-                try
-                {
-                    asset.AddAddon(addonId, state);
-                    UpdateAddonStates();
+            if (addedAddonId == null)
+            {
+                return;
+            }
 
-                    stopwatch.Stop();
-                    var afterSnapshot = CaptureState();
-                    var afterHash = ComputeStateHash(afterSnapshot);
+            try
+            {
+                UpdateAddonStates();
 
-                    LogExperimentEvent(
-                        "AssetAddAddon",
-                        eventScope: "user",
-                        targetId: addonId,
-                        result: "success",
-                        durationMs: stopwatch.ElapsedMilliseconds,
-                        beforeHash: beforeHash,
-                        afterHash: afterHash,
-                        operationId: operationId,
-                        assetId: assetId);
-                }
-                catch (Exception ex)
-                {
-                    stopwatch.Stop();
-                    var afterSnapshot = CaptureState();
-                    var afterHash = ComputeStateHash(afterSnapshot);
-                    var errorCode = FindStrictLinkModeException(ex) != null
-                        ? "strict_link_copy_blocked"
-                        : "asset_add_failed";
+                stopwatch!.Stop();
+                var afterSnapshot = CaptureState();
+                var afterHash = ComputeStateHash(afterSnapshot);
 
-                    LogExperimentEvent(
-                        "AssetAddAddon",
-                        eventScope: "user",
-                        targetId: addonId,
-                        result: "fail",
-                        durationMs: stopwatch.ElapsedMilliseconds,
-                        beforeHash: beforeHash,
-                        afterHash: afterHash,
-                        errorCode: errorCode,
-                        operationId: operationId,
-                        assetId: assetId);
+                LogExperimentEvent(
+                    "AssetAddAddon",
+                    eventScope: "user",
+                    targetId: addedAddonId,
+                    result: "success",
+                    durationMs: stopwatch.ElapsedMilliseconds,
+                    beforeHash: beforeHash,
+                    afterHash: afterHash,
+                    operationId: operationId,
+                    assetId: assetId);
+            }
+            catch (Exception ex)
+            {
+                stopwatch!.Stop();
+                var afterSnapshot = CaptureState();
+                var afterHash = ComputeStateHash(afterSnapshot);
+                var errorCode = FindStrictLinkModeException(ex) != null
+                    ? "strict_link_copy_blocked"
+                    : "asset_add_failed";
 
-                    throw;
-                }
+                LogExperimentEvent(
+                    "AssetAddAddon",
+                    eventScope: "user",
+                    targetId: addedAddonId,
+                    result: "fail",
+                    durationMs: stopwatch.ElapsedMilliseconds,
+                    beforeHash: beforeHash,
+                    afterHash: afterHash,
+                    errorCode: errorCode,
+                    operationId: operationId,
+                    assetId: assetId);
+
+                throw;
             }
         }
 
@@ -431,67 +492,76 @@ namespace GmodAddonManager.Core.Services
                 return Array.Empty<string>();
             }
 
-            var asset = configuration.Assets.FirstOrDefault(a => a.Id == assetId);
-            if (asset != null)
-            {
-                ThrowIfSmartAssetMembershipOwned(asset);
-            }
-            if (asset == null ||
-                asset.ContainsAllAddons() ||
-                addonIds == null ||
-                addonIds.Count == 0)
-            {
-                return Array.Empty<string>();
-            }
-
-            var existingIds = new HashSet<string>(asset.Addons, StringComparer.Ordinal);
-            var addedAddonIds = addonIds
-                .Where(id => !string.IsNullOrWhiteSpace(id))
-                .Select(id => id.Trim())
-                .Where(existingIds.Add)
-                .ToList();
-            if (addedAddonIds.Count == 0)
-            {
-                return Array.Empty<string>();
-            }
-
-            // Record only IDs whose membership actually changes. Otherwise Undo
-            // could remove a member that existed before this operation.
-            var undoAction = new UndoAction(
-                UndoActionType.AddonAddedToAsset,
-                $"Added {addedAddonIds.Count} addons to asset '{asset.Name}'")
-            {
-                AssetId = assetId,
-                AssetName = asset.Name,
-                AffectedAddonIds = new List<string>(addedAddonIds),
-                AddonState = state
-            };
-            undoManager.RecordAction(undoAction);
-
-            // Undo記録
-            var total = addedAddonIds.Count;
-            progress?.Report((0, total));
-
-            var current = 0;
-            foreach (var id in addedAddonIds)
-            {
-                asset.AddAddon(id, state);
-                current++;
-                progress?.Report((current, total));
-            }
-
+            List<string> addedAddonIds;
+            await assetStatesGate.WaitAsync();
             try
             {
-                await Task.Run(SaveConfigurationImmediatelyAsync);
-            }
-            catch
-            {
-                foreach (var addonId in addedAddonIds)
+                RequireNoActiveTrial();
+                var asset = configuration.Assets.FirstOrDefault(a => a.Id == assetId);
+                if (asset != null)
                 {
-                    asset.RemoveAddon(addonId);
+                    ThrowIfSmartAssetMembershipOwned(asset);
                 }
-                undoManager.RemoveAction(undoAction);
-                throw;
+                if (asset == null ||
+                    asset.ContainsAllAddons() ||
+                    addonIds == null ||
+                    addonIds.Count == 0)
+                {
+                    return Array.Empty<string>();
+                }
+
+                var existingIds = new HashSet<string>(asset.Addons, StringComparer.Ordinal);
+                addedAddonIds = addonIds
+                    .Where(id => !string.IsNullOrWhiteSpace(id))
+                    .Select(id => id.Trim())
+                    .Where(existingIds.Add)
+                    .ToList();
+                if (addedAddonIds.Count == 0)
+                {
+                    return Array.Empty<string>();
+                }
+
+                // Record only IDs whose membership actually changes. Otherwise Undo
+                // could remove a member that existed before this operation.
+                var undoAction = new UndoAction(
+                    UndoActionType.AddonAddedToAsset,
+                    $"Added {addedAddonIds.Count} addons to asset '{asset.Name}'")
+                {
+                    AssetId = assetId,
+                    AssetName = asset.Name,
+                    AffectedAddonIds = new List<string>(addedAddonIds),
+                    AddonState = state
+                };
+
+                var total = addedAddonIds.Count;
+                progress?.Report((0, total));
+
+                var current = 0;
+                foreach (var id in addedAddonIds)
+                {
+                    asset.AddAddon(id, state);
+                    current++;
+                    progress?.Report((current, total));
+                }
+
+                try
+                {
+                    await Task.Run(SaveConfigurationImmediatelyAsync);
+                }
+                catch
+                {
+                    foreach (var addonId in addedAddonIds)
+                    {
+                        asset.RemoveAddon(addonId);
+                    }
+                    throw;
+                }
+
+                undoManager.RecordAction(undoAction);
+            }
+            finally
+            {
+                assetStatesGate.Release();
             }
 
             try
@@ -555,173 +625,188 @@ namespace GmodAddonManager.Core.Services
                 return;
             }
 
-            var asset = configuration.Assets.FirstOrDefault(a => a.Id == assetId);
-            if (asset != null)
-            {
-                ThrowIfSmartAssetMembershipOwned(asset);
-            }
-            if (asset == null || asset.ContainsAllAddons() || addonIds == null || addonIds.Count == 0)
-            {
-                return;
-            }
-
-            var normalizedAddonIds = addonIds
-                .Where(id => !string.IsNullOrWhiteSpace(id))
-                .Select(id => id.Trim())
-                .Distinct(StringComparer.Ordinal)
-                .ToList();
-
-            if (normalizedAddonIds.Count == 0)
-            {
-                return;
-            }
-
-            var operationId = eventLogger.NewOperationId();
-            var beforeSnapshot = CaptureState();
-            var beforeHash = ComputeStateHash(beforeSnapshot);
-            var stopwatch = Stopwatch.StartNew();
-
-            var previousStates = new Dictionary<string, AddonState>(StringComparer.Ordinal);
-            var removedAddonIds = new List<string>();
-            var removedAddonIdSet = new HashSet<string>(StringComparer.Ordinal);
-
-            foreach (var addonId in normalizedAddonIds)
-            {
-                if (!asset.Addons.Contains(addonId) && !asset.AddonStates.ContainsKey(addonId))
-                {
-                    continue;
-                }
-
-                var currentState = asset.GetAddonState(addonId);
-                previousStates[addonId] = currentState;
-                removedAddonIds.Add(addonId);
-                removedAddonIdSet.Add(addonId);
-            }
-
-            if (removedAddonIds.Count == 0)
-            {
-                return;
-            }
-
-            string description;
-            string? addonName = null;
+            string? operationId = null;
+            string? beforeHash = null;
+            Stopwatch? stopwatch = null;
             string? singleAddonId = null;
-            AddonState? singleAddonState = null;
+            var removedCount = 0;
 
-            if (removedAddonIds.Count == 1)
-            {
-                singleAddonId = removedAddonIds[0];
-                var addonInfo = configuration.AddonMetadata.ContainsKey(singleAddonId)
-                    ? configuration.AddonMetadata[singleAddonId]
-                    : null;
-                addonName = addonInfo?.Title ?? singleAddonId;
-                singleAddonState = previousStates.TryGetValue(singleAddonId, out var state) ? state : null;
-                description = $"Removed '{addonName}' from asset '{asset.Name}'";
-            }
-            else
-            {
-                description = $"Removed {removedAddonIds.Count} addons from asset '{asset.Name}'";
-            }
-
-            var originalAddons = asset.Addons.ToList();
-            var originalAddonStates =
-                new Dictionary<string, AddonState>(asset.AddonStates);
-            var undoAction = new UndoAction(
-                UndoActionType.AddonRemovedFromAsset,
-                description)
-            {
-                AssetId = assetId,
-                AssetName = asset.Name,
-                AddonId = singleAddonId,
-                AddonName = addonName,
-                AddonState = singleAddonState,
-                AffectedAddonIds = removedAddonIds,
-                PreviousAddonStates = previousStates
-            };
-            undoManager.RecordAction(undoAction);
-
-            var total = normalizedAddonIds.Count;
-            progress?.Report((0, total));
-            var current = 0;
-
+            assetStatesGate.Wait();
             try
             {
+                RequireNoActiveTrial();
+                var asset = configuration.Assets.FirstOrDefault(a => a.Id == assetId);
+                if (asset != null)
+                {
+                    ThrowIfSmartAssetMembershipOwned(asset);
+                }
+                if (asset == null || asset.ContainsAllAddons() || addonIds == null || addonIds.Count == 0)
+                {
+                    return;
+                }
+
+                var normalizedAddonIds = addonIds
+                    .Where(id => !string.IsNullOrWhiteSpace(id))
+                    .Select(id => id.Trim())
+                    .Distinct(StringComparer.Ordinal)
+                    .ToList();
+
+                if (normalizedAddonIds.Count == 0)
+                {
+                    return;
+                }
+
+                operationId = eventLogger.NewOperationId();
+                var beforeSnapshot = CaptureState();
+                beforeHash = ComputeStateHash(beforeSnapshot);
+                stopwatch = Stopwatch.StartNew();
+
+                var previousStates = new Dictionary<string, AddonState>(StringComparer.Ordinal);
+                var removedAddonIds = new List<string>();
+                var removedAddonIdSet = new HashSet<string>(StringComparer.Ordinal);
+
                 foreach (var addonId in normalizedAddonIds)
                 {
-                    if (removedAddonIdSet.Contains(addonId))
+                    if (!asset.Addons.Contains(addonId) && !asset.AddonStates.ContainsKey(addonId))
                     {
-                        asset.RemoveAddon(addonId);
+                        continue;
                     }
 
-                    current++;
-                    progress?.Report((current, total));
+                    var currentState = asset.GetAddonState(addonId);
+                    previousStates[addonId] = currentState;
+                    removedAddonIds.Add(addonId);
+                    removedAddonIdSet.Add(addonId);
                 }
+
+                if (removedAddonIds.Count == 0)
+                {
+                    return;
+                }
+
+                removedCount = removedAddonIds.Count;
+                string description;
+                string? addonName = null;
+                AddonState? singleAddonState = null;
+
+                if (removedAddonIds.Count == 1)
+                {
+                    singleAddonId = removedAddonIds[0];
+                    var addonInfo = configuration.AddonMetadata.ContainsKey(singleAddonId)
+                        ? configuration.AddonMetadata[singleAddonId]
+                        : null;
+                    addonName = addonInfo?.Title ?? singleAddonId;
+                    singleAddonState = previousStates.TryGetValue(singleAddonId, out var state) ? state : null;
+                    description = $"Removed '{addonName}' from asset '{asset.Name}'";
+                }
+                else
+                {
+                    description = $"Removed {removedAddonIds.Count} addons from asset '{asset.Name}'";
+                }
+
+                var originalAddons = asset.Addons.ToList();
+                var originalAddonStates =
+                    new Dictionary<string, AddonState>(asset.AddonStates);
+                var undoAction = new UndoAction(
+                    UndoActionType.AddonRemovedFromAsset,
+                    description)
+                {
+                    AssetId = assetId,
+                    AssetName = asset.Name,
+                    AddonId = singleAddonId,
+                    AddonName = addonName,
+                    AddonState = singleAddonState,
+                    AffectedAddonIds = removedAddonIds,
+                    PreviousAddonStates = previousStates
+                };
+
+                var total = normalizedAddonIds.Count;
+                progress?.Report((0, total));
+                var current = 0;
 
                 try
                 {
-                    SaveConfigurationImmediatelySynchronously();
-                }
-                catch
-                {
-                    asset.Addons = originalAddons;
-                    asset.AddonStates = originalAddonStates;
-                    undoManager.RemoveAction(undoAction);
-                    throw;
-                }
+                    foreach (var addonId in normalizedAddonIds)
+                    {
+                        if (removedAddonIdSet.Contains(addonId))
+                        {
+                            asset.RemoveAddon(addonId);
+                        }
 
-                try
-                {
-                    UpdateAddonStates();
+                        current++;
+                        progress?.Report((current, total));
+                    }
+
+                    try
+                    {
+                        SaveConfigurationImmediatelySynchronously();
+                    }
+                    catch
+                    {
+                        asset.Addons = originalAddons;
+                        asset.AddonStates = originalAddonStates;
+                        throw;
+                    }
+
+                    undoManager.RecordAction(undoAction);
                 }
                 catch (Exception ex)
                 {
-                    QueueRuntimeApplyOrRemember("AddAddonsToAssetAsync");
-                    errorHandler.HandleError(
-                        ex,
-                        "Asset membership was saved; runtime reconciliation was queued",
-                        ErrorSeverity.Warning);
+                    stopwatch.Stop();
+                    var afterSnapshot = CaptureState();
+                    var afterHash = ComputeStateHash(afterSnapshot);
+                    var errorCode = FindStrictLinkModeException(ex) != null
+                        ? "strict_link_copy_blocked"
+                        : "asset_remove_failed";
+
+                    LogExperimentEvent(
+                        "AssetRemoveAddon",
+                        eventScope: "user",
+                        targetId: singleAddonId ?? "batch",
+                        result: "fail",
+                        durationMs: stopwatch.ElapsedMilliseconds,
+                        beforeHash: beforeHash,
+                        afterHash: afterHash,
+                        errorCode: errorCode,
+                        operationId: operationId,
+                        assetId: assetId,
+                        note: removedCount > 1 ? $"batch_count={removedCount}" : null);
+
+                    throw;
                 }
+            }
+            finally
+            {
+                assetStatesGate.Release();
+            }
 
-                stopwatch.Stop();
-                var afterSnapshot = CaptureState();
-                var afterHash = ComputeStateHash(afterSnapshot);
-
-                LogExperimentEvent(
-                    "AssetRemoveAddon",
-                    eventScope: "user",
-                    targetId: singleAddonId ?? "batch",
-                    result: "success",
-                    durationMs: stopwatch.ElapsedMilliseconds,
-                    beforeHash: beforeHash,
-                    afterHash: afterHash,
-                    operationId: operationId,
-                    assetId: assetId,
-                    note: removedAddonIds.Count > 1 ? $"batch_count={removedAddonIds.Count}" : null);
+            try
+            {
+                UpdateAddonStates();
             }
             catch (Exception ex)
             {
-                stopwatch.Stop();
-                var afterSnapshot = CaptureState();
-                var afterHash = ComputeStateHash(afterSnapshot);
-                var errorCode = FindStrictLinkModeException(ex) != null
-                    ? "strict_link_copy_blocked"
-                    : "asset_remove_failed";
-
-                LogExperimentEvent(
-                    "AssetRemoveAddon",
-                    eventScope: "user",
-                    targetId: singleAddonId ?? "batch",
-                    result: "fail",
-                    durationMs: stopwatch.ElapsedMilliseconds,
-                    beforeHash: beforeHash,
-                    afterHash: afterHash,
-                    errorCode: errorCode,
-                    operationId: operationId,
-                    assetId: assetId,
-                    note: removedAddonIds.Count > 1 ? $"batch_count={removedAddonIds.Count}" : null);
-
-                throw;
+                QueueRuntimeApplyOrRemember("RemoveAddonsFromAssetBatch");
+                errorHandler.HandleError(
+                    ex,
+                    "Asset membership was saved; runtime reconciliation was queued",
+                    ErrorSeverity.Warning);
             }
+
+            stopwatch!.Stop();
+            var finalSnapshot = CaptureState();
+            var finalHash = ComputeStateHash(finalSnapshot);
+
+            LogExperimentEvent(
+                "AssetRemoveAddon",
+                eventScope: "user",
+                targetId: singleAddonId ?? "batch",
+                result: "success",
+                durationMs: stopwatch.ElapsedMilliseconds,
+                beforeHash: beforeHash,
+                afterHash: finalHash,
+                operationId: operationId,
+                assetId: assetId,
+                note: removedCount > 1 ? $"batch_count={removedCount}" : null);
         }
 
         public async Task EnableAssetAsync(string assetId, IProgress<(int current, int total)>? progress = null)
@@ -732,44 +817,54 @@ namespace GmodAddonManager.Core.Services
                 return;
             }
 
-            var asset = configuration.Assets.FirstOrDefault(a => a.Id == assetId);
-            if (asset == null) return;
-
-            // Initialize WorkshopIconResolver
-            var addonIds = asset.ContainsAllAddons()
-                ? configuration.AddonMetadata.Keys.Where(id => id != "*").ToList()
-                : asset.Addons.Where(id => id != "*").ToList();
-
-            // Undo記録
-            var previousAddonStates = new Dictionary<string, AddonState>();
-            foreach (var addonId in addonIds)
+            UndoAction? undoAction = null;
+            await assetStatesGate.WaitAsync();
+            try
             {
-                previousAddonStates[addonId] = asset.GetAddonState(addonId);
-            }
-            var undoAction = new UndoAction(UndoActionType.AssetEnabled, $"Enabled asset '{asset.Name}'")
-            {
-                AssetId = assetId,
-                AssetName = asset.Name,
-                PreviousEnabledState = asset.Enabled,
-                PreviousDefaultAddonState = asset.DefaultAddonState,
-                PreviousAddonStates = previousAddonStates,
-                AffectedAddonIds = addonIds,
-                IsAssetToggle = true,
-                NewAddonState = AddonState.Enabled
-            };
-            undoManager.RecordAction(undoAction);
+                RequireNoActiveTrial();
+                var asset = configuration.Assets.FirstOrDefault(a => a.Id == assetId);
+                if (asset == null) return;
 
-            asset.Enabled = true;
-            
-            foreach (var addonId in addonIds)
-            {
                 // Initialize WorkshopIconResolver
-                if (asset.GetAddonState(addonId) != AddonState.Excluded)
+                var addonIds = asset.ContainsAllAddons()
+                    ? configuration.AddonMetadata.Keys.Where(id => id != "*").ToList()
+                    : asset.Addons.Where(id => id != "*").ToList();
+
+                // Undo記録
+                var previousAddonStates = new Dictionary<string, AddonState>();
+                foreach (var addonId in addonIds)
                 {
-                    asset.SetAddonState(addonId, AddonState.Enabled);
+                    previousAddonStates[addonId] = asset.GetAddonState(addonId);
+                }
+                undoAction = new UndoAction(UndoActionType.AssetEnabled, $"Enabled asset '{asset.Name}'")
+                {
+                    AssetId = assetId,
+                    AssetName = asset.Name,
+                    PreviousEnabledState = asset.Enabled,
+                    PreviousDefaultAddonState = asset.DefaultAddonState,
+                    PreviousAddonStates = previousAddonStates,
+                    AffectedAddonIds = addonIds,
+                    IsAssetToggle = true,
+                    NewAddonState = AddonState.Enabled
+                };
+                undoManager.RecordAction(undoAction);
+
+                asset.Enabled = true;
+
+                foreach (var addonId in addonIds)
+                {
+                    // Initialize WorkshopIconResolver
+                    if (asset.GetAddonState(addonId) != AddonState.Excluded)
+                    {
+                        asset.SetAddonState(addonId, AddonState.Enabled);
+                    }
                 }
             }
-            
+            finally
+            {
+                assetStatesGate.Release();
+            }
+
             // Initialize WorkshopIconResolver
             try
             {
@@ -778,7 +873,10 @@ namespace GmodAddonManager.Core.Services
             }
             finally
             {
-                undoManager.MoveToTop(undoAction);
+                if (undoAction != null)
+                {
+                    undoManager.MoveToTop(undoAction);
+                }
             }
         }
 
@@ -790,44 +888,54 @@ namespace GmodAddonManager.Core.Services
                 return;
             }
 
-            var asset = configuration.Assets.FirstOrDefault(a => a.Id == assetId);
-            if (asset == null) return;
-
-            // Initialize WorkshopIconResolver
-            var addonIds = asset.ContainsAllAddons()
-                ? configuration.AddonMetadata.Keys.Where(id => id != "*").ToList()
-                : asset.Addons.Where(id => id != "*").ToList();
-
-            // Undo記録
-            var previousAddonStates = new Dictionary<string, AddonState>();
-            foreach (var addonId in addonIds)
+            UndoAction? undoAction = null;
+            await assetStatesGate.WaitAsync();
+            try
             {
-                previousAddonStates[addonId] = asset.GetAddonState(addonId);
-            }
-            var undoAction = new UndoAction(UndoActionType.AssetDisabled, $"Disabled asset '{asset.Name}'")
-            {
-                AssetId = assetId,
-                AssetName = asset.Name,
-                PreviousEnabledState = asset.Enabled,
-                PreviousDefaultAddonState = asset.DefaultAddonState,
-                PreviousAddonStates = previousAddonStates,
-                AffectedAddonIds = addonIds,
-                IsAssetToggle = true,
-                NewAddonState = AddonState.Disabled
-            };
-            undoManager.RecordAction(undoAction);
+                RequireNoActiveTrial();
+                var asset = configuration.Assets.FirstOrDefault(a => a.Id == assetId);
+                if (asset == null) return;
 
-            asset.Enabled = true;
-            
-            foreach (var addonId in addonIds)
-            {
                 // Initialize WorkshopIconResolver
-                if (asset.GetAddonState(addonId) != AddonState.Excluded)
+                var addonIds = asset.ContainsAllAddons()
+                    ? configuration.AddonMetadata.Keys.Where(id => id != "*").ToList()
+                    : asset.Addons.Where(id => id != "*").ToList();
+
+                // Undo記録
+                var previousAddonStates = new Dictionary<string, AddonState>();
+                foreach (var addonId in addonIds)
                 {
-                    asset.SetAddonState(addonId, AddonState.Disabled);
+                    previousAddonStates[addonId] = asset.GetAddonState(addonId);
+                }
+                undoAction = new UndoAction(UndoActionType.AssetDisabled, $"Disabled asset '{asset.Name}'")
+                {
+                    AssetId = assetId,
+                    AssetName = asset.Name,
+                    PreviousEnabledState = asset.Enabled,
+                    PreviousDefaultAddonState = asset.DefaultAddonState,
+                    PreviousAddonStates = previousAddonStates,
+                    AffectedAddonIds = addonIds,
+                    IsAssetToggle = true,
+                    NewAddonState = AddonState.Disabled
+                };
+                undoManager.RecordAction(undoAction);
+
+                asset.Enabled = true;
+
+                foreach (var addonId in addonIds)
+                {
+                    // Initialize WorkshopIconResolver
+                    if (asset.GetAddonState(addonId) != AddonState.Excluded)
+                    {
+                        asset.SetAddonState(addonId, AddonState.Disabled);
+                    }
                 }
             }
-            
+            finally
+            {
+                assetStatesGate.Release();
+            }
+
             // Initialize WorkshopIconResolver
             try
             {
@@ -836,7 +944,10 @@ namespace GmodAddonManager.Core.Services
             }
             finally
             {
-                undoManager.MoveToTop(undoAction);
+                if (undoAction != null)
+                {
+                    undoManager.MoveToTop(undoAction);
+                }
             }
         }
 
@@ -852,26 +963,36 @@ namespace GmodAddonManager.Core.Services
                 return;
             }
 
-            var asset = configuration.Assets.FirstOrDefault(a => a.Id == assetId);
-            if (asset == null || asset.Enabled == enabled)
+            UndoAction? undoAction = null;
+            await assetStatesGate.WaitAsync();
+            try
             {
-                return;
+                RequireNoActiveTrial();
+                var asset = configuration.Assets.FirstOrDefault(a => a.Id == assetId);
+                if (asset == null || asset.Enabled == enabled)
+                {
+                    return;
+                }
+
+                undoAction = new UndoAction(
+                    enabled ? UndoActionType.AssetEnabled : UndoActionType.AssetDisabled,
+                    $"{(enabled ? "Activated" : "Deactivated")} asset '{asset.Name}'")
+                {
+                    AssetId = assetId,
+                    AssetName = asset.Name,
+                    PreviousEnabledState = asset.Enabled,
+                    PreviousDefaultAddonState = asset.DefaultAddonState,
+                    IsAssetToggle = true,
+                    NewAddonState = asset.DefaultAddonState
+                };
+                undoManager.RecordAction(undoAction);
+
+                asset.Enabled = enabled;
             }
-
-            var undoAction = new UndoAction(
-                enabled ? UndoActionType.AssetEnabled : UndoActionType.AssetDisabled,
-                $"{(enabled ? "Activated" : "Deactivated")} asset '{asset.Name}'")
+            finally
             {
-                AssetId = assetId,
-                AssetName = asset.Name,
-                PreviousEnabledState = asset.Enabled,
-                PreviousDefaultAddonState = asset.DefaultAddonState,
-                IsAssetToggle = true,
-                NewAddonState = asset.DefaultAddonState
-            };
-            undoManager.RecordAction(undoAction);
-
-            asset.Enabled = enabled;
+                assetStatesGate.Release();
+            }
 
             if (!updateAddonStates)
             {
@@ -885,7 +1006,10 @@ namespace GmodAddonManager.Core.Services
             }
             finally
             {
-                undoManager.MoveToTop(undoAction);
+                if (undoAction != null)
+                {
+                    undoManager.MoveToTop(undoAction);
+                }
             }
         }
 
@@ -971,23 +1095,23 @@ namespace GmodAddonManager.Core.Services
                 }
 
                 undoManager.RecordAction(undoAction);
-
-                try
-                {
-                    await UpdateAddonStatesAsync(progress);
-                }
-                catch (Exception ex)
-                {
-                    QueueRuntimeApplyOrRemember("ApplyAssetDefaultStateAsync");
-                    errorHandler.HandleError(
-                        ex,
-                        "Asset state was saved; runtime reconciliation was queued",
-                        ErrorSeverity.Warning);
-                }
             }
             finally
             {
                 assetStatesGate.Release();
+            }
+
+            try
+            {
+                await UpdateAddonStatesAsync(progress);
+            }
+            catch (Exception ex)
+            {
+                QueueRuntimeApplyOrRemember("ApplyAssetDefaultStateAsync");
+                errorHandler.HandleError(
+                    ex,
+                    "Asset state was saved; runtime reconciliation was queued",
+                    ErrorSeverity.Warning);
             }
         }
 
@@ -996,56 +1120,41 @@ namespace GmodAddonManager.Core.Services
             RequireNoActiveTrial();
             var result = new AssetApplyResult { AssetId = assetId };
             var operationId = eventLogger.NewOperationId();
-            var beforeSnapshot = CaptureState();
-            var beforeHash = ComputeStateHash(beforeSnapshot);
-            var beforeHashScope = beforeSnapshot.Source;
-            result.BeforeHash = beforeHash;
+            string beforeHash;
+            string? beforeHashScope;
+            List<string> fromAssetIds;
+            List<string> fromAssetLabels;
+            List<string> fromAssetDisplayNames;
+            string? toAssetLabel;
+            string? toAssetDisplayName;
 
-            var asset = configuration.Assets.FirstOrDefault(a =>
-                a.Id == assetId &&
-                !GmodDisabledAddonReconciliationService.IsProtectedSystemAsset(a.Id));
-            var fromAssets = configuration.Assets
-                .Where(a => !a.IsSystem && a.Enabled)
-                .ToList();
-            var fromAssetIds = fromAssets.Select(a => a.Id).ToList();
-            var fromAssetLabels = fromAssets.Select(a => GetAssetLabelCode(a.Name)).ToList();
-            var fromAssetDisplayNames = fromAssets.Select(a => a.Name).ToList();
-            var toAssetLabel = asset != null ? GetAssetLabelCode(asset.Name) : null;
-            var toAssetDisplayName = asset?.Name;
-
-            LogExperimentEvent(
-                "AssetApplyExclusiveStart",
-                eventScope: "user",
-                targetId: assetId,
-                result: "start",
-                beforeHash: beforeHash,
-                operationId: operationId,
-                assetId: assetId,
-                assetLabel: toAssetLabel,
-                assetDisplayName: toAssetDisplayName,
-                fromAssetIds: fromAssetIds,
-                fromAssetLabels: fromAssetLabels,
-                fromAssetDisplayNames: fromAssetDisplayNames,
-                toAssetId: assetId,
-                toAssetLabel: toAssetLabel,
-                toAssetDisplayName: toAssetDisplayName,
-                stateHashScope: beforeHashScope);
-            if (asset == null)
+            await assetStatesGate.WaitAsync();
+            try
             {
-                result.Success = false;
-                result.ErrorCode = "asset_not_found";
-                result.AfterHash = beforeHash;
-                result.ExpectedHash = beforeHash;
+                RequireNoActiveTrial();
+                var beforeSnapshot = CaptureState();
+                beforeHash = ComputeStateHash(beforeSnapshot);
+                beforeHashScope = beforeSnapshot.Source;
+                result.BeforeHash = beforeHash;
+
+                var asset = configuration.Assets.FirstOrDefault(a =>
+                    a.Id == assetId &&
+                    !GmodDisabledAddonReconciliationService.IsProtectedSystemAsset(a.Id));
+                var fromAssets = configuration.Assets
+                    .Where(a => !a.IsSystem && a.Enabled)
+                    .ToList();
+                fromAssetIds = fromAssets.Select(a => a.Id).ToList();
+                fromAssetLabels = fromAssets.Select(a => GetAssetLabelCode(a.Name)).ToList();
+                fromAssetDisplayNames = fromAssets.Select(a => a.Name).ToList();
+                toAssetLabel = asset != null ? GetAssetLabelCode(asset.Name) : null;
+                toAssetDisplayName = asset?.Name;
+
                 LogExperimentEvent(
-                    "AssetApplyExclusiveEnd",
-                    eventScope: "system",
+                    "AssetApplyExclusiveStart",
+                    eventScope: "user",
                     targetId: assetId,
-                    result: "fail",
-                    durationMs: 0,
-                    beforeHash: result.BeforeHash,
-                    afterHash: result.AfterHash,
-                    expectedHash: result.ExpectedHash,
-                    errorCode: result.ErrorCode,
+                    result: "start",
+                    beforeHash: beforeHash,
                     operationId: operationId,
                     assetId: assetId,
                     assetLabel: toAssetLabel,
@@ -1057,7 +1166,46 @@ namespace GmodAddonManager.Core.Services
                     toAssetLabel: toAssetLabel,
                     toAssetDisplayName: toAssetDisplayName,
                     stateHashScope: beforeHashScope);
-                return result;
+                if (asset == null)
+                {
+                    result.Success = false;
+                    result.ErrorCode = "asset_not_found";
+                    result.AfterHash = beforeHash;
+                    result.ExpectedHash = beforeHash;
+                    LogExperimentEvent(
+                        "AssetApplyExclusiveEnd",
+                        eventScope: "system",
+                        targetId: assetId,
+                        result: "fail",
+                        durationMs: 0,
+                        beforeHash: result.BeforeHash,
+                        afterHash: result.AfterHash,
+                        expectedHash: result.ExpectedHash,
+                        errorCode: result.ErrorCode,
+                        operationId: operationId,
+                        assetId: assetId,
+                        assetLabel: toAssetLabel,
+                        assetDisplayName: toAssetDisplayName,
+                        fromAssetIds: fromAssetIds,
+                        fromAssetLabels: fromAssetLabels,
+                        fromAssetDisplayNames: fromAssetDisplayNames,
+                        toAssetId: assetId,
+                        toAssetLabel: toAssetLabel,
+                        toAssetDisplayName: toAssetDisplayName,
+                        stateHashScope: beforeHashScope);
+                    return result;
+                }
+
+                foreach (var item in configuration.Assets)
+                {
+                    item.Enabled = item.Id == assetId;
+                }
+
+                asset.Enabled = true;
+            }
+            finally
+            {
+                assetStatesGate.Release();
             }
 
             var stopwatch = Stopwatch.StartNew();
@@ -1069,13 +1217,6 @@ namespace GmodAddonManager.Core.Services
 
             try
             {
-                foreach (var item in configuration.Assets)
-                {
-                    item.Enabled = item.Id == assetId;
-                }
-
-                asset.Enabled = true;
-
                 matchResult = await UpdateAddonStatesInternalAsync(logEvents: true, parentOperationId: operationId, progress: progress);
                 await SaveConfigurationAsync();
 

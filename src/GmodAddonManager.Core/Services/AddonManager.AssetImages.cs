@@ -36,62 +36,77 @@ namespace GmodAddonManager.Core.Services
         public void RenameAsset(string assetId, string newName)
         {
             ThrowIfProtectedSystemAsset(assetId);
-            var asset = configuration.Assets.FirstOrDefault(a => a.Id == assetId && !a.IsSystem);
-            if (asset == null)
+            assetStatesGate.Wait();
+            try
             {
-                throw new InvalidOperationException($"Asset not found or is system asset: {assetId}");
-            }
+                var asset = configuration.Assets.FirstOrDefault(a => a.Id == assetId && !a.IsSystem);
+                if (asset == null)
+                {
+                    throw new InvalidOperationException($"Asset not found or is system asset: {assetId}");
+                }
 
-            var trimmed = NormalizeGamAssetName(newName);
-            if (string.Equals(asset.Name, trimmed, StringComparison.OrdinalIgnoreCase))
-            {
-                return;
-            }
+                var trimmed = NormalizeGamAssetName(newName);
+                if (string.Equals(asset.Name, trimmed, StringComparison.OrdinalIgnoreCase))
+                {
+                    return;
+                }
 
-            if (assetGroupService.NameExists(
-                    configuration,
-                    trimmed,
-                    exceptAssetId: asset.Id))
-            {
-                throw new InvalidOperationException($"Asset name already exists: {trimmed}");
-            }
+                if (assetGroupService.NameExists(
+                        configuration,
+                        trimmed,
+                        exceptAssetId: asset.Id))
+                {
+                    throw new InvalidOperationException($"Asset name already exists: {trimmed}");
+                }
 
-            undoManager.RecordAction(new UndoAction(
-                UndoActionType.AssetRenamed,
-                $"Renamed asset '{asset.Name}' to '{trimmed}'")
+                undoManager.RecordAction(new UndoAction(
+                    UndoActionType.AssetRenamed,
+                    $"Renamed asset '{asset.Name}' to '{trimmed}'")
+                {
+                    AssetId = asset.Id,
+                    AssetName = trimmed,
+                    PreviousAssetName = asset.Name
+                });
+                asset.Name = trimmed;
+            }
+            finally
             {
-                AssetId = asset.Id,
-                AssetName = trimmed,
-                PreviousAssetName = asset.Name
-            });
-            asset.Name = trimmed;
+                assetStatesGate.Release();
+            }
         }
 
         public async Task SetAssetFavoriteAsync(string assetId, bool isFavorite)
         {
             ThrowIfProtectedSystemAsset(assetId);
-            var undoAction = assetGroupService.SetFavorite(
-                configuration,
-                AssetListEntryKind.Asset,
-                assetId,
-                isFavorite);
-            if (undoAction == null)
-            {
-                return;
-            }
-            undoManager.RecordAction(undoAction);
+            await assetStatesGate.WaitAsync();
             try
             {
-                await SaveConfigurationImmediatelyAsync();
-            }
-            catch
-            {
-                assetGroupService.TryUndo(
+                var rollback = CloneConfiguration(configuration);
+                var undoAction = assetGroupService.SetFavorite(
                     configuration,
-                    undoAction,
-                    out _);
-                undoManager.RemoveAction(undoAction);
-                throw;
+                    AssetListEntryKind.Asset,
+                    assetId,
+                    isFavorite);
+                if (undoAction == null)
+                {
+                    return;
+                }
+
+                try
+                {
+                    await SaveConfigurationImmediatelyAsync();
+                }
+                catch
+                {
+                    RestoreConfigurationSafely(rollback, "Asset favorite change");
+                    throw;
+                }
+
+                undoManager.RecordAction(undoAction);
+            }
+            finally
+            {
+                assetStatesGate.Release();
             }
         }
 
@@ -164,142 +179,128 @@ namespace GmodAddonManager.Core.Services
             bool removeImage)
         {
             RequireNoActiveTrial();
-            var group = configuration.AssetGroups.FirstOrDefault(candidate =>
-                string.Equals(candidate.Id, groupId, StringComparison.Ordinal));
-            if (group == null)
-            {
-                throw new InvalidOperationException($"Asset Group not found: {groupId}");
-            }
-
-            var normalizedName = NormalizeGamAssetName(newName);
-            var nameChanged = !string.Equals(
-                group.Name,
-                normalizedName,
-                StringComparison.Ordinal);
-            if (nameChanged && assetGroupService.NameExists(
-                    configuration,
-                    normalizedName,
-                    exceptGroupId: group.Id))
-            {
-                throw new InvalidOperationException(
-                    $"Asset or Group name already exists: {normalizedName}");
-            }
-
-            var replacementImageBytes =
-                !removeImage && !string.IsNullOrWhiteSpace(sourceImagePath)
-                    ? CreateAssetImagePngFromFile(sourceImagePath, crop)
-                    : null;
-            var previousImageReference = group.ImagePath;
-            var previousImagePath = ResolveAssetGroupImagePath(group);
-            var imageChanged =
-                replacementImageBytes != null ||
-                (removeImage &&
-                 (!string.IsNullOrWhiteSpace(previousImageReference) ||
-                  (!string.IsNullOrWhiteSpace(previousImagePath) &&
-                   File.Exists(previousImagePath))));
-            if (!nameChanged && !imageChanged)
-            {
-                return false;
-            }
-
-            string? replacementImagePath = null;
-            if (replacementImageBytes != null)
-            {
-                replacementImagePath = Path.Combine(
-                    GetAssetImageDirectory(),
-                    $"group-{group.Id}.png");
-                ValidatePath(replacementImagePath, "assetGroupImagePath");
-            }
-
-            var fileSnapshots =
-                new Dictionary<string, (bool Exists, byte[]? Bytes, FileAttributes Attributes)>(
-                    StringComparer.OrdinalIgnoreCase);
-            foreach (var path in new[] { previousImagePath, replacementImagePath }
-                         .Where(path => !string.IsNullOrWhiteSpace(path))
-                         .Cast<string>()
-                         .Distinct(StringComparer.OrdinalIgnoreCase))
-            {
-                var exists = File.Exists(path);
-                fileSnapshots[path] = exists
-                    ? (true, File.ReadAllBytes(path), File.GetAttributes(path))
-                    : (false, null, FileAttributes.Normal);
-            }
-
-            var previousName = group.Name;
-            UndoAction? undoAction = null;
+            await assetStatesGate.WaitAsync();
             try
             {
-                group.Name = normalizedName;
+                RequireNoActiveTrial();
+                var group = configuration.AssetGroups.FirstOrDefault(candidate =>
+                    string.Equals(candidate.Id, groupId, StringComparison.Ordinal));
+                if (group == null)
+                {
+                    throw new InvalidOperationException($"Asset Group not found: {groupId}");
+                }
+
+                var normalizedName = NormalizeGamAssetName(newName);
+                var nameChanged = !string.Equals(
+                    group.Name,
+                    normalizedName,
+                    StringComparison.Ordinal);
+                if (nameChanged && assetGroupService.NameExists(
+                        configuration,
+                        normalizedName,
+                        exceptGroupId: group.Id))
+                {
+                    throw new InvalidOperationException(
+                        $"Asset or Group name already exists: {normalizedName}");
+                }
+
+                var replacementImageBytes =
+                    !removeImage && !string.IsNullOrWhiteSpace(sourceImagePath)
+                        ? CreateAssetImagePngFromFile(sourceImagePath, crop)
+                        : null;
+                var previousImageReference = group.ImagePath;
+                var previousImagePath = ResolveAssetGroupImagePath(group);
+                var imageChanged =
+                    replacementImageBytes != null ||
+                    (removeImage &&
+                     (!string.IsNullOrWhiteSpace(previousImageReference) ||
+                      (!string.IsNullOrWhiteSpace(previousImagePath) &&
+                       File.Exists(previousImagePath))));
+                if (!nameChanged && !imageChanged)
+                {
+                    return false;
+                }
+
+                string? replacementImagePath = null;
                 if (replacementImageBytes != null)
                 {
-                    File.WriteAllBytes(replacementImagePath!, replacementImageBytes);
-                    group.ImagePath = Path.Combine(
-                        AssetImageDirectoryName,
+                    replacementImagePath = Path.Combine(
+                        GetAssetImageDirectory(),
                         $"group-{group.Id}.png");
-                }
-                else if (imageChanged)
-                {
-                    if (!string.IsNullOrWhiteSpace(previousImagePath) &&
-                        File.Exists(previousImagePath))
-                    {
-                        File.SetAttributes(previousImagePath, FileAttributes.Normal);
-                        File.Delete(previousImagePath);
-                    }
-                    group.ImagePath = null;
+                    ValidatePath(replacementImagePath, "assetGroupImagePath");
                 }
 
-                var previousImageBytes =
-                    !string.IsNullOrWhiteSpace(previousImagePath) &&
-                    fileSnapshots.TryGetValue(previousImagePath, out var previousSnapshot) &&
-                    previousSnapshot.Exists
-                        ? previousSnapshot.Bytes
-                        : null;
-                undoAction = new UndoAction(
-                    imageChanged
-                        ? UndoActionType.AssetGroupImageChanged
-                        : UndoActionType.AssetGroupRenamed,
-                    $"Edited Asset Group '{previousName}'")
+                var fileSnapshots =
+                    new Dictionary<string, (bool Exists, byte[]? Bytes, FileAttributes Attributes)>(
+                        StringComparer.OrdinalIgnoreCase);
+                foreach (var path in new[] { previousImagePath, replacementImagePath }
+                             .Where(path => !string.IsNullOrWhiteSpace(path))
+                             .Cast<string>()
+                             .Distinct(StringComparer.OrdinalIgnoreCase))
                 {
-                    GroupId = group.Id,
-                    GroupName = group.Name,
-                    PreviousGroupName = nameChanged ? previousName : null,
-                    PreviousGroupImagePath = previousImageReference,
-                    PreviousGroupImageBytes = previousImageBytes
-                };
+                    var exists = File.Exists(path);
+                    fileSnapshots[path] = exists
+                        ? (true, File.ReadAllBytes(path), File.GetAttributes(path))
+                        : (false, null, FileAttributes.Normal);
+                }
+
+                var previousName = group.Name;
+                UndoAction undoAction;
+                try
+                {
+                    group.Name = normalizedName;
+                    if (replacementImageBytes != null)
+                    {
+                        File.WriteAllBytes(replacementImagePath!, replacementImageBytes);
+                        group.ImagePath = Path.Combine(
+                            AssetImageDirectoryName,
+                            $"group-{group.Id}.png");
+                    }
+                    else if (imageChanged)
+                    {
+                        if (!string.IsNullOrWhiteSpace(previousImagePath) &&
+                            File.Exists(previousImagePath))
+                        {
+                            File.SetAttributes(previousImagePath, FileAttributes.Normal);
+                            File.Delete(previousImagePath);
+                        }
+                        group.ImagePath = null;
+                    }
+
+                    var previousImageBytes =
+                        !string.IsNullOrWhiteSpace(previousImagePath) &&
+                        fileSnapshots.TryGetValue(previousImagePath, out var previousSnapshot) &&
+                        previousSnapshot.Exists
+                            ? previousSnapshot.Bytes
+                            : null;
+                    undoAction = new UndoAction(
+                        imageChanged
+                            ? UndoActionType.AssetGroupImageChanged
+                            : UndoActionType.AssetGroupRenamed,
+                        $"Edited Asset Group '{previousName}'")
+                    {
+                        GroupId = group.Id,
+                        GroupName = group.Name,
+                        PreviousGroupName = nameChanged ? previousName : null,
+                        PreviousGroupImagePath = previousImageReference,
+                        PreviousGroupImageBytes = previousImageBytes
+                    };
+                    await SaveConfigurationImmediatelyAsync();
+                }
+                catch
+                {
+                    group.Name = previousName;
+                    group.ImagePath = previousImageReference;
+                    RestoreImageFileSnapshotsSafely(fileSnapshots, "Asset Group edit");
+                    throw;
+                }
+
                 undoManager.RecordAction(undoAction);
-                await SaveConfigurationImmediatelyAsync();
                 return true;
             }
-            catch
+            finally
             {
-                group.Name = previousName;
-                group.ImagePath = previousImageReference;
-                foreach (var snapshot in fileSnapshots)
-                {
-                    if (!snapshot.Value.Exists)
-                    {
-                        if (File.Exists(snapshot.Key))
-                        {
-                            File.SetAttributes(snapshot.Key, FileAttributes.Normal);
-                            File.Delete(snapshot.Key);
-                        }
-                        continue;
-                    }
-
-                    var directory = Path.GetDirectoryName(snapshot.Key);
-                    if (!string.IsNullOrWhiteSpace(directory))
-                    {
-                        Directory.CreateDirectory(directory);
-                    }
-                    File.WriteAllBytes(snapshot.Key, snapshot.Value.Bytes!);
-                    File.SetAttributes(snapshot.Key, snapshot.Value.Attributes);
-                }
-
-                if (undoAction != null)
-                {
-                    undoManager.RemoveAction(undoAction);
-                }
-                throw;
+                assetStatesGate.Release();
             }
         }
 
@@ -338,6 +339,22 @@ namespace GmodAddonManager.Core.Services
             }
         }
 
+        private void RestoreImageFileSnapshotsSafely(
+            IReadOnlyDictionary<string, (bool Exists, byte[]? Bytes, FileAttributes Attributes)> snapshots,
+            string operationName)
+        {
+            try
+            {
+                RestoreImageFileSnapshots(snapshots);
+            }
+            catch (Exception rollbackEx)
+            {
+                errorHandler.HandleWarning(
+                    $"Failed to restore image files after {operationName} error: {rollbackEx.Message}",
+                    operationName);
+            }
+        }
+
         public string SetAssetImage(string assetId, byte[] pngBytes)
         {
             ThrowIfProtectedSystemAsset(assetId);
@@ -346,40 +363,48 @@ namespace GmodAddonManager.Core.Services
                 throw new ArgumentException("Image data cannot be empty.", nameof(pngBytes));
             }
 
-            var asset = configuration.Assets.FirstOrDefault(a =>
-                a.Id == assetId &&
-                (!a.IsSystem || a.Id == SubscribeSystemAssetId));
-            if (asset == null)
+            assetStatesGate.Wait();
+            try
             {
-                throw new InvalidOperationException($"Asset not found or is system asset: {assetId}");
+                var asset = configuration.Assets.FirstOrDefault(a =>
+                    a.Id == assetId &&
+                    (!a.IsSystem || a.Id == SubscribeSystemAssetId));
+                if (asset == null)
+                {
+                    throw new InvalidOperationException($"Asset not found or is system asset: {assetId}");
+                }
+
+                var imageDir = GetAssetImageDirectory();
+                var fileName = $"{assetId}.png";
+                var fullPath = Path.Combine(imageDir, fileName);
+                ValidatePath(fullPath, "assetImagePath");
+
+                var previousPath = asset.ImagePath;
+                byte[]? previousBytes = null;
+                var resolvedPreviousPath = ResolveAssetImagePath(asset);
+                if (!string.IsNullOrWhiteSpace(resolvedPreviousPath) && File.Exists(resolvedPreviousPath))
+                {
+                    previousBytes = File.ReadAllBytes(resolvedPreviousPath);
+                }
+
+                File.WriteAllBytes(fullPath, pngBytes);
+
+                asset.ImagePath = Path.Combine(AssetImageDirectoryName, fileName);
+                undoManager.RecordAction(new UndoAction(
+                    UndoActionType.AssetImageChanged,
+                    $"Changed image for asset '{asset.Name}'")
+                {
+                    AssetId = asset.Id,
+                    AssetName = asset.Name,
+                    PreviousImagePath = previousPath,
+                    PreviousImageBytes = previousBytes
+                });
+                return asset.ImagePath;
             }
-
-            var imageDir = GetAssetImageDirectory();
-            var fileName = $"{assetId}.png";
-            var fullPath = Path.Combine(imageDir, fileName);
-            ValidatePath(fullPath, "assetImagePath");
-
-            var previousPath = asset.ImagePath;
-            byte[]? previousBytes = null;
-            var resolvedPreviousPath = ResolveAssetImagePath(asset);
-            if (!string.IsNullOrWhiteSpace(resolvedPreviousPath) && File.Exists(resolvedPreviousPath))
+            finally
             {
-                previousBytes = File.ReadAllBytes(resolvedPreviousPath);
+                assetStatesGate.Release();
             }
-
-            File.WriteAllBytes(fullPath, pngBytes);
-
-            asset.ImagePath = Path.Combine(AssetImageDirectoryName, fileName);
-            undoManager.RecordAction(new UndoAction(
-                UndoActionType.AssetImageChanged,
-                $"Changed image for asset '{asset.Name}'")
-            {
-                AssetId = asset.Id,
-                AssetName = asset.Name,
-                PreviousImagePath = previousPath,
-                PreviousImageBytes = previousBytes
-            });
-            return asset.ImagePath;
         }
 
         public string SetAssetImageFromFile(string assetId, string sourcePath, AssetImageCrop? crop)
@@ -459,188 +484,181 @@ namespace GmodAddonManager.Core.Services
         {
             RequireNoActiveTrial();
             ThrowIfProtectedSystemAsset(assetId);
-            var asset = configuration.Assets.FirstOrDefault(a =>
-                a.Id == assetId &&
-                (!a.IsSystem || a.Id == SubscribeSystemAssetId));
-            if (asset == null)
-            {
-                throw new InvalidOperationException($"Asset not found: {assetId}");
-            }
-
-            var normalizedName = asset.IsSystem
-                ? asset.Name
-                : NormalizeGamAssetName(newName);
-            var nameChanged =
-                !asset.IsSystem &&
-                !string.Equals(
-                    asset.Name,
-                    normalizedName,
-                    StringComparison.OrdinalIgnoreCase);
-            if (nameChanged)
-            {
-                if (assetGroupService.NameExists(
-                        configuration,
-                        normalizedName,
-                        exceptAssetId: asset.Id))
-                {
-                    throw new InvalidOperationException(
-                        $"Asset name already exists: {normalizedName}");
-                }
-            }
-
-            var replacementImageBytes =
-                !removeImage && !string.IsNullOrWhiteSpace(sourceImagePath)
-                    ? CreateAssetImagePngFromFile(sourceImagePath, crop)
-                    : null;
-            var previousImageReference = asset.ImagePath;
-            var previousImagePath = ResolveAssetImagePath(asset);
-            var imageChanged =
-                replacementImageBytes != null ||
-                (removeImage &&
-                 (!string.IsNullOrWhiteSpace(previousImageReference) ||
-                  (!string.IsNullOrWhiteSpace(previousImagePath) &&
-                   File.Exists(previousImagePath))));
-            if (!nameChanged && !imageChanged)
-            {
-                return false;
-            }
-
-            string? replacementImagePath = null;
-            if (replacementImageBytes != null)
-            {
-                replacementImagePath = Path.Combine(
-                    GetAssetImageDirectory(),
-                    $"{asset.Id}.png");
-                ValidatePath(replacementImagePath, "assetImagePath");
-            }
-
-            var fileSnapshots =
-                new Dictionary<string, (bool Exists, byte[]? Bytes, FileAttributes Attributes)>(
-                    StringComparer.OrdinalIgnoreCase);
-            foreach (var path in new[] { previousImagePath, replacementImagePath }
-                         .Where(path => !string.IsNullOrWhiteSpace(path))
-                         .Cast<string>()
-                         .Distinct(StringComparer.OrdinalIgnoreCase))
-            {
-                var exists = File.Exists(path);
-                fileSnapshots[path] = exists
-                    ? (true, File.ReadAllBytes(path), File.GetAttributes(path))
-                    : (false, null, FileAttributes.Normal);
-            }
-
-            var previousName = asset.Name;
-            UndoAction? undoAction = null;
+            await assetStatesGate.WaitAsync();
             try
             {
+                RequireNoActiveTrial();
+                var asset = configuration.Assets.FirstOrDefault(a =>
+                    a.Id == assetId &&
+                    (!a.IsSystem || a.Id == SubscribeSystemAssetId));
+                if (asset == null)
+                {
+                    throw new InvalidOperationException($"Asset not found: {assetId}");
+                }
+
+                var normalizedName = asset.IsSystem
+                    ? asset.Name
+                    : NormalizeGamAssetName(newName);
+                var nameChanged =
+                    !asset.IsSystem &&
+                    !string.Equals(
+                        asset.Name,
+                        normalizedName,
+                        StringComparison.OrdinalIgnoreCase);
                 if (nameChanged)
                 {
-                    asset.Name = normalizedName;
+                    if (assetGroupService.NameExists(
+                            configuration,
+                            normalizedName,
+                            exceptAssetId: asset.Id))
+                    {
+                        throw new InvalidOperationException(
+                            $"Asset name already exists: {normalizedName}");
+                    }
                 }
 
+                var replacementImageBytes =
+                    !removeImage && !string.IsNullOrWhiteSpace(sourceImagePath)
+                        ? CreateAssetImagePngFromFile(sourceImagePath, crop)
+                        : null;
+                var previousImageReference = asset.ImagePath;
+                var previousImagePath = ResolveAssetImagePath(asset);
+                var imageChanged =
+                    replacementImageBytes != null ||
+                    (removeImage &&
+                     (!string.IsNullOrWhiteSpace(previousImageReference) ||
+                      (!string.IsNullOrWhiteSpace(previousImagePath) &&
+                       File.Exists(previousImagePath))));
+                if (!nameChanged && !imageChanged)
+                {
+                    return false;
+                }
+
+                string? replacementImagePath = null;
                 if (replacementImageBytes != null)
                 {
-                    File.WriteAllBytes(replacementImagePath!, replacementImageBytes);
-                    asset.ImagePath = Path.Combine(
-                        AssetImageDirectoryName,
+                    replacementImagePath = Path.Combine(
+                        GetAssetImageDirectory(),
                         $"{asset.Id}.png");
-                }
-                else if (imageChanged)
-                {
-                    if (!string.IsNullOrWhiteSpace(previousImagePath) &&
-                        File.Exists(previousImagePath))
-                    {
-                        File.SetAttributes(previousImagePath, FileAttributes.Normal);
-                        File.Delete(previousImagePath);
-                    }
-                    asset.ImagePath = null;
+                    ValidatePath(replacementImagePath, "assetImagePath");
                 }
 
-                var previousImageBytes =
-                    !string.IsNullOrWhiteSpace(previousImagePath) &&
-                    fileSnapshots.TryGetValue(previousImagePath, out var previousSnapshot) &&
-                    previousSnapshot.Exists
-                        ? previousSnapshot.Bytes
-                        : null;
-                undoAction = new UndoAction(
-                    UndoActionType.AssetEdited,
-                    $"Edited asset '{previousName}'")
+                var fileSnapshots =
+                    new Dictionary<string, (bool Exists, byte[]? Bytes, FileAttributes Attributes)>(
+                        StringComparer.OrdinalIgnoreCase);
+                foreach (var path in new[] { previousImagePath, replacementImagePath }
+                             .Where(path => !string.IsNullOrWhiteSpace(path))
+                             .Cast<string>()
+                             .Distinct(StringComparer.OrdinalIgnoreCase))
                 {
-                    AssetId = asset.Id,
-                    AssetName = asset.Name,
-                    PreviousAssetName = previousName,
-                    PreviousImagePath = previousImageReference,
-                    PreviousImageBytes = previousImageBytes,
-                    AssetNameChanged = nameChanged,
-                    AssetImageChanged = imageChanged
-                };
+                    var exists = File.Exists(path);
+                    fileSnapshots[path] = exists
+                        ? (true, File.ReadAllBytes(path), File.GetAttributes(path))
+                        : (false, null, FileAttributes.Normal);
+                }
+
+                var previousName = asset.Name;
+                UndoAction undoAction;
+                try
+                {
+                    if (nameChanged)
+                    {
+                        asset.Name = normalizedName;
+                    }
+
+                    if (replacementImageBytes != null)
+                    {
+                        File.WriteAllBytes(replacementImagePath!, replacementImageBytes);
+                        asset.ImagePath = Path.Combine(
+                            AssetImageDirectoryName,
+                            $"{asset.Id}.png");
+                    }
+                    else if (imageChanged)
+                    {
+                        if (!string.IsNullOrWhiteSpace(previousImagePath) &&
+                            File.Exists(previousImagePath))
+                        {
+                            File.SetAttributes(previousImagePath, FileAttributes.Normal);
+                            File.Delete(previousImagePath);
+                        }
+                        asset.ImagePath = null;
+                    }
+
+                    var previousImageBytes =
+                        !string.IsNullOrWhiteSpace(previousImagePath) &&
+                        fileSnapshots.TryGetValue(previousImagePath, out var previousSnapshot) &&
+                        previousSnapshot.Exists
+                            ? previousSnapshot.Bytes
+                            : null;
+                    undoAction = new UndoAction(
+                        UndoActionType.AssetEdited,
+                        $"Edited asset '{previousName}'")
+                    {
+                        AssetId = asset.Id,
+                        AssetName = asset.Name,
+                        PreviousAssetName = previousName,
+                        PreviousImagePath = previousImageReference,
+                        PreviousImageBytes = previousImageBytes,
+                        AssetNameChanged = nameChanged,
+                        AssetImageChanged = imageChanged
+                    };
+                    await SaveConfigurationImmediatelyAsync();
+                }
+                catch
+                {
+                    asset.Name = previousName;
+                    asset.ImagePath = previousImageReference;
+                    RestoreImageFileSnapshotsSafely(fileSnapshots, "Asset edit");
+                    throw;
+                }
+
                 undoManager.RecordAction(undoAction);
-                await SaveConfigurationImmediatelyAsync();
                 return true;
             }
-            catch
+            finally
             {
-                asset.Name = previousName;
-                asset.ImagePath = previousImageReference;
-                foreach (var snapshot in fileSnapshots)
-                {
-                    if (!snapshot.Value.Exists)
-                    {
-                        if (File.Exists(snapshot.Key))
-                        {
-                            File.SetAttributes(snapshot.Key, FileAttributes.Normal);
-                            File.Delete(snapshot.Key);
-                        }
-                        continue;
-                    }
-
-                    var directory = Path.GetDirectoryName(snapshot.Key);
-                    if (!string.IsNullOrWhiteSpace(directory))
-                    {
-                        Directory.CreateDirectory(directory);
-                    }
-                    File.WriteAllBytes(snapshot.Key, snapshot.Value.Bytes!);
-                    File.SetAttributes(snapshot.Key, snapshot.Value.Attributes);
-                }
-
-                if (undoAction != null &&
-                    ReferenceEquals(undoManager.PeekLastAction(), undoAction))
-                {
-                    undoManager.PopLastAction();
-                }
-                throw;
+                assetStatesGate.Release();
             }
         }
 
         public void RemoveAssetImage(string assetId)
         {
             ThrowIfProtectedSystemAsset(assetId);
-            var asset = configuration.Assets.FirstOrDefault(a =>
-                a.Id == assetId && (!a.IsSystem || a.Id == SubscribeSystemAssetId));
-            if (asset == null)
+            assetStatesGate.Wait();
+            try
             {
-                throw new InvalidOperationException($"Asset not found or is system asset: {assetId}");
-            }
+                var asset = configuration.Assets.FirstOrDefault(a =>
+                    a.Id == assetId && (!a.IsSystem || a.Id == SubscribeSystemAssetId));
+                if (asset == null)
+                {
+                    throw new InvalidOperationException($"Asset not found or is system asset: {assetId}");
+                }
 
-            var existingPath = ResolveAssetImagePath(asset);
-            byte[]? previousBytes = null;
-            if (!string.IsNullOrWhiteSpace(existingPath) && File.Exists(existingPath))
-            {
-                previousBytes = File.ReadAllBytes(existingPath);
-                File.SetAttributes(existingPath, FileAttributes.Normal);
-                File.Delete(existingPath);
-            }
+                var existingPath = ResolveAssetImagePath(asset);
+                byte[]? previousBytes = null;
+                if (!string.IsNullOrWhiteSpace(existingPath) && File.Exists(existingPath))
+                {
+                    previousBytes = File.ReadAllBytes(existingPath);
+                    File.SetAttributes(existingPath, FileAttributes.Normal);
+                    File.Delete(existingPath);
+                }
 
-            var previousPath = asset.ImagePath;
-            asset.ImagePath = null;
-            undoManager.RecordAction(new UndoAction(
-                UndoActionType.AssetImageChanged,
-                $"Removed image from asset '{asset.Name}'")
+                var previousPath = asset.ImagePath;
+                asset.ImagePath = null;
+                undoManager.RecordAction(new UndoAction(
+                    UndoActionType.AssetImageChanged,
+                    $"Removed image from asset '{asset.Name}'")
+                {
+                    AssetId = asset.Id,
+                    AssetName = asset.Name,
+                    PreviousImagePath = previousPath,
+                    PreviousImageBytes = previousBytes
+                });
+            }
+            finally
             {
-                AssetId = asset.Id,
-                AssetName = asset.Name,
-                PreviousImagePath = previousPath,
-                PreviousImageBytes = previousBytes
-            });
+                assetStatesGate.Release();
+            }
         }
 
         private string GetAssetImageDirectory()

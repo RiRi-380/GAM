@@ -746,10 +746,15 @@ namespace GmodAddonManager.Core.Services
         public async Task ResetManagerAsync()
         {
             RequireNoActiveTrial();
-            var pendingAtStart = CapturePendingRuntimeApply();
-            await _runtimeReconcileGate.WaitAsync();
+            await assetStatesGate.WaitAsync();
+            var assetGateHeld = true;
             try
             {
+                RequireNoActiveTrial();
+                var pendingAtStart = CapturePendingRuntimeApply();
+                await _runtimeReconcileGate.WaitAsync();
+                try
+                {
             errorHandler.HandleInfo("Starting GAM configuration reset", "ResetManager");
 
             var originalAssets = configuration.Assets;
@@ -921,6 +926,8 @@ namespace GmodAddonManager.Core.Services
             }
 
             undoManager.Clear();
+            assetStatesGate.Release();
+            assetGateHeld = false;
             try
             {
                 if (!DeferRuntimeApplyIfGmodRunning())
@@ -946,10 +953,18 @@ namespace GmodAddonManager.Core.Services
                     ErrorSeverity.Warning);
             }
             errorHandler.HandleInfo("GAM configuration reset completed", "ResetManager");
+                }
+                finally
+                {
+                    _runtimeReconcileGate.Release();
+                }
             }
             finally
             {
-                _runtimeReconcileGate.Release();
+                if (assetGateHeld)
+                {
+                    assetStatesGate.Release();
+                }
             }
         }
         

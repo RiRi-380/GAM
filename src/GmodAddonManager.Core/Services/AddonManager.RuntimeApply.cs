@@ -1472,89 +1472,126 @@ namespace GmodAddonManager.Core.Services
                 return;
             }
 
-            var asset = configuration.Assets.FirstOrDefault(a => a.Id == assetId);
-            if (asset != null && (asset.Addons.Contains(addonId) || asset.ContainsAllAddons()))
-            {
-                var operationId = eventLogger.NewOperationId();
-                var beforeSnapshot = CaptureState();
-                var beforeHash = ComputeStateHash(beforeSnapshot);
-                var stopwatch = Stopwatch.StartNew();
+            Asset? asset = null;
+            string? operationId = null;
+            string? beforeHash = null;
+            Stopwatch? stopwatch = null;
+            AddonState previousState = default;
+            UndoAction? undoAction = null;
 
-                // Initialize WorkshopIconResolver
-                var previousState = asset.GetAddonState(addonId);
-                
-                // Undo記録
-                var addonInfo = configuration.AddonMetadata.ContainsKey(addonId) 
-                    ? configuration.AddonMetadata[addonId] 
-                    : null;
-                var addonName = addonInfo?.Title ?? addonId;
-                
-                var undoAction = new UndoAction(
-                    UndoActionType.AddonStateChanged, 
-                    $"Changed '{addonName}' state to {GetStateDisplayName(state)}")
+            assetStatesGate.Wait();
+            try
+            {
+                RequireNoActiveTrial();
+                asset = configuration.Assets.FirstOrDefault(a => a.Id == assetId);
+                if (asset != null && (asset.Addons.Contains(addonId) || asset.ContainsAllAddons()))
                 {
-                    AssetId = assetId,
-                    AssetName = asset.Name,
-                    AddonId = addonId,
-                    AddonName = addonName,
-                    PreviousAddonState = previousState,
-                    NewAddonState = state,
-                    AffectedAddonIds = new List<string> { addonId },
-                    PreviousAddonStates = new Dictionary<string, AddonState>
+                    operationId = eventLogger.NewOperationId();
+                    var beforeSnapshot = CaptureState();
+                    beforeHash = ComputeStateHash(beforeSnapshot);
+                    stopwatch = Stopwatch.StartNew();
+
+                    // Initialize WorkshopIconResolver
+                    previousState = asset.GetAddonState(addonId);
+
+                    // Undo記録
+                    var addonInfo = configuration.AddonMetadata.ContainsKey(addonId)
+                        ? configuration.AddonMetadata[addonId]
+                        : null;
+                    var addonName = addonInfo?.Title ?? addonId;
+
+                    undoAction = new UndoAction(
+                        UndoActionType.AddonStateChanged,
+                        $"Changed '{addonName}' state to {GetStateDisplayName(state)}")
                     {
-                        [addonId] = previousState
-                    }
-                };
-                undoManager.RecordAction(undoAction);
-                
-                asset.SetAddonState(addonId, state);
+                        AssetId = assetId,
+                        AssetName = asset.Name,
+                        AddonId = addonId,
+                        AddonName = addonName,
+                        PreviousAddonState = previousState,
+                        NewAddonState = state,
+                        AffectedAddonIds = new List<string> { addonId },
+                        PreviousAddonStates = new Dictionary<string, AddonState>
+                        {
+                            [addonId] = previousState
+                        }
+                    };
+                    undoManager.RecordAction(undoAction);
+
+                    asset.SetAddonState(addonId, state);
+                }
+                else
+                {
+                    asset = null;
+                }
+            }
+            finally
+            {
+                assetStatesGate.Release();
+            }
+
+            if (asset == null)
+            {
+                return;
+            }
+
+            try
+            {
+                // This legacy synchronous API still uses the authoritative
+                // full reconcile so external observation, journaling and
+                // attribution share one serialized runtime transaction.
+                UpdateAddonStates();
+
+                stopwatch!.Stop();
+                var afterSnapshot = CaptureState();
+                var afterHash = ComputeStateHash(afterSnapshot);
+
+                LogExperimentEvent(
+                    "AddonToggle",
+                    eventScope: "user",
+                    targetId: addonId,
+                    result: "success",
+                    durationMs: stopwatch.ElapsedMilliseconds,
+                    beforeHash: beforeHash,
+                    afterHash: afterHash,
+                    operationId: operationId,
+                    assetId: assetId);
+            }
+            catch (Exception ex)
+            {
+                assetStatesGate.Wait();
                 try
                 {
-                    // This legacy synchronous API still uses the authoritative
-                    // full reconcile so external observation, journaling and
-                    // attribution share one serialized runtime transaction.
-                    UpdateAddonStates();
-
-                    stopwatch.Stop();
-                    var afterSnapshot = CaptureState();
-                    var afterHash = ComputeStateHash(afterSnapshot);
-
-                    LogExperimentEvent(
-                        "AddonToggle",
-                        eventScope: "user",
-                        targetId: addonId,
-                        result: "success",
-                        durationMs: stopwatch.ElapsedMilliseconds,
-                        beforeHash: beforeHash,
-                        afterHash: afterHash,
-                        operationId: operationId,
-                        assetId: assetId);
-                }
-                catch (Exception ex)
-                {
                     asset.SetAddonState(addonId, previousState);
-                    undoManager.RemoveAction(undoAction);
-                    stopwatch.Stop();
-                    var afterSnapshot = CaptureState();
-                    var afterHash = ComputeStateHash(afterSnapshot);
-                    var errorCode = FindStrictLinkModeException(ex) != null
-                        ? "strict_link_copy_blocked"
-                        : "toggle_failed";
-
-                    LogExperimentEvent(
-                        "AddonToggle",
-                        eventScope: "user",
-                        targetId: addonId,
-                        result: "fail",
-                        durationMs: stopwatch.ElapsedMilliseconds,
-                        beforeHash: beforeHash,
-                        afterHash: afterHash,
-                        errorCode: errorCode,
-                        operationId: operationId,
-                        assetId: assetId);
-
-                    throw;
+                    if (undoAction != null)
+                    {
+                        undoManager.RemoveAction(undoAction);
+                    }
                 }
+                finally
+                {
+                    assetStatesGate.Release();
+                }
+                stopwatch!.Stop();
+                var afterSnapshot = CaptureState();
+                var afterHash = ComputeStateHash(afterSnapshot);
+                var errorCode = FindStrictLinkModeException(ex) != null
+                    ? "strict_link_copy_blocked"
+                    : "toggle_failed";
+
+                LogExperimentEvent(
+                    "AddonToggle",
+                    eventScope: "user",
+                    targetId: addonId,
+                    result: "fail",
+                    durationMs: stopwatch.ElapsedMilliseconds,
+                    beforeHash: beforeHash,
+                    afterHash: afterHash,
+                    errorCode: errorCode,
+                    operationId: operationId,
+                    assetId: assetId);
+
+                throw;
             }
         }
 
@@ -1571,49 +1608,58 @@ namespace GmodAddonManager.Core.Services
                 return;
             }
 
-            var asset = configuration.Assets.FirstOrDefault(a => a.Id == assetId);
-            if (asset == null)
+            assetStatesGate.Wait();
+            try
             {
-                return;
+                RequireNoActiveTrial();
+                var asset = configuration.Assets.FirstOrDefault(a => a.Id == assetId);
+                if (asset == null)
+                {
+                    return;
+                }
+
+                var targetIds = addonIds
+                    .Where(id => !string.IsNullOrWhiteSpace(id))
+                    .Distinct()
+                    .Where(id => asset.ContainsAllAddons() || asset.Addons.Contains(id))
+                    .ToList();
+
+                if (targetIds.Count == 0)
+                {
+                    return;
+                }
+
+                var previousAddonStates = new Dictionary<string, AddonState>();
+                foreach (var addonId in targetIds)
+                {
+                    previousAddonStates[addonId] = asset.GetAddonState(addonId);
+                }
+
+                undoManager.RecordAction(new UndoAction(
+                    UndoActionType.AddonStateChanged,
+                    $"Changed {targetIds.Count} addons to {GetStateDisplayName(state)}")
+                {
+                    AssetId = assetId,
+                    AssetName = asset.Name,
+                    AffectedAddonIds = targetIds,
+                    PreviousAddonStates = previousAddonStates,
+                    NewAddonState = state
+                });
+
+                var total = targetIds.Count;
+                progress?.Report((0, total));
+
+                var current = 0;
+                foreach (var addonId in targetIds)
+                {
+                    asset.SetAddonState(addonId, state);
+                    current++;
+                    progress?.Report((current, total));
+                }
             }
-
-            var targetIds = addonIds
-                .Where(id => !string.IsNullOrWhiteSpace(id))
-                .Distinct()
-                .Where(id => asset.ContainsAllAddons() || asset.Addons.Contains(id))
-                .ToList();
-
-            if (targetIds.Count == 0)
+            finally
             {
-                return;
-            }
-
-            var previousAddonStates = new Dictionary<string, AddonState>();
-            foreach (var addonId in targetIds)
-            {
-                previousAddonStates[addonId] = asset.GetAddonState(addonId);
-            }
-
-            undoManager.RecordAction(new UndoAction(
-                UndoActionType.AddonStateChanged,
-                $"Changed {targetIds.Count} addons to {GetStateDisplayName(state)}")
-            {
-                AssetId = assetId,
-                AssetName = asset.Name,
-                AffectedAddonIds = targetIds,
-                PreviousAddonStates = previousAddonStates,
-                NewAddonState = state
-            });
-
-            var total = targetIds.Count;
-            progress?.Report((0, total));
-
-            var current = 0;
-            foreach (var addonId in targetIds)
-            {
-                asset.SetAddonState(addonId, state);
-                current++;
-                progress?.Report((current, total));
+                assetStatesGate.Release();
             }
         }
         

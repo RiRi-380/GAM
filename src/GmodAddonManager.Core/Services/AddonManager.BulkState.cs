@@ -215,20 +215,34 @@ namespace GmodAddonManager.Core.Services
         public async Task<bool> TryApplyAssetGroupStateAsync(string groupId, AddonState state, AssetStateChangePreview? expected)
         {
             RequireNoActiveTrial();
+            UndoAction? action;
             await assetStatesGate.WaitAsync();
             try
             {
                 RequireNoActiveTrial();
                 if (expected != null && !expected.Matches(PreviewAssetGroupState(groupId, state))) return false;
                 var rollback = CloneConfiguration(configuration);
-                var action = assetGroupService.ApplyGroupState(configuration, groupId, state);
-                await CommitAssetGroupMutationAsync(action, rollback, action != null, "Asset Group state change");
-                return true;
+                try
+                {
+                    action = assetGroupService.ApplyGroupState(configuration, groupId, state);
+                }
+                catch
+                {
+                    RestoreConfigurationSafely(rollback, "Asset Group state change");
+                    throw;
+                }
+                await CommitAssetGroupMutationAsync(action, rollback, "Asset Group state change");
             }
             finally
             {
                 assetStatesGate.Release();
             }
+
+            if (action != null)
+            {
+                await ReconcileRuntimeAfterMutationAsync("Asset Group state change");
+            }
+            return true;
         }
     }
 }
