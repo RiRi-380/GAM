@@ -124,19 +124,6 @@
                                     PointerReleased="OnEntryPointerReleased"
                                     DoubleTapped="OnEntryDoubleTapped"
                                     ToolTip.Tip="{Binding Name}">
-                                <Border.Styles>
-                                    <Style Selector="Border.targetEntry">
-                                        <Setter Property="Background" Value="Transparent"/>
-                                        <Setter Property="BorderBrush" Value="Transparent"/>
-                                    </Style>
-                                    <Style Selector="Border.targetEntry.group">
-                                        <Setter Property="Background" Value="#202A34"/>
-                                    </Style>
-                                    <Style Selector="Border.targetEntry.group:pointerover">
-                                        <Setter Property="Background" Value="#283747"/>
-                                    </Style>
-                                </Border.Styles>
-
                                 <Grid ColumnDefinitions="Auto,*,Auto">
                                     <Border Grid.Column="0"
                                             Width="38"
@@ -269,11 +256,29 @@
                         <Style Selector="ListBoxItem:selected /template/ ContentPresenter">
                             <Setter Property="Background" Value="{DynamicResource SystemControlHighlightListAccentLowBrush}"/>
                         </Style>
+                        <Style Selector="Border.targetEntry">
+                            <Setter Property="Background" Value="Transparent"/>
+                            <Setter Property="BorderBrush" Value="Transparent"/>
+                        </Style>
+                        <Style Selector="Border.targetEntry.group">
+                            <Setter Property="Background" Value="#202A34"/>
+                        </Style>
+                        <Style Selector="Border.targetEntry.group:pointerover">
+                            <Setter Property="Background" Value="#283747"/>
+                        </Style>
                         <Style Selector="ListBoxItem:selected Border.targetEntry">
                             <Setter Property="Background" Value="#344A61"/>
                             <Setter Property="BorderBrush" Value="#4A90E2"/>
                         </Style>
                         <Style Selector="ListBoxItem:selected Border.targetEntry.group">
+                            <Setter Property="Background" Value="#344A61"/>
+                            <Setter Property="BorderBrush" Value="#4A90E2"/>
+                        </Style>
+                        <Style Selector="ListBoxItem:selected:pointerover Border.targetEntry">
+                            <Setter Property="Background" Value="#344A61"/>
+                            <Setter Property="BorderBrush" Value="#4A90E2"/>
+                        </Style>
+                        <Style Selector="ListBoxItem:selected:pointerover Border.targetEntry.group">
                             <Setter Property="Background" Value="#344A61"/>
                             <Setter Property="BorderBrush" Value="#4A90E2"/>
                         </Style>
