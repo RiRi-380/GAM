@@ -35,12 +35,12 @@
 
 ## Release runtime
 - The repository and GitHub Actions use SDK 10.0.405 from `global.json`.
-- GAM v2.4.1 bundles the [Windows x64 .NET 10.0.16 runtime](https://dotnet.microsoft.com/en-us/download/dotnet/10.0). The previous 10.0.10 runtime is covered by [GHSA-p3jp-9v83-76w9](https://github.com/advisories/GHSA-p3jp-9v83-76w9).
+- GAM v2.4.2 bundles the [Windows x64 .NET 10.0.16 runtime](https://dotnet.microsoft.com/en-us/download/dotnet/10.0). The previous 10.0.10 runtime is covered by [GHSA-p3jp-9v83-76w9](https://github.com/advisories/GHSA-p3jp-9v83-76w9).
 - CI and release builds run `scripts/verify-release-notices.ps1 -CheckRuntimeSecurity` against [Microsoft's .NET 10 release feed](https://builds.dotnet.microsoft.com/dotnet/release-metadata/10.0/releases.json). An unavailable feed or a newer stable security update blocks the check. Local packaging can run offline with the pinned checks.
 - Packaging verifies the resolved package inventory, redistributed notices, runtime pack in `.deps.json`, included framework in `.runtimeconfig.json` and SHA-256 hashes of CoreCLR and the Brotli and native compression DLLs. When upgrading the SDK, verify the Windows x64 runtime ZIP against Microsoft's SHA-512, refresh the notices and hashes from that ZIP, and test the published files.
 
 ## Dependency audit snapshot
-- Snapshot date: 2026-12-12
+- Snapshot date: 2026-12-17
 - Command:
   - `dotnet restore GmodAddonManager.sln --locked-mode`
   - `dotnet list GmodAddonManager.sln package --include-transitive --vulnerable --no-restore`
