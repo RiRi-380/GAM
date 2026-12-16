@@ -1436,15 +1436,30 @@ public sealed class Wave3CoreConcurrencyTests : IDisposable
 
         var priorApplyEnteredL2 = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
         var releasePriorApply = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
-        var hookCount = 0;
+        var undoSaveCompleted = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var priorPausedAtL2 = false;
+        var saveCountAfterPause = 0;
 
-        manager.BeforeConfigurationSaveForTestingAsync = async () =>
+        // Pause the prior UpdateAddonStatesAsync strictly inside L2 (after L3 journal pre-save
+        // is already released) so L2 is held while L3 is free for Undo's L1 save.
+        manager.RuntimeWriteObserver = _ =>
         {
-            if (Interlocked.Increment(ref hookCount) == 1)
+            if (!priorPausedAtL2)
             {
+                priorPausedAtL2 = true;
                 priorApplyEnteredL2.TrySetResult(true);
-                await releasePriorApply.Task;
+                releasePriorApply.Task.GetAwaiter().GetResult();
             }
+        };
+        manager.BeforeConfigurationSaveForTestingAsync = () =>
+        {
+            if (priorPausedAtL2 && Interlocked.Increment(ref saveCountAfterPause) == 1)
+            {
+                // UndoLastActionAsync has reached its L1 configuration save while prior holds L2;
+                // once this save finishes, Undo will await L2 behind priorRuntimeTask.
+                undoSaveCompleted.TrySetResult(true);
+            }
+            return Task.CompletedTask;
         };
 
         var uiCompleted = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -1459,9 +1474,11 @@ public sealed class Wave3CoreConcurrencyTests : IDisposable
                     var priorRuntimeTask = manager.UpdateAddonStatesAsync();
                     await priorApplyEnteredL2.Task.WaitAsync(TimeSpan.FromSeconds(5));
 
-                    // Overlap a real UndoLastActionAsync (whose post-commit reconcile awaits L2)
-                    // while priorRuntimeTask holds L2 and awaits a continuation.
+                    // Overlap a real UndoLastActionAsync whose L1 save completes while prior holds L2,
+                    // then release prior L2 only after Undo has progressed toward L2 wait.
                     var undoTask = manager.UndoLastActionAsync();
+                    await undoSaveCompleted.Task.WaitAsync(TimeSpan.FromSeconds(5));
+                    await Task.Delay(50);
                     releasePriorApply.TrySetResult(true);
 
                     await Task.WhenAll(priorRuntimeTask, undoTask);
@@ -1496,6 +1513,157 @@ public sealed class Wave3CoreConcurrencyTests : IDisposable
         finally
         {
             releasePriorApply.TrySetResult(true);
+            manager.RuntimeWriteObserver = null;
+            manager.BeforeConfigurationSaveForTestingAsync = null;
+        }
+    }
+
+    [Fact]
+    public async Task GamImport_ConcurrentEnableAssetSuppressRecording_DoesNotDropImportUndoReservation()
+    {
+        using var manager = CreateManager();
+        await manager.InitializeAsync();
+        var otherAsset = await manager.CreateAssetAsync("Other Asset");
+        await manager.AddAddonsToAssetBatchAsync(otherAsset.Id, ["200"]);
+        await manager.DisableAssetAsync(otherAsset.Id);
+        manager.GetUndoManager().Clear();
+        new GmodAddonStateStore(gmodRootPath).WriteDisabledIds([]);
+
+        var gamPath = Path.Combine(rootPath, "concurrent-suppress.gam");
+        await new GamAssetFileService().WriteAsync(
+            gamPath,
+            new GamAssetDocument(
+                "Concurrent Import Asset",
+                GamAssetDocumentState.Excluded,
+                GamAssetDocumentMembership.Fixed(["100"])));
+        var preview = await manager.PreviewGamFileImportAsync(gamPath);
+        var impact = manager.PreviewGamImportRuntimeImpact(preview);
+
+        var enableEnteredL2 = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseEnableL2 = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var pausedOnce = false;
+        manager.RuntimeWriteObserver = _ =>
+        {
+            if (!pausedOnce)
+            {
+                pausedOnce = true;
+                enableEnteredL2.TrySetResult(true);
+                releaseEnableL2.Task.GetAwaiter().GetResult();
+            }
+        };
+
+        try
+        {
+            // EnableAssetAsync holds UndoManager.SuppressRecording() across its L2 UpdateAddonStatesAsync.
+            var enableTask = manager.EnableAssetAsync(otherAsset.Id);
+            await enableEnteredL2.Task.WaitAsync(TimeSpan.FromSeconds(5));
+
+            // Start a concurrent .gam import while EnableAssetAsync is suppressing recording in its async flow.
+            var importTask = manager.ImportGamFileAsync(preview, singleAssetName: null, confirmedImpact: impact);
+            await Task.Delay(100);
+            releaseEnableL2.TrySetResult(true);
+
+            await Task.WhenAll(enableTask, importTask).WaitAsync(TimeSpan.FromSeconds(10));
+            Assert.True(manager.AssetNameExists("Concurrent Import Asset"));
+            Assert.Contains("100", new GmodAddonStateStore(gmodRootPath).ReadSnapshot().DisabledIds);
+
+            // The import's Undo reservation must NOT have been dropped by EnableAssetAsync's SuppressRecording.
+            var undone = await manager.UndoLastActionAsync();
+            Assert.True(undone);
+            Assert.False(manager.AssetNameExists("Concurrent Import Asset"));
+            Assert.DoesNotContain("100", new GmodAddonStateStore(gmodRootPath).ReadSnapshot().DisabledIds);
+        }
+        finally
+        {
+            releaseEnableL2.TrySetResult(true);
+            manager.RuntimeWriteObserver = null;
+        }
+    }
+
+    [Fact]
+    public async Task GamSingleAndBundleImport_ActualJournalFinalizeSaveFailure_StillAllowsUndoToRestoreNoMount()
+    {
+        using var manager = CreateManager();
+        await manager.InitializeAsync();
+        new GmodAddonStateStore(gmodRootPath).WriteDisabledIds([]);
+
+        // 1. Single .gam import with real IOException on the post-write journal finalization save.
+        var singlePath = Path.Combine(rootPath, "single-real-finalize-fail.gam");
+        await new GamAssetFileService().WriteAsync(
+            singlePath,
+            new GamAssetDocument(
+                "Single Real Finalize Fail",
+                GamAssetDocumentState.Excluded,
+                GamAssetDocumentMembership.Fixed(["100"])));
+        var singlePreview = await manager.PreviewGamFileImportAsync(singlePath);
+        var singleImpact = manager.PreviewGamImportRuntimeImpact(singlePreview);
+
+        var failNextSaveAfterWrite = false;
+        manager.RuntimeWriteObserver = _ => failNextSaveAfterWrite = true;
+        manager.BeforeConfigurationSaveForTestingAsync = () =>
+        {
+            if (failNextSaveAfterWrite)
+            {
+                failNextSaveAfterWrite = false;
+                throw new IOException("Simulated real journal finalization save failure");
+            }
+            return Task.CompletedTask;
+        };
+
+        try
+        {
+            var singleResult = await manager.ImportGamFileAsync(singlePreview, singleAssetName: null, confirmedImpact: singleImpact);
+            Assert.True(singleResult.RuntimeApplySkipped);
+            Assert.Contains("100", new GmodAddonStateStore(gmodRootPath).ReadSnapshot().DisabledIds);
+
+            manager.RuntimeWriteObserver = null;
+            manager.BeforeConfigurationSaveForTestingAsync = null;
+            Assert.True(await manager.UndoLastActionAsync());
+            Assert.False(manager.AssetNameExists("Single Real Finalize Fail"));
+            Assert.DoesNotContain("100", new GmodAddonStateStore(gmodRootPath).ReadSnapshot().DisabledIds);
+
+            // 2. Bundle .gam import with real IOException on the post-write journal finalization save.
+            var bundlePath = Path.Combine(rootPath, "bundle-real-finalize-fail.gam");
+            var bundleDoc = new GamAssetBundleDocument(
+                new[]
+                {
+                    new GamAssetBundleAsset(
+                        "asset-1",
+                        "Bundle Real Finalize Fail",
+                        GamAssetDocumentState.Excluded,
+                        GamAssetDocumentMembership.Fixed(["100"]))
+                },
+                Array.Empty<GamAssetBundleGroup>(),
+                new[] { new GamAssetBundleEntryReference(GamAssetBundleEntryKind.Asset, "asset-1") });
+            await new GamAssetFileService().WriteBundleAsync(bundlePath, bundleDoc);
+            var bundlePreview = await manager.PreviewGamFileImportAsync(bundlePath);
+            var bundleImpact = manager.PreviewGamImportRuntimeImpact(bundlePreview);
+
+            failNextSaveAfterWrite = false;
+            manager.RuntimeWriteObserver = _ => failNextSaveAfterWrite = true;
+            manager.BeforeConfigurationSaveForTestingAsync = () =>
+            {
+                if (failNextSaveAfterWrite)
+                {
+                    failNextSaveAfterWrite = false;
+                    throw new IOException("Simulated real bundle journal finalization save failure");
+                }
+                return Task.CompletedTask;
+            };
+
+            var bundleResult = await manager.ImportGamFileAsync(bundlePreview, singleAssetName: null, confirmedImpact: bundleImpact);
+            Assert.True(bundleResult.RuntimeApplySkipped);
+            Assert.Contains("100", new GmodAddonStateStore(gmodRootPath).ReadSnapshot().DisabledIds);
+
+            manager.RuntimeWriteObserver = null;
+            manager.BeforeConfigurationSaveForTestingAsync = null;
+            Assert.True(await manager.UndoLastActionAsync());
+            Assert.False(manager.AssetNameExists("Bundle Real Finalize Fail"));
+            Assert.DoesNotContain("100", new GmodAddonStateStore(gmodRootPath).ReadSnapshot().DisabledIds);
+        }
+        finally
+        {
+            manager.RuntimeWriteObserver = null;
             manager.BeforeConfigurationSaveForTestingAsync = null;
         }
     }

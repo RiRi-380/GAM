@@ -10,7 +10,7 @@ namespace GmodAddonManager.Core.Services
     {
         private readonly Stack<UndoAction> undoStack;
         private const int MaxUndoStackSize = 50;
-        private int suppressRecordingCount;
+        private readonly AsyncLocal<int> suppressRecordingDepth = new AsyncLocal<int>();
         
         public UndoManager()
         {
@@ -49,29 +49,32 @@ namespace GmodAddonManager.Core.Services
         /// </summary>
         public IDisposable SuppressRecording()
         {
-            Interlocked.Increment(ref suppressRecordingCount);
-            return new RecordingSuppression(this);
+            var previousDepth = suppressRecordingDepth.Value;
+            suppressRecordingDepth.Value = previousDepth + 1;
+            return new RecordingSuppression(this, previousDepth);
         }
 
-        private void EndSuppressRecording()
+        private void EndSuppressRecording(int previousDepth)
         {
-            Interlocked.Decrement(ref suppressRecordingCount);
+            suppressRecordingDepth.Value = previousDepth;
         }
 
-        private bool IsRecordingSuppressed => Volatile.Read(ref suppressRecordingCount) > 0;
+        private bool IsRecordingSuppressed => suppressRecordingDepth.Value > 0;
 
         private sealed class RecordingSuppression : IDisposable
         {
             private UndoManager? owner;
+            private readonly int previousDepth;
 
-            public RecordingSuppression(UndoManager owner)
+            public RecordingSuppression(UndoManager owner, int previousDepth)
             {
                 this.owner = owner;
+                this.previousDepth = previousDepth;
             }
 
             public void Dispose()
             {
-                owner?.EndSuppressRecording();
+                owner?.EndSuppressRecording(previousDepth);
                 owner = null;
             }
         }

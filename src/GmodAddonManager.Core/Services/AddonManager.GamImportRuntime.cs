@@ -133,11 +133,13 @@ namespace GmodAddonManager.Core.Services
                 return (true, false);
             }
 
+            var writeTracker = new RuntimeWriteTracker();
             try
             {
                 var result = await UpdateAddonStatesWithResultAsync(
                     allowConflictSupersede: true,
-                    approvedImportImpact: impact).ConfigureAwait(false);
+                    approvedImportImpact: impact,
+                    runtimeWriteTracker: writeTracker).ConfigureAwait(false);
                 if (result.FailureCode == GamImportImpactChangedFailureCode)
                 {
                     SafeLogWarning(
@@ -152,7 +154,7 @@ namespace GmodAddonManager.Core.Services
                 }
 
                 var succeededOrDeferred = result.Succeeded || result.FailureCode == "gmod_running_deferred";
-                var runtimeEffectPossible = succeededOrDeferred || result.RuntimeFileWritten;
+                var runtimeEffectPossible = succeededOrDeferred || result.RuntimeFileWritten || writeTracker.RuntimeFileWritten;
                 return (succeededOrDeferred, runtimeEffectPossible);
             }
             catch (Exception ex)
@@ -164,7 +166,7 @@ namespace GmodAddonManager.Core.Services
                     ex,
                     "The import was saved, but applying its runtime changes failed.",
                     ErrorSeverity.Warning);
-                return (false, false);
+                return (false, writeTracker.RuntimeFileWritten);
             }
         }
     }

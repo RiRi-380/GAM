@@ -30,11 +30,19 @@ namespace GmodAddonManager.Core.Services
             return result.Succeeded;
         }
 
+        internal sealed class RuntimeWriteTracker
+        {
+            private int _runtimeFileWritten;
+            public bool RuntimeFileWritten => Volatile.Read(ref _runtimeFileWritten) != 0;
+            public void MarkRuntimeFileWritten() => Interlocked.Exchange(ref _runtimeFileWritten, 1);
+        }
+
         internal async Task<RuntimeApplyAttemptResult> UpdateAddonStatesWithResultAsync(
             IProgress<(int current, int total)>? progress = null,
             bool allowConflictSupersede = false,
             GamImportRuntimeImpact? approvedImportImpact = null,
-            bool allowDeferral = true)
+            bool allowDeferral = true,
+            RuntimeWriteTracker? runtimeWriteTracker = null)
         {
             // Capture before the first await and the running check. A later
             // enqueue may carry a newer intent even when timestamps coincide.
@@ -90,7 +98,8 @@ namespace GmodAddonManager.Core.Services
                         allowConflictSupersede: allowConflictSupersede,
                         approvedImportImpact: approvedImportImpact,
                         allowDeferral: allowDeferral,
-                        runtimeApplyAlreadyQueued: pendingAtStart.Marker != null).ConfigureAwait(false);
+                        runtimeApplyAlreadyQueued: pendingAtStart.Marker != null,
+                        runtimeWriteTracker: runtimeWriteTracker).ConfigureAwait(false);
                     if (result.Succeeded && result.AppliedFullConfiguration)
                     {
                         RecordCompletedFullApplyLocked(
@@ -897,7 +906,8 @@ namespace GmodAddonManager.Core.Services
             Dictionary<string, bool> expectedStates,
             bool allowConflictSupersede,
             bool allowDeferral = true,
-            bool scoped = false)
+            bool scoped = false,
+            RuntimeWriteTracker? runtimeWriteTracker = null)
         {
             if (expectedStates == null || expectedStates.Count == 0)
             {
@@ -930,7 +940,8 @@ namespace GmodAddonManager.Core.Services
                 filteredStates,
                 () => gmodAddonStateStore.SetEnabledBulk(filteredStates),
                 "UpdateAddonStates",
-                oneTime: scoped || !allowDeferral).ConfigureAwait(false);
+                oneTime: scoped || !allowDeferral,
+                runtimeWriteTracker: runtimeWriteTracker).ConfigureAwait(false);
         }
 
         private bool TryPersistSingleAddonRuntimeState(string addonId, bool enabled, string operationName)
@@ -965,7 +976,8 @@ namespace GmodAddonManager.Core.Services
             Func<bool> writeRuntimeState,
             string operationName,
             string? restoreSourceHash = null,
-            bool oneTime = false)
+            bool oneTime = false,
+            RuntimeWriteTracker? runtimeWriteTracker = null)
         {
             if (gmodAddonStateStore == null)
             {
@@ -1076,6 +1088,11 @@ namespace GmodAddonManager.Core.Services
                     operationName);
                 return (false, null, false);
             }
+
+            // Record the physical file mutation immediately on the caller's tracker so any
+            // subsequent exception (observer, journal finalization, state match, or logging)
+            // can never erase the fact that addonnomount.txt already changed.
+            runtimeWriteTracker?.MarkRuntimeFileWritten();
 
             // addonnomount.txt has already been written. Any subsequent observer or
             // journal-finalization failure must report RuntimeFileWritten = true so
@@ -1287,7 +1304,8 @@ namespace GmodAddonManager.Core.Services
             GamImportRuntimeImpact? approvedImportImpact = null,
             ISet<string>? runtimeScope = null,
             bool allowDeferral = true,
-            bool runtimeApplyAlreadyQueued = false)
+            bool runtimeApplyAlreadyQueued = false,
+            RuntimeWriteTracker? runtimeWriteTracker = null)
         {
             if (HasActiveTrial)
                 throw new InvalidOperationException("Restore the addon trial before applying addon states.");
@@ -1524,7 +1542,8 @@ namespace GmodAddonManager.Core.Services
                         statesToApply,
                         allowConflictSupersede,
                         allowDeferral,
-                        scoped: runtimeScope != null).ConfigureAwait(false);
+                        scoped: runtimeScope != null,
+                        runtimeWriteTracker: runtimeWriteTracker).ConfigureAwait(false);
                     runtimeWriteSucceeded = bulkWriteResult.Succeeded;
                     runtimeFileWritten = bulkWriteResult.RuntimeFileWritten;
                     runtimeWriteFailureCode = bulkWriteResult.FailureCode;
