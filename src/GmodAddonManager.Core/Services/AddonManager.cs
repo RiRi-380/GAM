@@ -1513,7 +1513,7 @@ namespace GmodAddonManager.Core.Services
             var targetStates = BuildExpectedStatesForAssets(
                 GetCommittedAssetsSnapshotForRuntime(),
                 pendingIds);
-            var (succeeded, _) = await ApplyAddonStateStoreBulkAsync(
+            var (succeeded, _, _) = await ApplyAddonStateStoreBulkAsync(
                 targetStates,
                 allowConflictSupersede: false,
                 allowDeferral,

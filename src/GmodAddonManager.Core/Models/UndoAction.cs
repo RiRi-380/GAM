@@ -61,6 +61,7 @@ namespace GmodAddonManager.Core.Models
         public bool? IsAssetToggle { get; set; }
         public AddonState? AddonState { get; set; }  // AddonAddedToAsset/AddonRemovedFromAsset用
         public List<string>? AffectedAddonIds { get; set; }
+        internal bool IsPendingRuntimeCommit { get; set; }
         public List<string>? AffectedAssetIds { get; set; }
         public Dictionary<string, AddonState>? PreviousAddonStates { get; set; }
         public Dictionary<string, AddonState>? PreviousAssetStates { get; set; }

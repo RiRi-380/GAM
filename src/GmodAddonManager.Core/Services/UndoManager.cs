@@ -116,7 +116,13 @@ namespace GmodAddonManager.Core.Services
         /// </summary>
         public UndoAction? PeekLastAction()
         {
-            return undoStack.Count > 0 ? undoStack.Peek() : null;
+            if (undoStack.Count == 0)
+            {
+                return null;
+            }
+
+            var top = undoStack.Peek();
+            return top.IsPendingRuntimeCommit ? null : top;
         }
         
         /// <summary>
@@ -124,7 +130,7 @@ namespace GmodAddonManager.Core.Services
         /// </summary>
         public UndoAction? PopLastAction()
         {
-            if (undoStack.Count > 0)
+            if (undoStack.Count > 0 && !undoStack.Peek().IsPendingRuntimeCommit)
             {
                 var action = undoStack.Pop();
                 return action;
@@ -135,14 +141,14 @@ namespace GmodAddonManager.Core.Services
         /// <summary>
         /// Undo可能な操作があるか
         /// </summary>
-        public bool CanUndo => undoStack.Count > 0;
+        public bool CanUndo => undoStack.Count > 0 && !undoStack.Peek().IsPendingRuntimeCommit;
         
         /// <summary>
         /// Undo履歴を取得
         /// </summary>
         public List<UndoAction> GetHistory(int count = 10)
         {
-            return undoStack.Take(count).ToList();
+            return undoStack.Where(item => !item.IsPendingRuntimeCommit).Take(count).ToList();
         }
         
         /// <summary>

@@ -1496,7 +1496,8 @@ namespace GmodAddonManager.Core.Services
                     }
                     else
                     {
-                        config = liveConfig;
+                        throw new InvalidOperationException(
+                            "Configuration was reloaded repeatedly during workshop scan; scan aborted without mutating configuration.");
                     }
                 }
 

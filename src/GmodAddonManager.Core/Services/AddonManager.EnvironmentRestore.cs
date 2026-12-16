@@ -61,7 +61,7 @@ public partial class AddonManager
                 return latest.IsValidFormat && latest.SemanticHash == current.MountHash &&
                     latest.PhysicalHash == sourceHash;
             }
-            var (restoreWriteSucceeded, _) = await ExecuteJournaledRuntimeWriteAsync(
+            var (restoreWriteSucceeded, _, _) = await ExecuteJournaledRuntimeWriteAsync(
                 changes,
                 () => gmodAddonStateStore.SetEnabledBulk(changes, out _, AllowCommit),
                 "RestoreEnvironment",

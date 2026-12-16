@@ -508,11 +508,12 @@ namespace GmodAddonManager.Core.Services
                     RecordImportUndoScope(undoAction, new[] { asset }, rollbackConfiguration.Assets, snapshot, impact);
                     if (impact.IsKnown && impact.Changes.Count > 0)
                     {
-                        // Defer recording this UndoAction until runtime apply/deferral resolves
-                        // so a concurrent UndoLastActionAsync cannot consume it with an empty
-                        // AffectedAddonIds scope and leave addonnomount.txt mutated.
+                        // Reserve the Undo slot at commit time in pending state so history order
+                        // and ResetManagerAsync clears are respected, while preventing premature
+                        // consumption with an empty AffectedAddonIds scope during runtime apply.
                         plannedUndoAddonIds = undoAction.AffectedAddonIds?.ToList() ?? new List<string>();
                         undoAction.AffectedAddonIds = new List<string>();
+                        undoAction.IsPendingRuntimeCommit = true;
                     }
                     await SaveConfigurationFromTransactionAsync(tx);
                 }
@@ -523,33 +524,33 @@ namespace GmodAddonManager.Core.Services
                     throw;
                 }
 
-                if (plannedUndoAddonIds == null)
-                {
-                    undoManager.RecordAction(undoAction);
-                }
+                undoManager.RecordAction(undoAction);
             }
             finally
             {
                 assetStatesGate.Release();
             }
 
-            var runtimeAppliedOrDeferred = false;
+            var runtimeOutcome = (RuntimeApplySucceeded: true, RuntimeEffectPossible: false);
             try
             {
-                runtimeAppliedOrDeferred = await ApplyGamImportRuntimeImpactAsync(impact);
+                runtimeOutcome = await ApplyGamImportRuntimeImpactAsync(impact);
             }
             finally
             {
                 if (plannedUndoAddonIds != null && undoAction != null)
                 {
-                    await assetStatesGate.WaitAsync();
+                    await assetStatesGate.WaitAsync().ConfigureAwait(false);
                     try
                     {
-                        if (runtimeAppliedOrDeferred)
+                        if (undoManager.ContainsAction(undoAction))
                         {
-                            undoAction.AffectedAddonIds = plannedUndoAddonIds;
+                            if (runtimeOutcome.RuntimeEffectPossible)
+                            {
+                                undoAction.AffectedAddonIds = plannedUndoAddonIds;
+                            }
+                            undoAction.IsPendingRuntimeCommit = false;
                         }
-                        undoManager.RecordAction(undoAction);
                     }
                     finally
                     {
@@ -557,7 +558,7 @@ namespace GmodAddonManager.Core.Services
                     }
                 }
             }
-            var runtimeApplySkipped = !runtimeAppliedOrDeferred;
+            var runtimeApplySkipped = !runtimeOutcome.RuntimeApplySucceeded;
             return (asset, runtimeApplySkipped);
         }
 
@@ -748,11 +749,12 @@ namespace GmodAddonManager.Core.Services
                 RecordImportUndoScope(undoAction, importedAssets, rollbackConfiguration.Assets, snapshot, impact);
                 if (impact.IsKnown && impact.Changes.Count > 0)
                 {
-                    // Defer recording this UndoAction until runtime apply/deferral resolves
-                    // so a concurrent UndoLastActionAsync cannot consume it with an empty
-                    // AffectedAddonIds scope and leave addonnomount.txt mutated.
+                    // Reserve the Undo slot at commit time in pending state so history order
+                    // and ResetManagerAsync clears are respected, while preventing premature
+                    // consumption with an empty AffectedAddonIds scope during runtime apply.
                     plannedUndoAddonIds = undoAction.AffectedAddonIds?.ToList() ?? new List<string>();
                     undoAction.AffectedAddonIds = new List<string>();
+                    undoAction.IsPendingRuntimeCommit = true;
                 }
                 await SaveConfigurationFromTransactionAsync(tx);
             }
@@ -766,33 +768,33 @@ namespace GmodAddonManager.Core.Services
                 throw;
             }
 
-                if (plannedUndoAddonIds == null)
-                {
-                    undoManager.RecordAction(undoAction);
-                }
+                undoManager.RecordAction(undoAction);
             }
             finally
             {
                 assetStatesGate.Release();
             }
 
-            var runtimeAppliedOrDeferred = false;
+            var runtimeOutcome = (RuntimeApplySucceeded: true, RuntimeEffectPossible: false);
             try
             {
-                runtimeAppliedOrDeferred = await ApplyGamImportRuntimeImpactAsync(impact);
+                runtimeOutcome = await ApplyGamImportRuntimeImpactAsync(impact);
             }
             finally
             {
                 if (plannedUndoAddonIds != null && undoAction != null)
                 {
-                    await assetStatesGate.WaitAsync();
+                    await assetStatesGate.WaitAsync().ConfigureAwait(false);
                     try
                     {
-                        if (runtimeAppliedOrDeferred)
+                        if (undoManager.ContainsAction(undoAction))
                         {
-                            undoAction.AffectedAddonIds = plannedUndoAddonIds;
+                            if (runtimeOutcome.RuntimeEffectPossible)
+                            {
+                                undoAction.AffectedAddonIds = plannedUndoAddonIds;
+                            }
+                            undoAction.IsPendingRuntimeCommit = false;
                         }
-                        undoManager.RecordAction(undoAction);
                     }
                     finally
                     {
@@ -800,7 +802,7 @@ namespace GmodAddonManager.Core.Services
                     }
                 }
             }
-            var runtimeApplySkipped = !runtimeAppliedOrDeferred;
+            var runtimeApplySkipped = !runtimeOutcome.RuntimeApplySucceeded;
 
             return new GamAssetImportResult(
                 importedAssets,

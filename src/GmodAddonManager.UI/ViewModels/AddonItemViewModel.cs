@@ -1770,7 +1770,7 @@ public sealed class AddonItemViewModel : ViewModelBase, IDisposable
             }
             else
             {
-                applied = !disposed && loadGeneration == Volatile.Read(ref thumbnailLoadGeneration);
+                applied = false;
             }
 
             return applied;

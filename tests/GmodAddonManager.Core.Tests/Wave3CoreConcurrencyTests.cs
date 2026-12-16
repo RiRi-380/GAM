@@ -1313,8 +1313,9 @@ public sealed class Wave3CoreConcurrencyTests : IDisposable
         var impact = manager.PreviewGamImportRuntimeImpact(preview);
         Assert.Single(impact.Changes);
 
-        // Make post-commit runtime apply throw inside RuntimeWriteObserver AND make both warning/error sinks throw.
-        manager.RuntimeWriteObserver = _ => throw new IOException("Simulated runtime write failure after .gam commit");
+        // Make post-commit runtime apply fail AFTER addonnomount.txt has already been written
+        // (via RuntimeWriteObserver) AND make both warning/error sinks throw.
+        manager.RuntimeWriteObserver = _ => throw new IOException("Simulated runtime journal failure after .gam write");
         throwPostCommit = true;
         try
         {
@@ -1322,21 +1323,180 @@ public sealed class Wave3CoreConcurrencyTests : IDisposable
             Assert.True(result.RuntimeApplySkipped);
             Assert.Single(result.Assets);
             Assert.True(manager.AssetNameExists("Imported Safe Asset"));
+            Assert.Contains("100", new GmodAddonStateStore(gmodRootPath).ReadSnapshot().DisabledIds);
 
-            // Undo action recorded for the skipped runtime apply must remain config-only (empty AffectedAddonIds).
+            // Because addonnomount.txt was actually mutated before journal finalization failed,
+            // the recorded Undo must retain AffectedAddonIds so real UndoLastActionAsync restores it.
             var undoAction = manager.GetUndoManager().PeekLastAction();
             Assert.NotNull(undoAction);
-            Assert.Empty(undoAction!.AffectedAddonIds ?? new List<string>());
+            Assert.Contains("100", undoAction!.AffectedAddonIds ?? new List<string>());
 
-            // Durable config.json must reload cleanly with the committed import intact.
+            throwPostCommit = false;
+            manager.RuntimeWriteObserver = null;
+            var undone = await manager.UndoLastActionAsync();
+            Assert.True(undone);
+            Assert.False(manager.AssetNameExists("Imported Safe Asset"));
+            Assert.DoesNotContain("100", new GmodAddonStateStore(gmodRootPath).ReadSnapshot().DisabledIds);
+
+            // Durable config.json must reload cleanly with the undone state intact.
             using var reloaded = CreateManager();
             await reloaded.InitializeAsync();
-            Assert.True(reloaded.AssetNameExists("Imported Safe Asset"));
+            Assert.False(reloaded.AssetNameExists("Imported Safe Asset"));
         }
         finally
         {
             throwPostCommit = false;
             manager.RuntimeWriteObserver = null;
+        }
+    }
+
+    [Fact]
+    public async Task GamBundleImport_JournalFinalizeFailureAfterWrite_UndoRestoresNoMountAndResetDoesNotRevivePendingUndo()
+    {
+        using var manager = CreateManager();
+        await manager.InitializeAsync();
+        new GmodAddonStateStore(gmodRootPath).WriteDisabledIds([]);
+
+        var bundlePath = Path.Combine(rootPath, "bundle-journal-fail.gam");
+        var bundleDoc = new GamAssetBundleDocument(
+            new[]
+            {
+                new GamAssetBundleAsset(
+                    "asset-1",
+                    "Bundle Excluded Asset",
+                    GamAssetDocumentState.Excluded,
+                    GamAssetDocumentMembership.Fixed(["100"]))
+            },
+            Array.Empty<GamAssetBundleGroup>(),
+            new[] { new GamAssetBundleEntryReference(GamAssetBundleEntryKind.Asset, "asset-1") });
+        await new GamAssetFileService().WriteBundleAsync(bundlePath, bundleDoc);
+        var preview = await manager.PreviewGamFileImportAsync(bundlePath);
+        var impact = manager.PreviewGamImportRuntimeImpact(preview);
+        Assert.Single(impact.Changes);
+
+        manager.RuntimeWriteObserver = _ => throw new IOException("Simulated bundle journal finalization failure after write");
+        try
+        {
+            var result = await manager.ImportGamFileAsync(preview, singleAssetName: null, confirmedImpact: impact);
+            Assert.True(result.RuntimeApplySkipped);
+            Assert.Contains("100", new GmodAddonStateStore(gmodRootPath).ReadSnapshot().DisabledIds);
+
+            manager.RuntimeWriteObserver = null;
+            var undone = await manager.UndoLastActionAsync();
+            Assert.True(undone);
+            Assert.False(manager.AssetNameExists("Bundle Excluded Asset"));
+            Assert.DoesNotContain("100", new GmodAddonStateStore(gmodRootPath).ReadSnapshot().DisabledIds);
+        }
+        finally
+        {
+            manager.RuntimeWriteObserver = null;
+        }
+
+        // Verify that clearing Undo history via ResetManagerAsync while import runtime apply is in flight
+        // never revives a stale UndoAction when the import finishes.
+        var preview2 = await manager.PreviewGamFileImportAsync(bundlePath);
+        var impact2 = manager.PreviewGamImportRuntimeImpact(preview2);
+        var observerEntered = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseObserver = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        manager.RuntimeWriteObserver = _ =>
+        {
+            observerEntered.TrySetResult(true);
+            releaseObserver.Task.GetAwaiter().GetResult();
+        };
+
+        try
+        {
+            var importTask = manager.ImportGamFileAsync(preview2, singleAssetName: null, confirmedImpact: impact2);
+            await observerEntered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+
+            // Clear undo history directly as ResetManagerAsync does while runtime apply is mid-flight.
+            manager.GetUndoManager().Clear();
+            releaseObserver.TrySetResult(true);
+
+            await importTask.WaitAsync(TimeSpan.FromSeconds(5));
+            Assert.False(manager.GetUndoManager().CanUndo);
+            Assert.Null(manager.GetUndoManager().PeekLastAction());
+        }
+        finally
+        {
+            releaseObserver.TrySetResult(true);
+            manager.RuntimeWriteObserver = null;
+        }
+    }
+
+    [Fact]
+    public async Task UndoLastActionAsync_WithSingleThreadUiSyncContextAndPausedPriorRuntimeApply_DoesNotDeadlock()
+    {
+        using var manager = CreateManager();
+        await manager.InitializeAsync();
+        var asset = await manager.CreateAssetAsync("UI L2 Undo Asset");
+        await manager.AddAddonsToAssetBatchAsync(asset.Id, ["100"]);
+        await manager.ApplyAssetDefaultStateAsync(asset.Id, AddonState.Excluded);
+        Assert.Contains("100", new GmodAddonStateStore(gmodRootPath).ReadSnapshot().DisabledIds);
+
+        var priorApplyEnteredL2 = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releasePriorApply = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var hookCount = 0;
+
+        manager.BeforeConfigurationSaveForTestingAsync = async () =>
+        {
+            if (Interlocked.Increment(ref hookCount) == 1)
+            {
+                priorApplyEnteredL2.TrySetResult(true);
+                await releasePriorApply.Task;
+            }
+        };
+
+        var uiCompleted = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var uiThread = new Thread(() =>
+        {
+            using var syncContext = new SingleThreadPumpSynchronizationContext();
+            SynchronizationContext.SetSynchronizationContext(syncContext);
+            try
+            {
+                async Task RunOnUiAsync()
+                {
+                    var priorRuntimeTask = manager.UpdateAddonStatesAsync();
+                    await priorApplyEnteredL2.Task.WaitAsync(TimeSpan.FromSeconds(5));
+
+                    // Overlap a real UndoLastActionAsync (whose post-commit reconcile awaits L2)
+                    // while priorRuntimeTask holds L2 and awaits a continuation.
+                    var undoTask = manager.UndoLastActionAsync();
+                    releasePriorApply.TrySetResult(true);
+
+                    await Task.WhenAll(priorRuntimeTask, undoTask);
+                    Assert.True(await undoTask);
+                }
+
+                var runTask = RunOnUiAsync();
+                runTask.ContinueWith(_ => syncContext.Complete(), TaskScheduler.Default);
+                syncContext.RunLoop();
+                runTask.GetAwaiter().GetResult();
+                uiCompleted.TrySetResult(true);
+            }
+            catch (Exception ex)
+            {
+                uiCompleted.TrySetException(ex);
+            }
+            finally
+            {
+                SynchronizationContext.SetSynchronizationContext(null);
+            }
+        })
+        {
+            IsBackground = true
+        };
+
+        try
+        {
+            uiThread.Start();
+            await uiCompleted.Task.WaitAsync(TimeSpan.FromSeconds(10));
+            Assert.DoesNotContain("100", new GmodAddonStateStore(gmodRootPath).ReadSnapshot().DisabledIds);
+        }
+        finally
+        {
+            releasePriorApply.TrySetResult(true);
+            manager.BeforeConfigurationSaveForTestingAsync = null;
         }
     }
 

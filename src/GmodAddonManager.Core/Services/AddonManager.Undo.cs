@@ -702,11 +702,11 @@ namespace GmodAddonManager.Core.Services
                 }
                 else if (requiresRuntimeReconcile)
                 {
-                    postCommitReconcile = () =>
+                    postCommitReconcile = async () =>
                     {
                         try
                         {
-                            UpdateAddonStates();
+                            await EnsureAddonStatesUpdatedAsync().ConfigureAwait(false);
                         }
                         catch (Exception ex)
                         {
@@ -718,7 +718,6 @@ namespace GmodAddonManager.Core.Services
                                 "Undo was saved; runtime reconciliation was queued",
                                 ErrorSeverity.Warning);
                         }
-                        return Task.CompletedTask;
                     };
                 }
 

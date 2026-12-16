@@ -125,18 +125,19 @@ namespace GmodAddonManager.Core.Services
                     BuildExpectedStatesForAssets(GetCommittedAssetsSnapshotForRuntime(), subscribed)));
         }
 
-        private async Task<bool> ApplyGamImportRuntimeImpactAsync(GamImportRuntimeImpact impact)
+        private async Task<(bool RuntimeApplySucceeded, bool RuntimeEffectPossible)> ApplyGamImportRuntimeImpactAsync(
+            GamImportRuntimeImpact impact)
         {
             if (!impact.IsKnown || impact.Changes.Count == 0)
             {
-                return true;
+                return (true, false);
             }
 
             try
             {
                 var result = await UpdateAddonStatesWithResultAsync(
                     allowConflictSupersede: true,
-                    approvedImportImpact: impact);
+                    approvedImportImpact: impact).ConfigureAwait(false);
                 if (result.FailureCode == GamImportImpactChangedFailureCode)
                 {
                     SafeLogWarning(
@@ -150,7 +151,9 @@ namespace GmodAddonManager.Core.Services
                         "ImportGamFile");
                 }
 
-                return result.Succeeded || result.FailureCode == "gmod_running_deferred";
+                var succeededOrDeferred = result.Succeeded || result.FailureCode == "gmod_running_deferred";
+                var runtimeEffectPossible = succeededOrDeferred || result.RuntimeFileWritten;
+                return (succeededOrDeferred, runtimeEffectPossible);
             }
             catch (Exception ex)
             {
@@ -161,7 +164,7 @@ namespace GmodAddonManager.Core.Services
                     ex,
                     "The import was saved, but applying its runtime changes failed.",
                     ErrorSeverity.Warning);
-                return false;
+                return (false, false);
             }
         }
     }

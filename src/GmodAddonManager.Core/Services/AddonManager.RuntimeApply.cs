@@ -50,13 +50,13 @@ namespace GmodAddonManager.Core.Services
                     ex => SafeLogWarning($"Runtime progress callback failed: {ex.Message}", "UpdateAddonStates"))
                 : null;
 
-            await _runtimeReconcileGate.WaitAsync();
+            await _runtimeReconcileGate.WaitAsync().ConfigureAwait(false);
             try
             {
                 if (HasActiveTrial)
                     return new RuntimeApplyAttemptResult(false, "addon_trial_active");
 
-                await SaveConfigurationImmediatelyAsync();
+                await SaveConfigurationImmediatelyAsync().ConfigureAwait(false);
 
                 if (approvedImportImpact != null &&
                     !IsApprovedGamImportImpactCurrent(approvedImportImpact))
@@ -90,7 +90,7 @@ namespace GmodAddonManager.Core.Services
                         allowConflictSupersede: allowConflictSupersede,
                         approvedImportImpact: approvedImportImpact,
                         allowDeferral: allowDeferral,
-                        runtimeApplyAlreadyQueued: pendingAtStart.Marker != null);
+                        runtimeApplyAlreadyQueued: pendingAtStart.Marker != null).ConfigureAwait(false);
                     if (result.Succeeded && result.AppliedFullConfiguration)
                     {
                         RecordCompletedFullApplyLocked(
@@ -126,7 +126,7 @@ namespace GmodAddonManager.Core.Services
                             result.SupersededConflictOperationId))
                     {
                         await FinalizeRuntimeAttributionConflictCoreAsync(
-                            result.SupersededConflictOperationId);
+                            result.SupersededConflictOperationId).ConfigureAwait(false);
                     }
 
                     completedMatchResult = result;
@@ -134,7 +134,8 @@ namespace GmodAddonManager.Core.Services
                     attemptResult = new RuntimeApplyAttemptResult(
                         result.Succeeded,
                         result.FailureCode,
-                        result.AttributionConflictOperationId);
+                        result.AttributionConflictOperationId,
+                        result.RuntimeFileWritten);
                 }
             }
             finally
@@ -271,16 +272,19 @@ namespace GmodAddonManager.Core.Services
             public RuntimeApplyAttemptResult(
                 bool succeeded,
                 string? failureCode,
-                string? attributionConflictOperationId = null)
+                string? attributionConflictOperationId = null,
+                bool runtimeFileWritten = false)
             {
                 Succeeded = succeeded;
                 FailureCode = failureCode;
                 AttributionConflictOperationId = attributionConflictOperationId;
+                RuntimeFileWritten = runtimeFileWritten;
             }
 
             public bool Succeeded { get; }
             public string? FailureCode { get; }
             public string? AttributionConflictOperationId { get; }
+            public bool RuntimeFileWritten { get; }
         }
 
         private sealed class AssetResolution
@@ -829,6 +833,7 @@ namespace GmodAddonManager.Core.Services
             public long DurationMs { get; }
             public ExperimentEventMetrics? Metrics { get; }
             public bool RuntimeWriteSucceeded { get; set; } = true;
+            public bool RuntimeFileWritten { get; set; }
             public bool AppliedFullConfiguration { get; set; }
             public Guid? RecoveredMarkerGeneration { get; set; }
             public string? DeferredRecoveryOperationId { get; set; }
@@ -888,7 +893,7 @@ namespace GmodAddonManager.Core.Services
             }
         }
 
-        private async Task<(bool Succeeded, string? FailureCode)> ApplyAddonStateStoreBulkAsync(
+        private async Task<(bool Succeeded, string? FailureCode, bool RuntimeFileWritten)> ApplyAddonStateStoreBulkAsync(
             Dictionary<string, bool> expectedStates,
             bool allowConflictSupersede,
             bool allowDeferral = true,
@@ -896,7 +901,7 @@ namespace GmodAddonManager.Core.Services
         {
             if (expectedStates == null || expectedStates.Count == 0)
             {
-                return (true, null);
+                return (true, null, false);
             }
 
             if (gmodAddonStateStore == null)
@@ -904,12 +909,12 @@ namespace GmodAddonManager.Core.Services
                 errorHandler.HandleWarning(
                     "Garry's Mod settings path is unknown; addonnomount.txt will not be updated.",
                     "UpdateAddonStates");
-                return (false, null);
+                return (false, null, false);
             }
 
             if (IsGmodCurrentlyRunning())
             {
-                return (false, allowDeferral ? "gmod_running_deferred" : "gmod_running");
+                return (false, allowDeferral ? "gmod_running_deferred" : "gmod_running", false);
             }
 
             var filteredStates = expectedStates
@@ -918,7 +923,7 @@ namespace GmodAddonManager.Core.Services
 
             if (filteredStates.Count == 0)
             {
-                return (true, null);
+                return (true, null, false);
             }
 
             return await ExecuteJournaledRuntimeWriteAsync(
@@ -948,14 +953,14 @@ namespace GmodAddonManager.Core.Services
             {
                 [addonId] = enabled
             };
-            var (succeeded, _) = Task.Run(() => ExecuteJournaledRuntimeWriteAsync(
+            var (succeeded, _, _) = Task.Run(() => ExecuteJournaledRuntimeWriteAsync(
                 target,
                 () => gmodAddonStateStore.SetEnabled(addonId, enabled),
                 operationName)).GetAwaiter().GetResult();
             return succeeded;
         }
 
-        private async Task<(bool Succeeded, string? FailureCode)> ExecuteJournaledRuntimeWriteAsync(
+        private async Task<(bool Succeeded, string? FailureCode, bool RuntimeFileWritten)> ExecuteJournaledRuntimeWriteAsync(
             IReadOnlyDictionary<string, bool> targetStates,
             Func<bool> writeRuntimeState,
             string operationName,
@@ -964,7 +969,7 @@ namespace GmodAddonManager.Core.Services
         {
             if (gmodAddonStateStore == null)
             {
-                return (false, null);
+                return (false, null, false);
             }
 
             lock (_saveLock)
@@ -974,7 +979,7 @@ namespace GmodAddonManager.Core.Services
                     errorHandler.HandleWarning(
                         "Configuration rollback fault is active; refusing to update addonnomount.txt until configuration is reloaded.",
                         operationName);
-                    return (false, "configuration_rollback_faulted");
+                    return (false, "configuration_rollback_faulted", false);
                 }
             }
 
@@ -988,7 +993,7 @@ namespace GmodAddonManager.Core.Services
                 errorHandler.HandleWarning(
                     $"Failed to read addonnomount.txt before GAM runtime write: {ex.Message}",
                     operationName);
-                return (false, null);
+                return (false, null, false);
             }
 
             if (!beforeSnapshot.IsValidFormat)
@@ -996,12 +1001,12 @@ namespace GmodAddonManager.Core.Services
                 errorHandler.HandleWarning(
                     "Refusing to write malformed addonnomount.txt; attribution baseline was not advanced.",
                     operationName);
-                return (false, "runtime_state_invalid");
+                return (false, "runtime_state_invalid", false);
             }
 
             if (restoreSourceHash != null && beforeSnapshot.SemanticHash != restoreSourceHash)
             {
-                return (false, "environment_changed");
+                return (false, "environment_changed", false);
             }
 
             var disabledBefore = new HashSet<string>(
@@ -1025,7 +1030,7 @@ namespace GmodAddonManager.Core.Services
                     errorHandler.HandleWarning(
                         "Configuration rollback fault is active; refusing to update addonnomount.txt until configuration is reloaded.",
                         operationName);
-                    return (false, "configuration_rollback_faulted");
+                    return (false, "configuration_rollback_faulted", false);
                 }
 
                 previousPendingWrite = configuration.PendingGamRuntimeWrite;
@@ -1045,7 +1050,7 @@ namespace GmodAddonManager.Core.Services
                 errorHandler.HandleWarning(
                     $"Could not journal GAM runtime write; addonnomount.txt was not changed: {ex.Message}",
                     operationName);
-                return (false, null);
+                return (false, null, false);
             }
 
             bool persisted;
@@ -1069,16 +1074,27 @@ namespace GmodAddonManager.Core.Services
                 errorHandler.HandleWarning(
                     "Failed to persist addon states to addonnomount.txt; attribution baseline was not advanced.",
                     operationName);
-                return (false, null);
+                return (false, null, false);
             }
 
-            // Internal test-only fault-injection seam between addonnomount.txt replace
-            // and journal finalization. Test hooks must not perform blocking L1 re-entry here.
-            RuntimeWriteObserver?.Invoke(
-                targetStates.ToDictionary(
-                    entry => entry.Key,
-                    entry => entry.Value,
-                    StringComparer.Ordinal));
+            // addonnomount.txt has already been written. Any subsequent observer or
+            // journal-finalization failure must report RuntimeFileWritten = true so
+            // callers (such as .gam import Undo scoping) know the runtime file changed.
+            try
+            {
+                RuntimeWriteObserver?.Invoke(
+                    targetStates.ToDictionary(
+                        entry => entry.Key,
+                        entry => entry.Value,
+                        StringComparer.Ordinal));
+            }
+            catch (Exception ex) when (FindStrictLinkModeException(ex) == null)
+            {
+                SafeLogWarning(
+                    $"GAM changed addonnomount.txt but a post-write observer failed before journal finalization: {ex.Message}",
+                    operationName);
+                return (false, "runtime_journal_finalize_failed", true);
+            }
 
             RuntimeJournalSnapshot journalBeforeFinalize;
             lock (_saveLock)
@@ -1093,7 +1109,7 @@ namespace GmodAddonManager.Core.Services
             try
             {
                 await SaveRuntimeJournalConfigurationImmediatelyAsync().ConfigureAwait(false);
-                return (true, null);
+                return (true, null, true);
             }
             catch (Exception ex)
             {
@@ -1103,10 +1119,10 @@ namespace GmodAddonManager.Core.Services
                 {
                     RestoreRuntimeJournalSnapshot(configuration, journalBeforeFinalize, pendingIntent);
                 }
-                errorHandler.HandleWarning(
+                SafeLogWarning(
                     $"GAM changed addonnomount.txt but could not finalize its attribution journal: {ex.Message}",
                     operationName);
-                return (false, null);
+                return (false, "runtime_journal_finalize_failed", true);
             }
         }
 
@@ -1417,6 +1433,7 @@ namespace GmodAddonManager.Core.Services
 
             Exception? updateError = null;
             var runtimeWriteSucceeded = false;
+            var runtimeFileWritten = false;
             string? runtimeWriteFailureCode = null;
             try
             {
@@ -1509,16 +1526,18 @@ namespace GmodAddonManager.Core.Services
                         allowDeferral,
                         scoped: runtimeScope != null).ConfigureAwait(false);
                     runtimeWriteSucceeded = bulkWriteResult.Succeeded;
+                    runtimeFileWritten = bulkWriteResult.RuntimeFileWritten;
                     runtimeWriteFailureCode = bulkWriteResult.FailureCode;
                     bulkStateUpdateDepth.Value--;
                     InvalidateWorkshopScanCache();
                 }
 
                 var metrics = linkMetrics?.ToEventMetrics();
-                var matchResult = await WaitForExpectedStateAsync(statesToApply, metrics);
+                var matchResult = await WaitForExpectedStateAsync(statesToApply, metrics).ConfigureAwait(false);
                 matchResult.RuntimeWriteSucceeded =
                     runtimeWriteSucceeded &&
                     updateError == null;
+                matchResult.RuntimeFileWritten = runtimeFileWritten;
                 matchResult.FailureCode = updateError != null
                     ? "update_failed"
                     : runtimeWriteSucceeded
