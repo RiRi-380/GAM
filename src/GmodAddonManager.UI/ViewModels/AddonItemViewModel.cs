@@ -56,7 +56,7 @@ public sealed class AddonItemViewModel : ViewModelBase, IDisposable
     private int thumbnailLoadGeneration;
     private string? activeThumbnailLoadUrl;
     private int activeThumbnailLoadGeneration;
-    private Task? activeThumbnailLoadTask;
+    private Task<bool>? activeThumbnailLoadTask;
     private volatile bool disposed;
 
     private static readonly IReadOnlyDictionary<string, string> TypeKeyMap =
@@ -1353,6 +1353,11 @@ public sealed class AddonItemViewModel : ViewModelBase, IDisposable
                     if (iconResolver != null && ulong.TryParse(AddonId, out var workshopId))
                     {
                         var iconPath = await iconResolver.GetIconAsync(workshopId);
+                        cancellationToken.ThrowIfCancellationRequested();
+                        if (disposed || Volatile.Read(ref thumbnailLoadGeneration) != startGeneration)
+                        {
+                            return;
+                        }
                         if (!string.IsNullOrWhiteSpace(iconPath) && File.Exists(iconPath))
                         {
                             var applied = await SetThumbnailSourceAsync(
@@ -1407,6 +1412,11 @@ public sealed class AddonItemViewModel : ViewModelBase, IDisposable
                     {
                         
                         var details = await hybridService.GetWorkshopDetailsAsync(AddonId);
+                        cancellationToken.ThrowIfCancellationRequested();
+                        if (disposed || Volatile.Read(ref thumbnailLoadGeneration) != startGeneration)
+                        {
+                            return;
+                        }
                         if (details != null)
                         {
                             if (!string.IsNullOrEmpty(details.PreviewUrl))
@@ -1640,7 +1650,9 @@ public sealed class AddonItemViewModel : ViewModelBase, IDisposable
         string url,
         CancellationToken cancellationToken)
     {
-        Task? existingTask = null;
+        for (var joinAttempt = 0; joinAttempt < 2; joinAttempt++)
+        {
+        Task<bool>? existingTask = null;
         int existingGeneration = 0;
         TaskCompletionSource<bool>? ownLoadCompletion = null;
         int loadGeneration = 0;
@@ -1676,8 +1688,25 @@ public sealed class AddonItemViewModel : ViewModelBase, IDisposable
 
         if (existingTask != null)
         {
-            await existingTask.WaitAsync(cancellationToken);
-            return !disposed && existingGeneration == Volatile.Read(ref thumbnailLoadGeneration);
+            var joinedApplied = await existingTask.WaitAsync(cancellationToken);
+            if (disposed || existingGeneration != Volatile.Read(ref thumbnailLoadGeneration))
+            {
+                return false;
+            }
+
+            if (joinedApplied)
+            {
+                return true;
+            }
+
+            // The joined leader was canceled or failed without superseding the generation.
+            // Retry once on this non-canceled caller so the card does not remain blank.
+            if (!cancellationToken.IsCancellationRequested && joinAttempt == 0)
+            {
+                continue;
+            }
+
+            return false;
         }
 
         var previousLoad = Interlocked.Exchange(ref thumbnailLoadCts, loadCts!);
@@ -1780,6 +1809,9 @@ public sealed class AddonItemViewModel : ViewModelBase, IDisposable
                 loadCts.Dispose();
             }
         }
+        }
+
+        return false;
     }
 
     internal void ReleaseThumbnailBitmap()

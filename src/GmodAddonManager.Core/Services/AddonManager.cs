@@ -1473,7 +1473,7 @@ namespace GmodAddonManager.Core.Services
                         break;
                     }
 
-                    if (ApplyNewSubscriptionStates(pendingIds, allowDeferral: hasFreshChanges))
+                    if (await ApplyNewSubscriptionStatesAsync(pendingIds, allowDeferral: hasFreshChanges).ConfigureAwait(false))
                     {
                         // Persist the metadata cache after the durable runtime journal.
                         await SaveConfigurationImmediatelyAsync();
@@ -1508,12 +1508,17 @@ namespace GmodAddonManager.Core.Services
             }
         }
 
-        private bool ApplyNewSubscriptionStates(ISet<string> pendingIds, bool allowDeferral)
+        private async Task<bool> ApplyNewSubscriptionStatesAsync(ISet<string> pendingIds, bool allowDeferral)
         {
             var targetStates = BuildExpectedStatesForAssets(
                 GetCommittedAssetsSnapshotForRuntime(),
                 pendingIds);
-            if (!ApplyAddonStateStoreBulk(targetStates, allowConflictSupersede: false, out _, allowDeferral, scoped: true))
+            var (succeeded, _) = await ApplyAddonStateStoreBulkAsync(
+                targetStates,
+                allowConflictSupersede: false,
+                allowDeferral,
+                scoped: true).ConfigureAwait(false);
+            if (!succeeded)
             {
                 return false;
             }

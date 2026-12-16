@@ -27,13 +27,13 @@ namespace GmodAddonManager.Core.Services
 
             // Ordered exclusive reload boundary (L1 -> L2 -> L3) so no concurrent
             // mutation, runtime apply, or in-flight save can interleave with reload.
-            await assetStatesGate.WaitAsync();
+            await assetStatesGate.WaitAsync().ConfigureAwait(false);
             try
             {
-                await _runtimeReconcileGate.WaitAsync();
+                await _runtimeReconcileGate.WaitAsync().ConfigureAwait(false);
                 try
                 {
-                    await _configurationSaveGate.WaitAsync();
+                    await _configurationSaveGate.WaitAsync().ConfigureAwait(false);
                     try
                     {
                         var backupPath = configPath + ".bak";
@@ -43,7 +43,7 @@ namespace GmodAddonManager.Core.Services
                             var recoveredConfigurationFromBackup = false;
                             try
                             {
-                                loaded = await ReadConfigurationFileAsync(configPath);
+                                loaded = await ReadConfigurationFileAsync(configPath).ConfigureAwait(false);
                             }
                             catch (UnsupportedConfigurationSchemaException)
                             {
@@ -55,7 +55,7 @@ namespace GmodAddonManager.Core.Services
                             {
                                 try
                                 {
-                                    loaded = await ReadConfigurationFileAsync(backupPath);
+                                    loaded = await ReadConfigurationFileAsync(backupPath).ConfigureAwait(false);
                                 }
                                 catch (UnsupportedConfigurationSchemaException)
                                 {
@@ -68,7 +68,7 @@ namespace GmodAddonManager.Core.Services
                                         new AggregateException(primaryException, backupException));
                                 }
 
-                                await RestoreConfigurationBackupAsync(backupPath);
+                                await RestoreConfigurationBackupAsync(backupPath).ConfigureAwait(false);
                                 recoveredConfigurationFromBackup = true;
                                 backupRecoveredWarning =
                                     "Recovered configuration from config.json.bak; the invalid primary was preserved.";
@@ -158,7 +158,7 @@ namespace GmodAddonManager.Core.Services
 
                             if (configurationNeedsSave)
                             {
-                                await SaveConfigurationCoreAsync(owningTransactionId: 0);
+                                await SaveConfigurationCoreAsync(owningTransactionId: 0).ConfigureAwait(false);
                             }
                         }
                     }
@@ -200,7 +200,7 @@ namespace GmodAddonManager.Core.Services
         private async Task<(string Json, JObject Raw, Configuration Value)> ReadConfigurationFileAsync(
             string path)
         {
-            var json = await Task.Run(() => File.ReadAllText(path, Encoding.UTF8));
+            var json = await Task.Run(() => File.ReadAllText(path, Encoding.UTF8)).ConfigureAwait(false);
             if (string.IsNullOrWhiteSpace(json))
             {
                 throw new InvalidOperationException("Configuration file is empty");
@@ -344,7 +344,16 @@ namespace GmodAddonManager.Core.Services
             return SaveConfigurationImmediatelyCoreAsync(owningTransactionId: 0);
         }
 
-        private async Task SaveConfigurationImmediatelyCoreAsync(long owningTransactionId)
+        private Task SaveRuntimeJournalConfigurationImmediatelyAsync()
+        {
+            return SaveConfigurationImmediatelyCoreAsync(
+                owningTransactionId: 0,
+                requireLiveRuntimePersist: true);
+        }
+
+        private async Task SaveConfigurationImmediatelyCoreAsync(
+            long owningTransactionId,
+            bool requireLiveRuntimePersist = false)
         {
             int assetCount;
             lock (_saveLock)
@@ -358,7 +367,8 @@ namespace GmodAddonManager.Core.Services
                 $"SaveConfigurationImmediatelyAsync: Starting immediate save. Current assets count: {assetCount}",
                 "SaveConfiguration");
 
-            await SaveConfigurationInternalAsync(owningTransactionId);
+            await SaveConfigurationInternalAsync(owningTransactionId, requireLiveRuntimePersist)
+                .ConfigureAwait(false);
             SafeLogInfo("SaveConfigurationImmediatelyAsync: Save completed", "SaveConfiguration");
         }
 
@@ -553,7 +563,7 @@ namespace GmodAddonManager.Core.Services
                         SystemAssetDefinitions.GmodDisabledId,
                         StringComparison.Ordinal))
                 {
-                    merged.Add(liveGmodDisabled);
+                    merged.Add(CloneAssetWithRuntimeMembership(asset, liveGmodDisabled));
                     replacedGmodDisabled = true;
                 }
                 else
@@ -571,10 +581,25 @@ namespace GmodAddonManager.Core.Services
                         StringComparison.Ordinal))
                     ? 1
                     : 0;
-                merged.Insert(Math.Min(insertIndex, merged.Count), liveGmodDisabled);
+                merged.Insert(Math.Min(insertIndex, merged.Count), CloneAssetForSerialization(liveGmodDisabled));
             }
 
             return merged;
+        }
+
+        private static Asset CloneAssetForSerialization(Asset source)
+        {
+            return JsonConvert.DeserializeObject<Asset>(
+                JsonConvert.SerializeObject(source)) ?? source;
+        }
+
+        private static Asset CloneAssetWithRuntimeMembership(Asset committedUserAsset, Asset runtimeAsset)
+        {
+            // Keep all user-controlled fields (including State and AddonStates) from the
+            // committed baseline while merging only the runtime-observed Addons membership.
+            var mergedAsset = CloneAssetForSerialization(committedUserAsset);
+            mergedAsset.Addons = runtimeAsset.Addons?.ToList() ?? new List<string>();
+            return mergedAsset;
         }
 
         private sealed class RuntimeObservationRollback
@@ -849,24 +874,27 @@ namespace GmodAddonManager.Core.Services
                 if (!_saveRequested) return;
                 _saveRequested = false;
             }
-            await SaveConfigurationInternalAsync();
+            await SaveConfigurationInternalAsync().ConfigureAwait(false);
         }
         
         /// <summary>
         // Initialize WorkshopIconResolver
         internal Func<Task>? BeforeConfigurationSaveForTestingAsync { get; set; }
 
-        private async Task SaveConfigurationInternalAsync(long owningTransactionId = 0)
+        private async Task SaveConfigurationInternalAsync(
+            long owningTransactionId = 0,
+            bool requireLiveRuntimePersist = false)
         {
-            await _configurationSaveGate.WaitAsync();
+            await _configurationSaveGate.WaitAsync().ConfigureAwait(false);
             try
             {
                 if (BeforeConfigurationSaveForTestingAsync != null)
                 {
-                    await BeforeConfigurationSaveForTestingAsync();
+                    await BeforeConfigurationSaveForTestingAsync().ConfigureAwait(false);
                 }
 
-                await SaveConfigurationCoreAsync(owningTransactionId);
+                await SaveConfigurationCoreAsync(owningTransactionId, requireLiveRuntimePersist)
+                    .ConfigureAwait(false);
             }
             finally
             {
@@ -874,7 +902,9 @@ namespace GmodAddonManager.Core.Services
             }
         }
 
-        private async Task SaveConfigurationCoreAsync(long owningTransactionId = 0)
+        private async Task SaveConfigurationCoreAsync(
+            long owningTransactionId = 0,
+            bool requireLiveRuntimePersist = false)
         {
             const int maxRetries = 3;
             string? json = null;
@@ -899,11 +929,18 @@ namespace GmodAddonManager.Core.Services
                             !_configurationRollbackFaulted;
                         serializedOwningTransaction = isOwningTransaction;
                         var useProvisionalOverlay = !isOwningTransaction && _provisionalRollbackBase != null;
+                        var runtimeUsesRollbackOverlay = useProvisionalOverlay &&
+                            (_provisionalCoversRuntimeFields || _configurationRollbackFaulted);
+                        if (requireLiveRuntimePersist &&
+                            (_configurationRollbackFaulted || runtimeUsesRollbackOverlay))
+                        {
+                            throw new InvalidOperationException(
+                                "Cannot persist live runtime journal while configuration rollback fault or full-configuration provisional overlay is active.");
+                        }
                         var userGraphSource = useProvisionalOverlay
                             ? _provisionalRollbackBase!
                             : configuration;
-                        var runtimeSource = useProvisionalOverlay &&
-                            (_provisionalCoversRuntimeFields || _configurationRollbackFaulted)
+                        var runtimeSource = runtimeUsesRollbackOverlay
                             ? _provisionalRollbackBase!
                             : configuration;
 
@@ -1012,7 +1049,7 @@ namespace GmodAddonManager.Core.Services
                     if (attempt < maxRetries - 1)
                     {
                         SafeLogWarning($"Configuration snapshot failed (attempt {attempt + 1}/{maxRetries}), retrying...", "SaveConfiguration");
-                        await Task.Delay(50 * (attempt + 1)); // Progressive delay
+                        await Task.Delay(50 * (attempt + 1)).ConfigureAwait(false); // Progressive delay
                         continue;
                     }
                     throw; // Rethrow on final attempt
@@ -1048,7 +1085,7 @@ namespace GmodAddonManager.Core.Services
                     {
                         File.Move(tempPath, configPath);
                     }
-                }));
+                })).ConfigureAwait(false);
 
                 committed = true;
                 lock (_saveLock)

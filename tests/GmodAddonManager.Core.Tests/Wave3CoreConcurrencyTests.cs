@@ -1377,11 +1377,12 @@ public sealed class Wave3CoreConcurrencyTests : IDisposable
         var impact = manager.PreviewGamImportRuntimeImpact(preview);
         Assert.Single(impact.Changes);
 
-        UndoAction? poppedUndoAction = null;
+        bool undoAvailableDuringRuntimeWrite = true;
         manager.RuntimeWriteObserver = _ =>
         {
-            // Simulate Undo being consumed while post-commit runtime apply is in flight.
-            poppedUndoAction = manager.GetUndoManager().PopLastAction();
+            // While post-commit runtime apply is in flight, the pending import UndoAction
+            // must not be exposed prematurely with an empty AffectedAddonIds scope.
+            undoAvailableDuringRuntimeWrite = manager.GetUndoManager().CanUndo;
             throwPostCommit = true;
         };
 
@@ -1390,19 +1391,146 @@ public sealed class Wave3CoreConcurrencyTests : IDisposable
             var result = await manager.ImportGamFileAsync(preview, singleAssetName: null, confirmedImpact: impact);
             Assert.False(result.RuntimeApplySkipped);
             Assert.Single(result.Assets);
-            Assert.NotNull(poppedUndoAction);
-            // ContainsAction guard must prevent post-apply mutation of the already-popped UndoAction.
-            Assert.Empty(poppedUndoAction!.AffectedAddonIds ?? new List<string>());
+            Assert.False(undoAvailableDuringRuntimeWrite);
+            Assert.True(manager.GetUndoManager().CanUndo);
+
+            // Executing real UndoLastActionAsync after import completes must remove the
+            // imported asset AND restore addonnomount.txt back to enabled.
+            throwPostCommit = false;
+            manager.RuntimeWriteObserver = null;
+            Assert.Contains("100", new GmodAddonStateStore(gmodRootPath).ReadSnapshot().DisabledIds);
+            var undone = await manager.UndoLastActionAsync();
+            Assert.True(undone);
+            Assert.DoesNotContain("100", new GmodAddonStateStore(gmodRootPath).ReadSnapshot().DisabledIds);
 
             using var reloaded = CreateManager();
             await reloaded.InitializeAsync();
-            Assert.True(reloaded.AssetNameExists("Consumed Undo Asset"));
+            Assert.False(reloaded.AssetNameExists("Consumed Undo Asset"));
         }
         finally
         {
             throwPostCommit = false;
             manager.RuntimeWriteObserver = null;
         }
+    }
+
+    [Fact]
+    public async Task ApplyAssetDefaultStateAsync_GmodDisabledFailedSave_NonOwningSavePreservesCommittedState()
+    {
+        using var manager = CreateManager();
+        await manager.InitializeAsync();
+
+        var gmodDisabled = manager.GetConfiguration().Assets.First(a => a.Id == SystemAssetDefinitions.GmodDisabledId);
+        Assert.Equal(AddonState.Disabled, gmodDisabled.State);
+
+        var owningSaveEntered = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var allowOwningSaveFail = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var saveCallCount = 0;
+
+        manager.BeforeConfigurationSaveForTestingAsync = async () =>
+        {
+            var call = Interlocked.Increment(ref saveCallCount);
+            if (call == 1)
+            {
+                owningSaveEntered.TrySetResult(true);
+                await allowOwningSaveFail.Task;
+                throw new IOException("Simulated failure saving GMod Disabled state change");
+            }
+        };
+
+        var stateChangeTask = Assert.ThrowsAsync<IOException>(
+            () => manager.ApplyAssetDefaultStateAsync(SystemAssetDefinitions.GmodDisabledId, AddonState.Excluded));
+        await owningSaveEntered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+
+        // Queue a non-owning save while GMod Disabled's provisional State=Excluded mutation is uncommitted.
+        var nonOwningSaveTask = manager.SaveConfigurationImmediatelyAsync();
+        await Task.Delay(50);
+
+        allowOwningSaveFail.TrySetResult(true);
+        await stateChangeTask;
+        await nonOwningSaveTask.WaitAsync(TimeSpan.FromSeconds(5));
+
+        manager.BeforeConfigurationSaveForTestingAsync = null;
+        Assert.Equal(AddonState.Disabled, gmodDisabled.State);
+
+        using var reloaded = CreateManager();
+        await reloaded.InitializeAsync();
+        var reloadedGmodDisabled = reloaded.GetConfiguration().Assets.First(a => a.Id == SystemAssetDefinitions.GmodDisabledId);
+        Assert.Equal(AddonState.Disabled, reloadedGmodDisabled.State);
+    }
+
+    [Fact]
+    public async Task SaveConfiguration_WithSingleThreadUiSyncContext_DoesNotDeadlockAcrossConcurrentSaveAndRuntimeApply()
+    {
+        using var manager = CreateManager();
+        await manager.InitializeAsync();
+        var asset = await manager.CreateAssetAsync("UI Sync Context Asset");
+        await manager.AddAddonsToAssetBatchAsync(asset.Id, ["100"]);
+        new GmodAddonStateStore(gmodRootPath).WriteDisabledIds([]);
+
+        var uiCompleted = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var uiThread = new Thread(() =>
+        {
+            using var syncContext = new SingleThreadPumpSynchronizationContext();
+            SynchronizationContext.SetSynchronizationContext(syncContext);
+            try
+            {
+                var task1 = manager.ApplyAssetDefaultStateAsync(asset.Id, AddonState.Excluded);
+                var task2 = manager.UpdateAddonStatesAsync();
+                var combined = Task.WhenAll(task1, task2);
+                combined.ContinueWith(_ => syncContext.Complete(), TaskScheduler.Default);
+                syncContext.RunLoop();
+                combined.GetAwaiter().GetResult();
+                uiCompleted.TrySetResult(true);
+            }
+            catch (Exception ex)
+            {
+                uiCompleted.TrySetException(ex);
+            }
+            finally
+            {
+                SynchronizationContext.SetSynchronizationContext(null);
+            }
+        })
+        {
+            IsBackground = true
+        };
+
+        uiThread.Start();
+        await uiCompleted.Task.WaitAsync(TimeSpan.FromSeconds(10));
+        Assert.Contains("100", new GmodAddonStateStore(gmodRootPath).ReadSnapshot().DisabledIds);
+    }
+
+    [Fact]
+    public async Task RollbackFaultedLatch_RefusesRuntimeJournalAndNoMountWrite_UntilReload()
+    {
+        using var manager = CreateManager();
+        await manager.InitializeAsync();
+        var asset = await manager.CreateAssetAsync("Faulted Latch Runtime Guard");
+        await manager.AddAddonsToAssetBatchAsync(asset.Id, ["100"]);
+        new GmodAddonStateStore(gmodRootPath).WriteDisabledIds([]);
+
+        // Trigger a save failure AND a rollback failure to latch _configurationRollbackFaulted = true.
+        manager.BeforeConfigurationSaveForTestingAsync = () =>
+            throw new IOException("Simulated save failure to trigger rollback fault");
+        manager.BeforeRollbackRestoreForTesting = () =>
+            throw new InvalidOperationException("Simulated rollback failure to latch fault state");
+
+        await Assert.ThrowsAsync<IOException>(
+            () => manager.ApplyAssetDefaultStateAsync(asset.Id, AddonState.Excluded));
+
+        manager.BeforeConfigurationSaveForTestingAsync = null;
+        manager.BeforeRollbackRestoreForTesting = null;
+
+        // While faulted, runtime updates must refuse to write addonnomount.txt without a durable journal.
+        var appliedWhileFaulted = await manager.UpdateAddonStatesAsync();
+        Assert.False(appliedWhileFaulted);
+        Assert.DoesNotContain("100", new GmodAddonStateStore(gmodRootPath).ReadSnapshot().DisabledIds);
+
+        // Reloading configuration clears the faulted latch and restores normal runtime writes.
+        await manager.LoadConfigurationAsync();
+        await manager.ApplyAssetDefaultStateAsync(asset.Id, AddonState.Excluded);
+        Assert.Contains("100", new GmodAddonStateStore(gmodRootPath).ReadSnapshot().DisabledIds);
     }
 
     [Fact]
@@ -2085,6 +2213,37 @@ public sealed class Wave3CoreConcurrencyTests : IDisposable
         }
 
         public void Report(T value) => _callback(value);
+    }
+
+    private sealed class SingleThreadPumpSynchronizationContext : SynchronizationContext, IDisposable
+    {
+        private readonly System.Collections.Concurrent.BlockingCollection<(SendOrPostCallback Callback, object? State)> _queue = new();
+
+        public override void Post(SendOrPostCallback d, object? state)
+        {
+            if (!_queue.IsAddingCompleted)
+            {
+                try
+                {
+                    _queue.Add((d, state));
+                }
+                catch (InvalidOperationException)
+                {
+                }
+            }
+        }
+
+        public void Complete() => _queue.CompleteAdding();
+
+        public void RunLoop()
+        {
+            foreach (var (callback, state) in _queue.GetConsumingEnumerable())
+            {
+                callback(state);
+            }
+        }
+
+        public void Dispose() => _queue.Dispose();
     }
 
     private sealed class ConfigurableErrorHandler : IErrorHandler

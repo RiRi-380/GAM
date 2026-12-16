@@ -61,9 +61,12 @@ public partial class AddonManager
                 return latest.IsValidFormat && latest.SemanticHash == current.MountHash &&
                     latest.PhysicalHash == sourceHash;
             }
-            if (!ExecuteJournaledRuntimeWrite(changes,
-                    () => gmodAddonStateStore.SetEnabledBulk(changes, out _, AllowCommit),
-                    "RestoreEnvironment", out _, restoreSourceHash: current.MountHash))
+            var (restoreWriteSucceeded, _) = await ExecuteJournaledRuntimeWriteAsync(
+                changes,
+                () => gmodAddonStateStore.SetEnabledBulk(changes, out _, AllowCommit),
+                "RestoreEnvironment",
+                restoreSourceHash: current.MountHash).ConfigureAwait(false);
+            if (!restoreWriteSucceeded)
             {
                 var failedObserved = await TryReconcileGmodDisabledAddonsFromRuntimeAsync("RestoreEnvironment");
                 deferredRecoveryOperationId = failedObserved?.DeferredRecoveryOperationId ?? deferredRecoveryOperationId;
